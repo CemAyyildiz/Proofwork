@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { SIGN_WITHIN, TxExpiredError } from "@/components/tx-window";
 import { Button } from "@/components/ui/button";
 import type { CloseBlocker } from "@/domain/campaign-status";
 import { signTransaction } from "@/wallet/kit";
@@ -83,7 +84,8 @@ export function ClosePanel({
       setConfirming(false);
       setNotice({ tone: "muted", text: "Campaign closed. The dispute resolver can now return the remainder." });
     } catch (e) {
-      setNotice({ tone: "fail", text: `The close may have reached the chain; refresh to see (${message(e)}).` });
+      if (e instanceof TxExpiredError) setNotice({ tone: "fail", text: `${e.message.replace(/\.$/, "")}. Nothing was sent.` });
+      else setNotice({ tone: "fail", text: `The close may have reached the chain; refresh to see (${message(e)}).` });
     } finally {
       setBusy(false);
       router.refresh();
@@ -138,7 +140,7 @@ export function ClosePanel({
               : ""}
           </p>
           <div className="mt-4 flex flex-wrap gap-3">
-            <Button variant="danger" size="sm" busy={busy} busyLabel="Waiting for wallet…" onClick={() => void close()}>
+            <Button variant="danger" size="sm" busy={busy} busyLabel={SIGN_WITHIN} onClick={() => void close()}>
               Sign and close
             </Button>
             <Button variant="secondary" size="sm" disabled={busy} onClick={() => setConfirming(false)}>

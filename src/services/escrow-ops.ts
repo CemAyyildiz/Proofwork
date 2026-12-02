@@ -3,10 +3,10 @@ import { and, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
 import { db, type Db } from "@/db/client";
 import { campaigns, escrowOps, type EscrowOp } from "@/db/schema";
 import type { EscrowPort, Submitted } from "@/escrow/port";
-import { AppError, isUniqueViolation } from "@/lib/errors";
+import { AppError, isAppError, isUniqueViolation } from "@/lib/errors";
 import { idempotencyKey, newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
-import { txHashOf } from "@/lib/tx";
+import { isExpired, txHashOf } from "@/lib/tx";
 
 /**
  * Wallet-signed escrow operations follow one protocol (AD-9):
@@ -244,6 +244,16 @@ export async function findOp(opId: string, campaignId: string, conn: Db = db): P
   return op;
 }
 
+/** The Trustless Work status and (already truncated) body a failed request carries in its details; never headers. */
+function twFailure(e: unknown): { status?: unknown; body?: string } {
+  if (!isAppError(e) || !e.details) return {};
+  const { status, body } = e.details;
+  return {
+    ...(status !== undefined ? { status } : {}),
+    ...(typeof body === "string" ? { body: body.slice(0, 500) } : {}),
+  };
+}
+
 export async function submitOp(
   input: { opId: string; campaignId: string; signedXdr: string; expectedKind: OpKind; verify: Verify },
   escrow: EscrowPort,
@@ -261,6 +271,8 @@ export async function submitOp(
   if (!expected || expected !== actual) {
     throw AppError.validation("signed transaction does not match the prepared operation");
   }
+  // Past its own maxTime the network refuses it: never send it, the row stays `intent` for a fresh prepare.
+  if (isExpired(input.signedXdr)) throw AppError.expired();
 
   // Claim the row first so two concurrent submits cannot both reach the network.
   const claimed = await conn
@@ -278,8 +290,14 @@ export async function submitOp(
     // A timeout can hide a tx that landed; only the chain can tell.
     if (!(await safeVerify(() => input.verify({ txHash: actual }, op), ctx))) {
       const message = e instanceof Error ? e.message : String(e);
+      const tw = twFailure(e);
+      if (isExpired(input.signedXdr)) {
+        await markFailed(conn, op, actual, "expired");
+        log.error("escrow op failed: transaction expired", { ...ctx, err: message, ...tw });
+        throw AppError.expired();
+      }
       await markFailed(conn, op, actual, message);
-      log.error("escrow op failed", { ...ctx, err: message });
+      log.error("escrow op failed", { ...ctx, err: message, ...tw });
       throw e;
     }
     log.warn("escrow submit errored but effect is on chain", { ...ctx, txHash: actual });

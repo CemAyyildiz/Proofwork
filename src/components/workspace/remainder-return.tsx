@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { SIGN_WITHIN, throwIfExpired, TxExpiredError } from "@/components/tx-window";
 import { Button } from "@/components/ui/button";
 import { HashChip } from "@/components/ui/hash-chip";
 import { Pill } from "@/components/ui/pill";
@@ -36,6 +37,7 @@ async function remainderCall<T>(campaignId: string, body: unknown): Promise<T> {
     body: JSON.stringify(body),
   });
   const json = (await res.json().catch(() => ({}))) as T & { message?: string };
+  if (!res.ok) throwIfExpired(json);
   if (!res.ok) throw new RemainderRequestError(json.message ?? `request failed (${res.status})`, res.status);
   return json;
 }
@@ -44,8 +46,8 @@ export type ReturnOutcome =
   | { kind: "returned"; txHash: string }
   /** The wallet declined: nothing was sent. */
   | { kind: "cancelled" }
-  /** The wallet failed to sign, or the server refused before sending. */
-  | { kind: "not_sent"; message: string }
+  /** The wallet failed to sign, or the server refused before sending. `expired`: the signed XDR is dead, prepare again. */
+  | { kind: "not_sent"; message: string; expired?: true }
   /** The signed transaction was handed over and the answer was an error: it may be on chain. */
   | { kind: "unknown"; message: string };
 
@@ -85,6 +87,7 @@ export async function signAndSubmit(
   try {
     return { kind: "returned", txHash: (await deps.submit({ opId: op.opId, signedXdr })).txHash };
   } catch (e) {
+    if (e instanceof TxExpiredError) return { kind: "not_sent", message: e.message, expired: true };
     if (e instanceof RemainderRequestError && BEFORE_SEND.has(e.status)) return { kind: "not_sent", message: e.message };
     return { kind: "unknown", message: message(e) };
   }
@@ -144,9 +147,10 @@ export function RemainderReturn({ campaignId, resolver }: { campaignId: string; 
       return;
     }
     setNotice(describeOutcome(outcome));
-    // A cancel or a refusal before sending leaves the same transaction to sign again; an unknown answer does not.
-    setPhase(outcome.kind === "unknown" ? "idle" : "confirm");
-    if (outcome.kind === "unknown") setPrepared(null);
+    // A cancel or a refusal before sending leaves the same transaction to sign again; an unknown answer or an expired one does not.
+    const rebuild = outcome.kind === "unknown" || (outcome.kind === "not_sent" && outcome.expired === true);
+    setPhase(rebuild ? "idle" : "confirm");
+    if (rebuild) setPrepared(null);
   }
 
   if (done) {
@@ -179,7 +183,7 @@ export function RemainderReturn({ campaignId, resolver }: { campaignId: string; 
             Work protocol fee. Your wallet shows the transaction before you sign.
           </p>
           <div className="mt-4 flex flex-wrap gap-3">
-            <Button size="sm" busy={phase === "signing"} busyLabel="Waiting for wallet…" onClick={() => void signAndReturn(prepared)}>
+            <Button size="sm" busy={phase === "signing"} busyLabel={SIGN_WITHIN} onClick={() => void signAndReturn(prepared)}>
               Sign and return
             </Button>
             <Button

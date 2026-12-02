@@ -322,7 +322,7 @@ export function SubmissionsBoard({
         prepare: async (submissionIds) => (await payoutsCall<{ ops: PreparedRelease[] }>(campaignId, { action: "prepare", kind: "release", submissionIds })).ops[0] ?? null,
         sign: (xdr) => signTransaction(funderPubkey, xdr),
         submit: (op) => payoutsCall<ReleasedPayout>(campaignId, { action: "submit", kind: "release", ...op }),
-        onProgress: (n, total) => setProgress(`Signing ${n} of ${total}…`),
+        onProgress: (n, total) => setProgress(`Signing ${n} of ${total} · within 2 min…`),
       });
       setOutcome({ result, total: ids.length });
     } catch (e) {

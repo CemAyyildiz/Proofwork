@@ -8,11 +8,15 @@ export type ErrorCode =
   | "FORBIDDEN"
   | "NOT_FOUND"
   | "CONFLICT"
+  | "EXPIRED"
   | "RATE_LIMITED"
   | "ESCROW"
   | "LEDGER"
   | "X"
   | "INTERNAL";
+
+export const EXPIRED_MESSAGE =
+  "The transaction expired before it was sent: a wallet has about 2 minutes to sign. Press the button again and sign right away.";
 
 export class AppError extends Error {
   constructor(
@@ -40,6 +44,10 @@ export class AppError extends Error {
   static conflict(message: string): AppError {
     return new AppError("CONFLICT", message);
   }
+  /** A signed transaction past its own timeBounds.maxTime: nothing was sent, prepare again. */
+  static expired(): AppError {
+    return new AppError("EXPIRED", EXPIRED_MESSAGE);
+  }
 }
 
 export function isAppError(e: unknown): e is AppError {
@@ -57,6 +65,7 @@ export function httpStatus(code: ErrorCode): number {
     case "NOT_FOUND":
       return 404;
     case "CONFLICT":
+    case "EXPIRED":
       return 409;
     case "RATE_LIMITED":
       return 429;

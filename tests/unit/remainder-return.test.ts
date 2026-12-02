@@ -9,6 +9,8 @@ const { alreadyReturned, describeOutcome, describePrepareFailure, RemainderReque
   "@/components/workspace/remainder-return"
 );
 
+const { TxExpiredError } = await import("@/components/tx-window");
+
 const HASH = "f".repeat(64);
 const OP = { opId: "op_1", unsignedXdr: "xdr_1" };
 
@@ -60,6 +62,14 @@ describe("signAndSubmit", () => {
     expect(outcome.kind).toBe("unknown");
     if (outcome.kind === "returned") throw new Error("unreachable");
     expect(describeOutcome(outcome)).toEqual({ tone: "fail", text: `The return may have reached the chain; refresh to see (${error.message}).` });
+  });
+
+  it("an expired submit is not sent, says so once, and is marked for a fresh prepare", async () => {
+    const msg = "The transaction expired before it was sent: a wallet has about 2 minutes to sign. Press the button again and sign right away.";
+    const outcome = await signAndSubmit(OP, deps({ submit: () => Promise.reject(new TxExpiredError(msg)) }));
+    expect(outcome).toEqual({ kind: "not_sent", message: msg, expired: true });
+    if (outcome.kind === "returned") throw new Error("unreachable");
+    expect(describeOutcome(outcome)).toEqual({ tone: "fail", text: `${msg.slice(0, -1)}. Nothing was sent.` });
   });
 
   it("a server message that reads like a cancel is not taken for one", async () => {

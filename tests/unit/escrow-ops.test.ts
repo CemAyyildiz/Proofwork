@@ -1,9 +1,12 @@
+import { Account, Keypair, Networks, Operation, TransactionBuilder } from "@stellar/stellar-sdk";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
 import { campaigns, escrowOps, payouts, submissions } from "@/db/schema";
 import { FakeEscrow } from "@/escrow/fake";
+import { AppError } from "@/lib/errors";
 import { idempotencyKey } from "@/lib/ids";
+import { log } from "@/lib/logger";
 import { txHashOf } from "@/lib/tx";
 import { confirmDeploy, confirmFund, prepareDeploy, prepareFund } from "@/services/campaign";
 import { prepareOp, recordServerOp, STALE_SUBMITTED_MS, submitOp } from "@/services/escrow-ops";
@@ -36,6 +39,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await close();
 });
 
@@ -164,6 +168,101 @@ describe("wallet-signed ops: prepare → submit", () => {
     ).rejects.toMatchObject({ code: "VALIDATION", message: "operation is a release, not a dispute" });
     expect(escrow.submits).toBe(before);
     expect((await opRow(op.opId)).status).toBe("intent");
+  });
+});
+
+describe("Trustless Work sign window", () => {
+  const SOURCE = Keypair.random().publicKey();
+  const nowSec = () => Math.floor(Date.now() / 1000);
+  const TW_400 = () =>
+    new AppError("ESCROW", "trustless work 400 on /helper/send-transaction", { path: "/helper/send-transaction", status: 400, body: "tx_too_late" });
+
+  /** An envelope bounded like Trustless Work builds them, expiring at `maxTime` (unix seconds). */
+  function bounded(maxTime: number): string {
+    return new TransactionBuilder(new Account(SOURCE, "0"), { fee: "100", networkPassphrase: Networks.TESTNET, timebounds: { minTime: 0, maxTime } })
+      .addOperation(Operation.manageData({ name: "tw", value: String(maxTime) }))
+      .build()
+      .toXDR();
+  }
+
+  /** A prepared release op whose XDR expires at `maxTime`; `landed` is what the verifier reads. */
+  async function preparedBounded(maxTime: number) {
+    const xdr = bounded(maxTime);
+    const chain = { landed: false };
+    const verify = async () => chain.landed;
+    const op = await prepareOp(
+      { campaignId: CAMPAIGN, kind: "release", keyParts: ["release", CAMPAIGN, 9], build: async () => ({ unsignedXdr: xdr }), verify, onConfirmed: async () => {} },
+      conn,
+    );
+    const submit = () => submitOp({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: xdr, expectedKind: "release", verify }, escrow, conn);
+    return { op, xdr, chain, submit };
+  }
+
+  /** The next escrow submit moves the clock past `maxTime`, then runs `then`. */
+  function expireDuringSubmit(maxTime: number, then: () => Promise<{ txHash: string }>) {
+    const realNow = Date.now.bind(Date);
+    vi.spyOn(escrow, "submit").mockImplementationOnce(async () => {
+      vi.spyOn(Date, "now").mockReturnValue(Math.max(realNow(), (maxTime + 1) * 1000));
+      return then();
+    });
+  }
+
+  it("signed late: no network call, op stays intent, EXPIRED with the sign-window message", async () => {
+    const t = await preparedBounded(nowSec() - 1);
+    const before = escrow.submits;
+    await expect(t.submit()).rejects.toMatchObject({ code: "EXPIRED", message: expect.stringMatching(/about 2 minutes to sign/) });
+    expect(escrow.submits).toBe(before);
+    expect((await opRow(t.op.opId)).status).toBe("intent");
+  });
+
+  it("an expired op is prepared again with a fresh XDR on the same row", async () => {
+    const t = await preparedBounded(nowSec() - 1);
+    await expect(t.submit()).rejects.toMatchObject({ code: "EXPIRED" });
+    const fresh = bounded(nowSec() + 120);
+    const again = await prepareOp(
+      { campaignId: CAMPAIGN, kind: "release", keyParts: ["release", CAMPAIGN, 9], build: async () => ({ unsignedXdr: fresh }), verify: async () => false, onConfirmed: async () => {} },
+      conn,
+    );
+    expect(again.opId).toBe(t.op.opId);
+    expect(again.unsignedXdr).toBe(fresh);
+  });
+
+  it("expired in flight: send fails, effect not on chain, op failed as expired, EXPIRED thrown, TW body logged", async () => {
+    const max = nowSec() + 60;
+    const t = await preparedBounded(max);
+    const errors = vi.spyOn(log, "error").mockImplementation(() => {});
+    expireDuringSubmit(max, () => Promise.reject(TW_400()));
+    await expect(t.submit()).rejects.toMatchObject({ code: "EXPIRED" });
+    expect(await opRow(t.op.opId)).toMatchObject({ status: "failed", error: "expired" });
+    expect(errors).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ status: 400, body: "tx_too_late" }));
+  });
+
+  it("landed beats expired: a failed send whose effect is on chain confirms", async () => {
+    const max = nowSec() + 60;
+    const t = await preparedBounded(max);
+    expireDuringSubmit(max, () => {
+      t.chain.landed = true;
+      return Promise.reject(TW_400());
+    });
+    await expect(t.submit()).resolves.toMatchObject({ txHash: txHashOf(t.xdr) });
+    expect(await opRow(t.op.opId)).toMatchObject({ status: "confirmed", txHash: txHashOf(t.xdr) });
+  });
+
+  it("other send failure: original error, op failed with it, log has the TW status and body", async () => {
+    const t = await preparedBounded(nowSec() + 120);
+    const errors = vi.spyOn(log, "error").mockImplementation(() => {});
+    vi.spyOn(escrow, "submit").mockRejectedValueOnce(TW_400());
+    await expect(t.submit()).rejects.toMatchObject({ code: "ESCROW", message: "trustless work 400 on /helper/send-transaction" });
+    expect(await opRow(t.op.opId)).toMatchObject({ status: "failed", error: "trustless work 400 on /helper/send-transaction" });
+    expect(errors).toHaveBeenCalledWith("escrow op failed", expect.objectContaining({ status: 400, body: "tx_too_late" }));
+  });
+
+  it("no time bound is never treated as expired", async () => {
+    await releasable();
+    const op = await prepareRelease();
+    expect((await confirmReleaseOp({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).txHash).toBe(
+      txHashOf(op.unsignedXdr),
+    );
   });
 });
 

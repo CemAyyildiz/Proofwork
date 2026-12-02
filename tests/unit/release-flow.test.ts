@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { TxExpiredError } from "@/components/tx-window";
 import { describeRelease, releaseSelected, type PreparedRelease, type ReleaseDeps, type ReleaseOutcome } from "@/components/release-flow";
 
 const HASH = (n: number) => String(n).repeat(64).slice(0, 64);
@@ -111,6 +112,20 @@ describe("releaseSelected", () => {
     const res = await releaseSelected({ submissionIds: ["sub_1"], ...world(1, { sign }) });
     expect(res.stop).toEqual({ kind: "failed", message: "Freighter is locked" });
     expect(describeRelease(res, 1)).toEqual({ tone: "fail", headline: null, detail: "Release stopped: Freighter is locked. Nothing was sent." });
+  });
+
+  it("submit refused as expired: stopped as failed, that payout counted as not sent", async () => {
+    const msg = "The transaction expired before it was sent: a wallet has about 2 minutes to sign. Press the button again and sign right away.";
+    const base = world(3);
+    const submit = failOn(2, new TxExpiredError(msg), base.defaults.submit);
+    const res = await releaseSelected({ submissionIds: IDS, prepare: base.prepare, sign: base.sign, submit });
+    expect(res).toEqual({ released: [{ milestoneIndex: 1, txHash: HASH(1) }], unsent: 2, stop: { kind: "failed", message: msg } });
+    const out = describeRelease(res, 3);
+    expect(out.detail).not.toMatch(/may have reached|\.\./);
+    expect(text(out, 1)).toBe(`1 of 3 released (tx). Release stopped: ${msg.slice(0, -1)}; 2 not sent.`);
+
+    const only = await releaseSelected({ submissionIds: ["sub_1"], ...world(1, { submit: failOn(1, new TxExpiredError(msg), async () => ({ milestoneIndex: 1, txHash: HASH(1) })) }) });
+    expect(describeRelease(only, 1).detail).toBe(`Release stopped: ${msg.slice(0, -1)}. Nothing was sent.`);
   });
 
   it("submit fails after signing: that payout may have reached the chain, it is never counted as not sent", async () => {

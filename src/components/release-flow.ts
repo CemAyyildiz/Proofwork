@@ -1,3 +1,4 @@
+import { TxExpiredError } from "@/components/tx-window";
 import { isSignatureRejection, walletErrorMessage } from "@/wallet/onboarding";
 
 /** A release transaction the server prepared for one of the selected payouts. */
@@ -14,7 +15,7 @@ export interface ReleasedPayout {
 export interface ReleaseStop {
   /**
    * `cancelled`: the wallet declined to sign, nothing went out for this payout.
-   * `failed`: the server refused to prepare, or the wallet failed to sign; nothing went out for this payout.
+   * `failed`: the server refused to prepare, the wallet failed to sign, or the signed transaction expired before it was sent; nothing went out for this payout.
    * `unknown`: the signed transaction was handed over and the answer was lost or an error; it may be on chain.
    */
   kind: "cancelled" | "failed" | "unknown";
@@ -78,6 +79,8 @@ export async function releaseSelected({ submissionIds, prepare, sign, submit, on
     try {
       released.push(await submit({ opId: op.opId, signedXdr }));
     } catch (e) {
+      // Refused as expired before it was sent: nothing went out for this payout.
+      if (e instanceof TxExpiredError) return stopped({ kind: "failed", message: e.message }, 0);
       return stopped({ kind: "unknown", message: message(e) }, 1);
     }
   }
@@ -114,10 +117,12 @@ export function describeRelease(result: ReleaseResult, total: number): ReleaseOu
       return done === 0
         ? { tone: "muted", headline, detail: `${stop.message}. Nothing was sent.` }
         : { tone: "muted", headline, detail: `${stop.message}; ${unsent}` };
-    case "failed":
+    case "failed": {
+      const why = stop.message.replace(/\.$/, "");
       return done === 0
-        ? { tone: "fail", headline, detail: `Release stopped: ${stop.message}. Nothing was sent.` }
-        : { tone: "fail", headline, detail: `Release stopped: ${stop.message}; ${unsent}` };
+        ? { tone: "fail", headline, detail: `Release stopped: ${why}. Nothing was sent.` }
+        : { tone: "fail", headline, detail: `Release stopped: ${why}; ${unsent}` };
+    }
     case "unknown":
       return {
         tone: "fail",

@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { SIGN_WITHIN, throwIfExpired, TxExpiredError } from "@/components/tx-window";
 import { Button } from "@/components/ui/button";
 import { signTransaction } from "@/wallet/kit";
 import { isSignatureRejection, walletErrorMessage } from "@/wallet/onboarding";
@@ -76,12 +77,12 @@ export function EscrowActions({
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-3">
         {stage === "draft" && offerStep ? (
-          <Button variant={stepVariant} disabled={busy !== null || blocked} busy={busy === "deploy"} busyLabel="Waiting for wallet…" onClick={() => run("deploy")}>
+          <Button variant={stepVariant} disabled={busy !== null || blocked} busy={busy === "deploy"} busyLabel={SIGN_WITHIN} onClick={() => run("deploy")}>
             1 · Deploy escrow
           </Button>
         ) : null}
         {stage === "deployed" && offerStep ? (
-          <Button variant={stepVariant} disabled={busy !== null || blocked} busy={busy === "fund"} busyLabel="Waiting for wallet…" onClick={() => run("fund")}>
+          <Button variant={stepVariant} disabled={busy !== null || blocked} busy={busy === "fund"} busyLabel={SIGN_WITHIN} onClick={() => run("fund")}>
             2 · Fund budget
           </Button>
         ) : null}
@@ -132,6 +133,7 @@ export async function call<T = unknown>(campaignId: string, body: unknown): Prom
   });
   // A proxy or platform error page is HTML, not JSON: the status still says what happened.
   const json = (await res.json().catch(() => null)) as (T & { message?: string }) | null;
+  if (!res.ok) throwIfExpired(json);
   if (!res.ok || json === null) throw new Error(json?.message ?? `request failed (${res.status})`);
   return json;
 }
@@ -140,11 +142,12 @@ export async function call<T = unknown>(campaignId: string, body: unknown): Prom
  * What the funder reads when a step stops. A wallet rejection is theirs to
  * retry. Once the signed transaction was handed to the server it may have
  * reached the chain whatever the answer, so the page is refreshed before
- * anything is signed again.
+ * anything is signed again; unless the server says it expired unsent.
  */
 export function runError(step: "prepare" | "sign" | "submit", e: unknown): string {
   if (step === "sign" && isSignatureRejection(e)) return "Signature cancelled";
   const message = step === "sign" ? walletErrorMessage(e) : e instanceof Error ? e.message : "failed";
+  if (step === "submit" && e instanceof TxExpiredError) return `${message.replace(/\.$/, "")}. Nothing was sent.`;
   if (step === "submit") return `${message.replace(/\.$/, "")}. The transaction may have reached the chain: refresh the page before trying again.`;
   return message;
 }
