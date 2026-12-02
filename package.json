@@ -72,7 +72,9 @@
       "follow-redirects": "1.16.2",
       "sharp": "0.35.5",
       "source-map-js": "1.2.2",
-      "toml": "5.0.1"
+      "toml": "5.0.1",
+      "ws@>=7.0.0 <7.5.14": "7.5.14",
+      "ws@>=8.0.0 <8.23.0": "8.23.0"
     },
     "packageExtensions": {
       "drand-client": {

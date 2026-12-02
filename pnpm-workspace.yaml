@@ -11,8 +11,16 @@ overrides:
   toml: 5.0.1
   # follow-redirects advisories (credential headers, GHSA-mrwp-f3q8-3g9p): axios (via the wallet kit's appkit) allows 1.16.0, fix landed in 1.16.2
   follow-redirects: 1.16.2
+  # GHSA-37g9-w4hg-h9qr (pong memory exhaustion): ws 7 and 8 reach us only through the wallet kit's
+  # Solana and Reown deps, browser-side; patched in 7.5.14 and 8.23.0
+  "ws@>=7.0.0 <7.5.14": 7.5.14
+  "ws@>=8.0.0 <8.23.0": 8.23.0
 auditConfig:
   ignoreGhsas:
+    # cross-spawn command injection: Windows batch files only, reached only through eslint at lint time on
+    # macOS and Linux CI; never in the app or on the host. The patched 7.1.x/8.0.0 burst (2026-11-28/29) is
+    # left out until it has aged.
+    - GHSA-ghv9-86vm-4v8m
     # braces: no patched release exists. Reached only through eslint-config-next's fast-glob at lint time, on the repo's own patterns; never in the app bundle.
     - GHSA-vfj7-8cjw-p6xm
     # zod array-issue memory exhaustion: the app's own zod is 4.6.7 (patched). The remaining copies are zod 3 inside
