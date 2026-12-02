@@ -293,7 +293,7 @@ function Preview({ draft, days, closesAt }: { draft: Draft; days: number; closes
           >
             {reward ? figure(reward) : "0"}
           </p>
-          <p className="mt-2 text-sm font-semibold">USDC for every approved post</p>
+          <p className="mt-2 text-sm font-semibold">USDC per paid post</p>
           <div className="mt-5 flex min-h-6 gap-[3px]" aria-hidden="true">
             {shown > 0
               ? Array.from({ length: shown }, (_, i) => <span key={`${slots}-${i}`} className="h-6 min-w-0 flex-1 animate-pop rounded-[3px] bg-black/12" style={{ animationDelay: `${i * 12}ms` }} />)

@@ -267,7 +267,7 @@ function Hero({
             </p>
             <div className="pb-3">
               <p className="text-xl font-semibold">USDC{publicEnv.isMainnet ? "" : <span className="ml-2 font-mono text-[11px] uppercase tracking-[0.14em] text-white/55">testnet</span>}</p>
-              <p className="text-sm text-white/60">for every approved post</p>
+              <p className="text-sm text-white/60">per paid post</p>
               <p className="mt-2 max-w-[16rem] text-xs leading-relaxed text-white/55">
                 The escrow takes its 0.3% protocol fee from each payout, so {reward} arrives as {amount(netOfFee(c.rewardAmount))}.{" "}
                 {publicEnv.isMainnet ? "Paid in USDC on Stellar mainnet." : "Testnet USDC, not real money."}

@@ -457,7 +457,7 @@ function MoneyHero({ campaign: c, counts, meter, toPay, children }: { campaign: 
               <span className={small} style={{ fontVariationSettings: figureAxes(figure(c.rewardAmount), 64, 900) }}>
                 {figure(c.rewardAmount)}
               </span>
-              <span className="mt-2 block text-[13px] text-white/60">USDC for every approved post</span>
+              <span className="mt-2 block text-[13px] text-white/60">USDC per paid post</span>
             </p>
           </div>
         </div>

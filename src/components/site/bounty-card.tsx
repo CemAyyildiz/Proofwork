@@ -66,7 +66,7 @@ export function BountyCard({ b, now, className }: { b: BountyCardData; now: numb
           <p className={`text-[clamp(5.5rem,9vw,7.5rem)] leading-[0.8] ${FONT}`} style={{ fontVariationSettings: axes(62, 900) }}>
             {b.reward}
           </p>
-          <p className="mt-2 text-sm font-semibold">USDC for every approved post</p>
+          <p className="mt-2 text-sm font-semibold">USDC per paid post</p>
           {shown > 0 ? (
             <div className="mt-5 flex gap-[3px]" aria-hidden="true">
               {Array.from({ length: shown }, (_, i) => (
