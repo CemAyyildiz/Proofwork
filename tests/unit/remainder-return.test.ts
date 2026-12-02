@@ -1,11 +1,12 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EXPIRED_MESSAGE } from "@/lib/errors";
 
 vi.mock("@/wallet/kit", () => ({ signTransaction: async () => "" }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => undefined }) }));
 
-const { alreadyReturned, describeOutcome, describePrepareFailure, RemainderRequestError, RemainderReturn, signAndSubmit } = await import(
+const { afterOutcome, alreadyReturned, describeOutcome, describePrepareFailure, remainderCall, RemainderRequestError, RemainderReturn, signAndSubmit } = await import(
   "@/components/workspace/remainder-return"
 );
 
@@ -65,7 +66,7 @@ describe("signAndSubmit", () => {
   });
 
   it("an expired submit is not sent, says so once, and is marked for a fresh prepare", async () => {
-    const msg = "The transaction expired before it was sent: a wallet has about 2 minutes to sign. Press the button again and sign right away.";
+    const msg = EXPIRED_MESSAGE;
     const outcome = await signAndSubmit(OP, deps({ submit: () => Promise.reject(new TxExpiredError(msg)) }));
     expect(outcome).toEqual({ kind: "not_sent", message: msg, expired: true });
     if (outcome.kind === "returned") throw new Error("unreachable");
@@ -75,6 +76,30 @@ describe("signAndSubmit", () => {
   it("a server message that reads like a cancel is not taken for one", async () => {
     const outcome = await signAndSubmit(OP, deps({ submit: () => Promise.reject(new RemainderRequestError("request rejected", 502)) }));
     expect(outcome.kind).toBe("unknown");
+  });
+});
+
+describe("remainderCall", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("a 409 EXPIRED rejects with a TxExpiredError; a 409 CONFLICT does not", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ error: "EXPIRED", message: EXPIRED_MESSAGE }, { status: 409 }));
+    await expect(remainderCall("cmp_1", { action: "submit" })).rejects.toThrow(new TxExpiredError(EXPIRED_MESSAGE));
+    vi.stubGlobal("fetch", async () => Response.json({ error: "CONFLICT", message: "operation already submitted" }, { status: 409 }));
+    const refused = remainderCall("cmp_1", { action: "submit" });
+    await expect(refused).rejects.not.toBeInstanceOf(TxExpiredError);
+    await expect(refused).rejects.toMatchObject({ name: "RemainderRequestError", status: 409, message: "operation already submitted" });
+  });
+});
+
+describe("afterOutcome", () => {
+  it("keeps the prepared return for a cancel or a refusal, rebuilds after an expired or unknown one", () => {
+    expect(afterOutcome({ kind: "cancelled" })).toEqual({ phase: "confirm", keepPrepared: true });
+    expect(afterOutcome({ kind: "not_sent", message: "wallet locked" })).toEqual({ phase: "confirm", keepPrepared: true });
+    expect(afterOutcome({ kind: "not_sent", message: EXPIRED_MESSAGE, expired: true })).toEqual({ phase: "idle", keepPrepared: false });
+    expect(afterOutcome({ kind: "unknown", message: "fetch failed" })).toEqual({ phase: "idle", keepPrepared: false });
   });
 });
 

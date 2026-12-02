@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { EXPIRED_MESSAGE as EXPIRED } from "@/lib/errors";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => undefined }) }));
 vi.mock("@/wallet/kit", () => ({ signTransaction: async () => "" }));
@@ -6,8 +7,7 @@ vi.mock("@/wallet/kit", () => ({ signTransaction: async () => "" }));
 const { call, runError } = await import("@/components/escrow-actions");
 const { TxExpiredError } = await import("@/components/tx-window");
 const { payoutsCall } = await import("@/components/workspace/funder-api");
-
-const EXPIRED = "The transaction expired before it was sent: a wallet has about 2 minutes to sign. Press the button again and sign right away.";
+const { closeSubmitNotice } = await import("@/components/workspace/close-panel");
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -36,6 +36,14 @@ describe("escrow action requests", () => {
     const text = runError("submit", new TxExpiredError(EXPIRED));
     expect(text).toBe(`${EXPIRED.replace(/\.$/, "")}. Nothing was sent.`);
     expect(text).not.toMatch(/may have reached/);
+  });
+
+  it("a close submit refused as expired says nothing was sent; any other failure may have landed", () => {
+    expect(closeSubmitNotice(new TxExpiredError(EXPIRED))).toEqual({ tone: "fail", text: `${EXPIRED.slice(0, -1)}. Nothing was sent.` });
+    expect(closeSubmitNotice(new Error("request failed (502)"))).toEqual({
+      tone: "fail",
+      text: "The close may have reached the chain; refresh to see (request failed (502)).",
+    });
   });
 
   it("a wallet rejection reads as a cancelled signature", () => {

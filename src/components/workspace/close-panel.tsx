@@ -15,6 +15,12 @@ type Notice = { tone: "muted" | "fail"; text: string };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : walletErrorMessage(e));
 
+/** The line for a close submit the server did not confirm: an expired one was never sent, anything else may be on chain. */
+export function closeSubmitNotice(e: unknown): Notice {
+  if (e instanceof TxExpiredError) return { tone: "fail", text: `${e.message.replace(/\.$/, "")}. Nothing was sent.` };
+  return { tone: "fail", text: `The close may have reached the chain; refresh to see (${message(e)}).` };
+}
+
 /**
  * Close campaign: the one irreversible funder action, so it asks once more
  * before the wallet does. Every blocker is listed, and the button's title
@@ -84,8 +90,7 @@ export function ClosePanel({
       setConfirming(false);
       setNotice({ tone: "muted", text: "Campaign closed. The dispute resolver can now return the remainder." });
     } catch (e) {
-      if (e instanceof TxExpiredError) setNotice({ tone: "fail", text: `${e.message.replace(/\.$/, "")}. Nothing was sent.` });
-      else setNotice({ tone: "fail", text: `The close may have reached the chain; refresh to see (${message(e)}).` });
+      setNotice(closeSubmitNotice(e));
     } finally {
       setBusy(false);
       router.refresh();

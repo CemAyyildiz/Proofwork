@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { TxExpiredError } from "@/components/tx-window";
+import { EXPIRED_MESSAGE } from "@/lib/errors";
 import { describeRelease, releaseSelected, type PreparedRelease, type ReleaseDeps, type ReleaseOutcome } from "@/components/release-flow";
 
 const HASH = (n: number) => String(n).repeat(64).slice(0, 64);
@@ -115,7 +116,7 @@ describe("releaseSelected", () => {
   });
 
   it("submit refused as expired: stopped as failed, that payout counted as not sent", async () => {
-    const msg = "The transaction expired before it was sent: a wallet has about 2 minutes to sign. Press the button again and sign right away.";
+    const msg = EXPIRED_MESSAGE;
     const base = world(3);
     const submit = failOn(2, new TxExpiredError(msg), base.defaults.submit);
     const res = await releaseSelected({ submissionIds: IDS, prepare: base.prepare, sign: base.sign, submit });

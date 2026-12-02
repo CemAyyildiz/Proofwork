@@ -30,7 +30,7 @@ export class RemainderRequestError extends Error {
   }
 }
 
-async function remainderCall<T>(campaignId: string, body: unknown): Promise<T> {
+export async function remainderCall<T>(campaignId: string, body: unknown): Promise<T> {
   const res = await fetch(`/api/campaigns/${encodeURIComponent(campaignId)}/remainder`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -108,6 +108,16 @@ export function describeOutcome(o: Exclude<ReturnOutcome, { kind: "returned" }>)
 type Notice = { tone: "muted" | "fail"; text: string };
 
 /**
+ * Where the panel goes after an outcome that is not a return. A cancel or a
+ * refusal before sending leaves the same transaction to sign again; an
+ * unknown answer or an expired one does not, so the return is prepared again.
+ */
+export function afterOutcome(o: Exclude<ReturnOutcome, { kind: "returned" }>): { phase: "idle" | "confirm"; keepPrepared: boolean } {
+  const rebuild = o.kind === "unknown" || (o.kind === "not_sent" && o.expired === true);
+  return rebuild ? { phase: "idle", keepPrepared: false } : { phase: "confirm", keepPrepared: true };
+}
+
+/**
  * "Return remainder" for the campaign's dispute resolver. The server reads
  * the balance and the funder from chain and builds the one transfer; this
  * shows both before the wallet is asked, then signs in the resolver's own
@@ -147,10 +157,9 @@ export function RemainderReturn({ campaignId, resolver }: { campaignId: string; 
       return;
     }
     setNotice(describeOutcome(outcome));
-    // A cancel or a refusal before sending leaves the same transaction to sign again; an unknown answer or an expired one does not.
-    const rebuild = outcome.kind === "unknown" || (outcome.kind === "not_sent" && outcome.expired === true);
-    setPhase(rebuild ? "idle" : "confirm");
-    if (rebuild) setPrepared(null);
+    const next = afterOutcome(outcome);
+    setPhase(next.phase);
+    if (!next.keepPrepared) setPrepared(null);
   }
 
   if (done) {
