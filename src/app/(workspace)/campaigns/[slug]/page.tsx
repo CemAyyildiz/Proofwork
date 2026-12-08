@@ -14,12 +14,13 @@ import { LimitMeter } from "@/components/workspace/limit-meter";
 import { ax, figure, figureAxes, freeSlots, isZero, Label, Pieces, RiseWords, SlotLegend, SlotMeter } from "@/components/workspace/kit";
 import { ActivityLog, confirmedTx, Lifecycle, lifecycleNodes } from "@/components/workspace/lifecycle";
 import { CountUp } from "@/components/workspace/motion-bits";
-import { BOARD_HEADING_ID, BoardSelection, SelectForStep, SubmissionsBoard, type BoardRow, type PayLock } from "@/components/workspace/submissions-board";
+import { BOARD_HEADING_ID, BoardSelection, SelectForStep, SubmissionsBoard, type BoardRow, type PayLock, type WinnerBoard } from "@/components/workspace/submissions-board";
 import { funderLimits, sealedDualReviewEnabled } from "@/config/env";
 import { publicEnv } from "@/config/public-env";
 import type { Campaign, EscrowOp } from "@/db/schema";
 import { fromStroops, toStroops } from "@/escrow/amount";
-import { campaignStage, closeBlockers, countSubmissions, deadlinePassed, isReadyToPay, nextStep, type NextStep, type SubmissionCounts } from "@/domain/campaign-status";
+import { campaignStage, closeBlockers, countSubmissions, deadlinePassed, isReadyToPay, nextStep, winnerWindow, type NextStep, type SubmissionCounts } from "@/domain/campaign-status";
+import { ordinal, prizeSum } from "@/domain/prizes";
 import { currentUser } from "@/lib/current-user";
 import { formatDateShort, formatRelative, formatUsdc } from "@/lib/format";
 import { canManageCampaign } from "@/services/access";
@@ -55,8 +56,13 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
     payoutStatus: r.payout?.status ?? null,
     releaseTxHash: r.payout?.releaseTxHash ?? null,
     milestoneIndex: r.payout?.milestoneIndex ?? null,
+    place: r.payout?.place ?? null,
   }));
-  const counts = countSubmissions(subs.map((r) => ({ status: r.submission.status, payoutStatus: r.payout?.status ?? null, payoutAmount: r.payout?.amount ?? null })));
+  const counts = countSubmissions(
+    subs.map((r) => ({ status: r.submission.status, payoutStatus: r.payout?.status ?? null, payoutAmount: r.payout?.amount ?? null })),
+    winnerWindow(c, now),
+  );
+  const winners: WinnerBoard | null = c.prizes ? { prizes: c.prizes, picking: deadlinePassed(c, now), deadline: formatDateShort(c.deadlineAt) } : null;
   const stage = campaignStage(c, counts, now);
   const step = nextStep(stage, c, counts, now);
   const expired = step.kind === "expired";
@@ -86,7 +92,8 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
   const escrowShape = { budget: c.budget, reward: c.rewardAmount };
   // Passes to approve, all needing a new milestone, and an escrow the approve guard says has no room for one: Approve is blocked (the board's own rule).
   const passes = rows.filter((r) => isReadyToPay(r) && r.outcome === "PASS");
-  const noRoom = passes.length > 0 && passes.every((r) => r.payoutStatus === null) && freeSlots(rows, escrowShape) === 0;
+  // A winner campaign's prizes fit its budget by construction, so its passes never meet this.
+  const noRoom = winners === null && passes.length > 0 && passes.every((r) => r.payoutStatus === null) && freeSlots(rows, escrowShape) === 0;
   // What stands between the funder and the deploy or fund button below, for the Next step panel.
   const escrowFixes =
     walletStep === null
@@ -133,7 +140,7 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
       </MoneyHero>
 
       {/* The Next step panel can filter and tick the board below it, so both share one selection. */}
-      <BoardSelection rows={rows} closed={c.closedAt !== null} escrow={escrowShape} payLock={payLock}>
+      <BoardSelection rows={rows} closed={c.closedAt !== null} escrow={escrowShape} payLock={payLock} winners={winners}>
       <NextStepStrip campaign={c} step={step} viewer={user.pubkey} reviewer={user.roles.has("reviewer")} payLock={payLock} escrowFixes={escrowFixes} noRoom={noRoom} />
 
       <Lifecycle nodes={lifecycleNodes(c, stage, ops, now)} />
@@ -203,7 +210,7 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
                 ) : null
               }
             >
-              <SubmissionsBoard campaignId={c.id} funderPubkey={c.funderPubkey} rows={rows} counts={counts} closed={c.closedAt !== null} escrow={escrowShape} payLock={payLock} />
+              <SubmissionsBoard campaignId={c.id} funderPubkey={c.funderPubkey} rows={rows} counts={counts} closed={c.closedAt !== null} escrow={escrowShape} payLock={payLock} winners={winners} />
             </Section>
           ) : null}
 
@@ -232,7 +239,11 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
           <div className="rounded-[28px] border border-white/[0.07] bg-[#0d0d0d] p-6">
             <Label>Details</Label>
             <dl className="mt-4 space-y-3.5 text-sm">
-              <Fact label="Reward">{formatUsdc(c.rewardAmount)} per pass</Fact>
+              {c.prizes ? (
+                <Fact label="Prizes">{c.prizes.map((p, i) => `${ordinal(i + 1)} ${formatUsdc(p)}`).join(" · ")}</Fact>
+              ) : (
+                <Fact label="Reward">{formatUsdc(c.rewardAmount)} per pass</Fact>
+              )}
               <Fact label="Budget">{formatUsdc(c.budget)}</Fact>
               <Fact label="Created">{formatDateShort(c.createdAt)}</Fact>
               <Fact label="Deadline">{formatDateShort(c.deadlineAt)}</Fact>
@@ -427,6 +438,7 @@ function MoneyHero({ campaign: c, counts, meter, toPay, children }: { campaign: 
   const funded = c.fundedAt !== null;
   const hero = figure(funded ? (c.closedAt ? counts.paidAmount : leftOf(c.budget, counts.paidAmount)) : c.budget);
   const small = "block font-display text-[clamp(2.5rem,4.6vw,3.75rem)] leading-[0.82]";
+  const reward = c.prizes ? prizeSum(c.prizes) : c.rewardAmount;
   return (
     <section aria-label="Money" className="rounded-[30px] border border-white/[0.07] bg-[#0d0d0d] p-5 md:p-8">
       <div className="flex flex-wrap items-end gap-x-16 gap-y-8">
@@ -452,12 +464,14 @@ function MoneyHero({ campaign: c, counts, meter, toPay, children }: { campaign: 
             </p>
           </div>
           <div className="min-w-0">
-            <Label>Reward</Label>
+            <Label>{c.prizes ? "Prize pool" : "Reward"}</Label>
             <p className="mt-3">
-              <span className={small} style={{ fontVariationSettings: figureAxes(figure(c.rewardAmount), 64, 900) }}>
-                {figure(c.rewardAmount)}
+              <span className={small} style={{ fontVariationSettings: figureAxes(figure(reward), 64, 900) }}>
+                {figure(reward)}
               </span>
-              <span className="mt-2 block text-[13px] text-white/60">USDC per paid post</span>
+              <span className="mt-2 block text-[13px] text-white/60">
+                {c.prizes ? `USDC for ${plural(c.prizes.length, "winner", "winners")}` : "USDC per paid post"}
+              </span>
             </p>
           </div>
         </div>
@@ -476,7 +490,9 @@ function MoneyHero({ campaign: c, counts, meter, toPay, children }: { campaign: 
           {funded ? (
             <SlotLegend parts={meter.parts} />
           ) : (
-            <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-white/55">{`${meter.total} rewards once the budget is in escrow`}</p>
+            <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-white/55">
+              {c.prizes ? `${meter.total} ${meter.total === 1 ? "prize" : "prizes"}, given after the deadline` : `${meter.total} rewards once the budget is in escrow`}
+            </p>
           )}
           {children}
         </div>

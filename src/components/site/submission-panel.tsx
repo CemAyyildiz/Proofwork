@@ -1,7 +1,7 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { AppealButton } from "@/components/appeal-button";
-import { timelineView, type Stage, type XNotice } from "@/components/contributor-state";
+import { prizeStep, timelineView, type PrizeStep, type Stage, type XNotice } from "@/components/contributor-state";
 import { netOfFee } from "@/components/site/amount";
 import { Stamp } from "@/components/site/stamp";
 import { StepList, StepNote, StepRow } from "@/components/site/steps";
@@ -12,6 +12,7 @@ import { WalletOnboarding } from "@/components/wallet-onboarding";
 import { XConnectStep } from "@/components/x-connect";
 import { publicEnv } from "@/config/public-env";
 import type { Decision } from "@/db/schema";
+import { ordinal } from "@/domain/prizes";
 import { SIGNALS } from "@/domain/rubric";
 import { formatDateShort, formatUsdc, shortKey, truncateMiddle } from "@/lib/format";
 import type { MySubmission, PublicCampaign } from "@/services/submission";
@@ -57,7 +58,7 @@ export function SubmissionPanel({
     return (
       <>
         <PanelTitle>Your submission</PanelTitle>
-        <Timeline mine={mine} campaignOpen={c.open} />
+        <Timeline mine={mine} campaign={c} />
       </>
     );
   }
@@ -143,9 +144,10 @@ function passCount(d: Decision): number {
   return SIGNALS.filter((s) => d.signals[s.id] === true).length;
 }
 
-export function Timeline({ mine, campaignOpen }: { mine: MySubmission; campaignOpen: boolean }) {
+export function Timeline({ mine, campaign: c }: { mine: MySubmission; campaign: Pick<PublicCampaign, "open" | "prizes" | "closedAt" | "deadlineAt"> }) {
   const s = mine.submission;
-  const { recorded, unrecorded, reReviewPending, canAppeal, paid } = timelineView(mine, campaignOpen);
+  const view = timelineView(mine, c.open);
+  const { recorded, unrecorded, reReviewPending, canAppeal, paid } = view;
   const latest = recorded.at(-1) ?? null;
   const shownUrl = s.workUrl.replace(/^https:\/\//, "");
 
@@ -204,7 +206,9 @@ export function Timeline({ mine, campaignOpen }: { mine: MySubmission; campaignO
         </StepRow>
       ) : null}
 
-      {paid ? (
+      {c.prizes !== null ? (
+        <PrizeRow step={prizeStep(mine, view, c)} />
+      ) : paid ? (
         <StepRow
           state="done"
           title={
@@ -229,4 +233,62 @@ export function Timeline({ mine, campaignOpen }: { mine: MySubmission; campaignO
       )}
     </StepList>
   );
+}
+
+const placeName = (place: number | null) => (place === null ? "a prize" : `${ordinal(place)} place`);
+
+/** A winner campaign's last step: the place won and its release, or why there is none yet. */
+function PrizeRow({ step }: { step: PrizeStep }) {
+  switch (step.kind) {
+    case "paid":
+      return (
+        <StepRow
+          state="done"
+          title={
+            <>
+              Won {placeName(step.place)} · <span className="text-accent">{formatUsdc(step.amount)}</span> released
+            </>
+          }
+        >
+          <StepNote>{formatUsdc(netOfFee(step.amount))} reached your wallet after the escrow&rsquo;s 0.3% protocol fee.</StepNote>
+          <HashChip value={step.releaseTxHash} href={publicEnv.explorerTxUrl(step.releaseTxHash)} className="mt-2.5" />
+        </StepRow>
+      );
+    case "won":
+      return (
+        <StepRow state="current" title={`Won ${placeName(step.place)} · ${formatUsdc(step.amount)}`}>
+          <StepNote>Released from escrow to your wallet once the funder signs.</StepNote>
+        </StepRow>
+      );
+    case "not-selected":
+      return (
+        <StepRow state="pending" title="Not selected">
+          <StepNote>The campaign closed without a prize for this post. The funder picks the winners among the passes.</StepNote>
+        </StepRow>
+      );
+    case "picking":
+      return (
+        <StepRow state="current" title="Prize">
+          <StepNote>The deadline has passed. The funder is picking the winners among the passes.</StepNote>
+        </StepRow>
+      );
+    case "after-deadline":
+      return (
+        <StepRow state="pending" title="Prize">
+          <StepNote>Your post is eligible. The funder picks the winners after the deadline.</StepNote>
+        </StepRow>
+      );
+    case "needs-pass":
+      return (
+        <StepRow state="pending" title="Prize">
+          <StepNote>Only passes can win a prize.</StepNote>
+        </StepRow>
+      );
+    case "if-passes":
+      return (
+        <StepRow state="pending" title="Prize">
+          <StepNote>If it passes, the funder can pick it as a winner after the deadline.</StepNote>
+        </StepRow>
+      );
+  }
 }

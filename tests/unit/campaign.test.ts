@@ -63,12 +63,12 @@ vi.mock("@/escrow", () => ({ getEscrow: () => world.escrow, getPlatformKeys: () 
 const base = {
   title: "Campaign",
   brief: "A brief long enough to pass validation.",
-  rewardAmount: "10",
+  prizes: ["10"],
   deadlineAt: new Date(Date.now() + 86_400_000).toISOString(),
   disputeResolverPubkey: Keypair.random().publicKey(),
 };
 
-describe("createCampaignSchema reward cap", () => {
+describe("createCampaignSchema prizes", () => {
   it("accepts only the founder-sealed mode flag and strips client-supplied reviewer wallets", () => {
     const parsed = createCampaignSchema.parse({
       ...base,
@@ -82,38 +82,45 @@ describe("createCampaignSchema reward cap", () => {
     expect(parsed).not.toHaveProperty("releaseSignerPubkey");
   });
 
+  it("per-post mode is no longer creatable: a reward without prizes fails, and a reward beside prizes is dropped", () => {
+    const res = createCampaignSchema.safeParse({ ...base, prizes: undefined, rewardAmount: "10", budget: "100" });
+    expect(res.success).toBe(false);
+    expect(res.error?.issues).toEqual([expect.objectContaining({ path: ["prizes"] })]);
+    expect(createCampaignSchema.parse({ ...base, rewardAmount: "10", budget: "100" })).not.toHaveProperty("rewardAmount");
+  });
+
   it.each([
-    ["490", true],
-    ["499.9999999", true],
-    ["500", false],
-    ["10", true],
-  ])("budget %s at reward 10 accepted: %s", (budget, ok) => {
-    expect(createCampaignSchema.safeParse({ ...base, budget }).success).toBe(ok);
+    [["50", "30", "20"], "100", true],
+    [["50", "30", "20"], "150", true],
+    [["50", "30", "20.0000001"], "100", false],
+  ])("prizes %j within budget %s accepted: %s", (prizes, budget, ok) => {
+    const res = createCampaignSchema.safeParse({ ...base, prizes, budget });
+    expect(res.success).toBe(ok);
+    if (!ok) expect(res.error?.issues).toEqual([expect.objectContaining({ path: ["prizes"], message: "the prizes add up to more than the budget" })]);
   });
 
-  it("floor(budget / reward) = 50 fails on budget with the cap message", () => {
-    const res = createCampaignSchema.safeParse({ ...base, rewardAmount: "0.1", budget: "5" });
+  it("49 prizes are accepted, 50 fail with the escrow cap message", () => {
+    expect(createCampaignSchema.safeParse({ ...base, prizes: Array<string>(49).fill("1"), budget: "49" }).success).toBe(true);
+    const res = createCampaignSchema.safeParse({ ...base, prizes: Array<string>(50).fill("1"), budget: "50" });
     expect(res.success).toBe(false);
-    expect(res.error?.issues).toEqual([
-      expect.objectContaining({ path: ["budget"], message: "budget covers more than 49 rewards; the escrow holds 49 reward milestones" }),
-    ]);
+    expect(res.error?.issues).toEqual([expect.objectContaining({ path: ["prizes"], message: "at most 49 prizes; the escrow holds 49 prize milestones" })]);
   });
 
-  it("floor(budget / reward) = 49 is accepted", () => {
-    expect(createCampaignSchema.safeParse({ ...base, rewardAmount: "0.1", budget: "4.9999999" }).success).toBe(true);
+  it("an empty list, a zero prize or a malformed one fails on that prize", () => {
+    expect(createCampaignSchema.safeParse({ ...base, prizes: [], budget: "10" }).error?.issues).toEqual([expect.objectContaining({ path: ["prizes"] })]);
+    expect(createCampaignSchema.safeParse({ ...base, prizes: ["5", "0"], budget: "10" }).error?.issues).toEqual([expect.objectContaining({ path: ["prizes", 1] })]);
+    expect(createCampaignSchema.safeParse({ ...base, prizes: ["1.12345678"], budget: "10" }).error?.issues).toEqual([expect.objectContaining({ path: ["prizes", 0] })]);
   });
 
-  it("a zero reward fails the parse instead of dividing by zero", () => {
-    const res = createCampaignSchema.safeParse({ ...base, rewardAmount: "0", budget: "100" });
-    expect(res.success).toBe(false);
-    expect(res.error?.issues).toEqual([expect.objectContaining({ path: ["rewardAmount"] })]);
+  it("prizes are stored canonical", () => {
+    expect(createCampaignSchema.parse({ ...base, prizes: [" 5.50 ", "2.0000000"], budget: "10" }).prizes).toEqual(["5.5", "2"]);
   });
 
   it("a route on the schema answers VALIDATION 400", async () => {
     const route = jsonRoute(createCampaignSchema, async () => ({ ok: true }));
-    const res = await route(new Request("http://test/api/campaigns", { method: "POST", body: JSON.stringify({ ...base, budget: "500" }) }));
+    const res = await route(new Request("http://test/api/campaigns", { method: "POST", body: JSON.stringify({ ...base, budget: "5" }) }));
     expect(res.status).toBe(400);
-    expect(await res.json()).toMatchObject({ error: "VALIDATION", details: { issues: [{ path: ["budget"] }] } });
+    expect(await res.json()).toMatchObject({ error: "VALIDATION", details: { issues: [{ path: ["prizes"] }] } });
   });
 });
 
@@ -170,6 +177,15 @@ async function campaignRow(id: string): Promise<Campaign> {
   if (!c) throw new Error("campaign missing");
   return c;
 }
+
+describe("winner campaign creation", () => {
+  it("stores the prize list by place and the largest prize as the reward", async () => {
+    const c = await createCampaign(createCampaignSchema.parse({ ...base, prizes: ["20", "50", "30"], budget: "100" }), actor, LIMITS, conn);
+    expect(c.prizes).toEqual(["20", "50", "30"]);
+    expect(c.rewardAmount).toBe("50.0000000");
+    expect((await campaignRow(c.id)).prizes).toEqual(["20", "50", "30"]);
+  });
+});
 
 describe("founder-sealed campaign creation", () => {
   const SEALED_ADMIN = Keypair.random().publicKey();
@@ -1210,6 +1226,8 @@ describe("caps and readiness through the routes and pages", () => {
       decisionHash: "h",
       ledgerKey: "pw:s1",
     });
+    // A winner campaign's places are given after its deadline: move it into the past.
+    await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 60_000) }).where(eq(campaigns.id, campaignId));
   }
 
   async function contractOf(id: string): Promise<string> {
@@ -1240,7 +1258,7 @@ describe("caps and readiness through the routes and pages", () => {
 
     // After a 10 USDC release the line follows the chain, not the 40 USDC budget.
     await passedSubmission(id);
-    expect((await payoutsCall(id, { action: "approve", submissionIds: ["sub_1"] })).status).toBe(200);
+    expect((await payoutsCall(id, { action: "approve", winners: [{ submissionId: "sub_1", place: 1 }] })).status).toBe(200);
     const prepared = await payoutsCall(id, { action: "prepare", kind: "release", submissionIds: ["sub_1"] });
     const op = ((await prepared.json()) as { ops: Array<{ opId: string; unsignedXdr: string }> }).ops[0];
     if (!op) throw new Error("no release prepared");
@@ -1277,12 +1295,32 @@ describe("caps and readiness through the routes and pages", () => {
     expect(balanceWarning(stderr)).toMatchObject({ level: "warn", slug, err: "balance read timed out" });
   });
 
+  it("a winner campaign's passes get a place picker, locked until the deadline, and no tick-all button", async () => {
+    const { id, slug } = await created("40");
+    await escrowStep(id, "deploy");
+    await escrowStep(id, "fund");
+    await passedSubmission(id);
+    await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() + 86_400_000) }).where(eq(campaigns.id, id));
+    const before = await campaignPage(slug);
+    expect(before).toMatch(/<select aria-label="Place for s1"[^>]*disabled=""/);
+    expect(before).toContain("Winners are picked after the deadline");
+    expect(before).not.toContain("Pick winners");
+    expect(before).toContain("1st 10 USDC");
+
+    await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 60_000) }).where(eq(campaigns.id, id));
+    const after = await campaignPage(slug);
+    expect(after).toMatch(/<select aria-label="Place for s1"(?![^>]*disabled="")/);
+    expect(after).toContain("Pick winners");
+    expect(after).toContain("Pick winners on the board");
+    expect(after).not.toMatch(/Select the \d+ ready/);
+  });
+
   it("an approved payout renders selectable, and Release starts at 0 with a hint until it is ticked", async () => {
     const { id, slug } = await created("40");
     await escrowStep(id, "deploy");
     await escrowStep(id, "fund");
     await passedSubmission(id);
-    expect((await payoutsCall(id, { action: "approve", submissionIds: ["sub_1"] })).status).toBe(200);
+    expect((await payoutsCall(id, { action: "approve", winners: [{ submissionId: "sub_1", place: 1 }] })).status).toBe(200);
     const html = await campaignPage(slug);
     expect(html).toMatch(/<input type="checkbox"/);
     expect(disabled(html, "Release 0 payouts")).toBe(true);
@@ -1327,6 +1365,8 @@ describe("caps and readiness through the routes and pages", () => {
       ledgerKey: "pw:s1",
     });
 
+    await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 60_000) }).where(eq(campaigns.id, id));
+
     // From here the wallet has no account at all, and nothing below may ask.
     horizon = () => ({ status: 404, body: { status: 404 } });
     asked = [];
@@ -1335,7 +1375,7 @@ describe("caps and readiness through the routes and pages", () => {
     expect(html).toContain("Submissions and payouts");
     expect(html).not.toContain("Wallet readiness");
 
-    expect((await payoutsCall(id, { action: "approve", submissionIds: ["sub_1"] })).status).toBe(200);
+    expect((await payoutsCall(id, { action: "approve", winners: [{ submissionId: "sub_1", place: 1 }] })).status).toBe(200);
     for (const kind of ["release", "close"] as const) {
       const prepared = await payoutsCall(id, kind === "release" ? { action: "prepare", kind, submissionIds: ["sub_1"] } : { action: "prepare", kind });
       expect(prepared.status).toBe(200);

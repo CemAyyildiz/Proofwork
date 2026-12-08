@@ -1,0 +1,210 @@
+import { eq } from "drizzle-orm";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Db } from "@/db/client";
+import { campaigns, decisions, escrowOps, payouts, submissions } from "@/db/schema";
+import { FakeEscrow } from "@/escrow/fake";
+import { confirmDeploy, confirmFund, prepareDeploy, prepareFund, submissionCountsFor } from "@/services/campaign";
+import { approveForPayout, approveWinners, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp, type Winner } from "@/services/payout";
+import { makeTestDb } from "./db";
+import { LIMITS, openGate } from "./funder-wallet";
+
+/**
+ * Winner campaigns through the payout service: the funder gives places to
+ * eligible passes after the deadline, each place pays its own prize, and the
+ * passes left without one are not selected. FakeEscrow stands in for the chain.
+ */
+const FUNDER = "G_FUNDER";
+const actor = { pubkey: FUNDER, platformAdmin: "G_ADMIN", platformOps: "G_OPS" };
+const CAMPAIGN = "cmp_w";
+const PRIZES = ["50", "30", "20"];
+
+let conn: Db;
+let close: () => Promise<void>;
+let escrow: FakeEscrow;
+
+beforeEach(async () => {
+  ({ db: conn, close } = await makeTestDb());
+  escrow = new FakeEscrow();
+  await conn.insert(campaigns).values({
+    id: CAMPAIGN,
+    slug: "contest-1",
+    title: "Contest",
+    brief: "A brief long enough to pass validation.",
+    rewardAmount: "50",
+    prizes: PRIZES,
+    budget: "100",
+    deadlineAt: new Date(Date.now() + 86_400_000),
+    funderPubkey: FUNDER,
+    disputeResolverPubkey: "G_DR",
+  });
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await close();
+});
+
+async function funded(): Promise<string> {
+  const d = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
+  const { contractId } = await confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn);
+  const f = await prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn);
+  await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, conn);
+  return contractId;
+}
+
+async function pass(n: number): Promise<string> {
+  const id = `sub_${n}`;
+  await conn.insert(submissions).values({ id, shortId: `s${n}`, campaignId: CAMPAIGN, contributorPubkey: `G_C${n}`, workUrl: `https://x.com/a/status/${n}`, status: "decided" });
+  await conn.insert(decisions).values({
+    id: `dec_${n}`,
+    submissionId: id,
+    reviewerPubkey: "G_REV",
+    outcome: "PASS",
+    reasonCode: "R00_PASS",
+    signals: {},
+    note: "",
+    canonicalJson: "{}",
+    decisionHash: "h",
+    ledgerKey: `pw:s${n}`,
+  });
+  return id;
+}
+
+/** Funded, with `count` passes, and the deadline moved into the past unless `open`. */
+async function contest(count: number, open = false): Promise<{ contractId: string; ids: string[] }> {
+  const contractId = await funded();
+  const ids: string[] = [];
+  for (let n = 1; n <= count; n++) ids.push(await pass(n));
+  if (!open) await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 60_000) }).where(eq(campaigns.id, CAMPAIGN));
+  return { contractId, ids };
+}
+
+const award = (winners: Winner[]) => approveWinners(CAMPAIGN, winners, { pubkey: FUNDER }, escrow, conn);
+const w = (n: number, place: number): Winner => ({ submissionId: `sub_${n}`, place });
+const payoutOf = async (submissionId: string) => (await conn.select().from(payouts).where(eq(payouts.submissionId, submissionId)))[0];
+const appends = async () => conn.select().from(escrowOps).where(eq(escrowOps.kind, "append_milestones"));
+
+async function releaseAll(ids: string[]): Promise<void> {
+  for (;;) {
+    const [op] = await prepareReleaseOp(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn);
+    if (!op) return;
+    await confirmReleaseOp({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn);
+  }
+}
+
+async function closeCampaign(): Promise<void> {
+  const op = await prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn);
+  await confirmClose({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn);
+}
+
+describe("approveWinners", () => {
+  it("3 prizes, 5 passes: places 1–3 each pay their own prize, and the 2 others are not selected after close", async () => {
+    const { contractId, ids } = await contest(5);
+    const res = await award([w(3, 1), w(1, 2), w(5, 3)]);
+    expect(res.appended).toBe(3);
+
+    const ms = (await escrow.getEscrow(contractId)).milestones;
+    expect(ms.slice(1).map((m) => [m.description, m.amount, m.receiver])).toEqual(
+      expect.arrayContaining([
+        ["s3 #1 https://x.com/a/status/3", "50", "G_C3"],
+        ["s1 #2 https://x.com/a/status/1", "30", "G_C1"],
+        ["s5 #3 https://x.com/a/status/5", "20", "G_C5"],
+      ]),
+    );
+    expect(await payoutOf("sub_3")).toMatchObject({ place: 1, amount: "50.0000000", status: "approved" });
+    expect(await payoutOf("sub_1")).toMatchObject({ place: 2, amount: "30.0000000", status: "approved" });
+    expect(await payoutOf("sub_5")).toMatchObject({ place: 3, amount: "20.0000000", status: "approved" });
+
+    await releaseAll(ids);
+    for (const id of ["sub_1", "sub_3", "sub_5"]) expect((await payoutOf(id))?.status).toBe("released");
+    // Every place is given: the two passes left over are not ready to pay, so nothing waits on the funder.
+    expect((await submissionCountsFor([CAMPAIGN], conn)).get(CAMPAIGN)).toMatchObject({ paid: 3, readyToPay: 0, paidAmount: "100" });
+
+    await closeCampaign();
+    expect(await payoutOf("sub_2")).toBeUndefined();
+    expect(await payoutOf("sub_4")).toBeUndefined();
+    const rest = await conn.select().from(submissions).where(eq(submissions.status, "decided"));
+    expect(rest.map((s) => s.id).sort()).toEqual(["sub_2", "sub_4"]);
+  });
+
+  it("refuses before the deadline with nothing on chain", async () => {
+    const { contractId } = await contest(2, true);
+    await expect(award([w(1, 1)])).rejects.toMatchObject({ code: "CONFLICT", message: "winners are picked after the deadline" });
+    expect((await escrow.getEscrow(contractId)).milestones).toHaveLength(1);
+    expect(await appends()).toHaveLength(0);
+  });
+
+  it("before the deadline the passes do not count as ready to pay; after it they do while places are free", async () => {
+    await contest(2, true);
+    expect((await submissionCountsFor([CAMPAIGN], conn)).get(CAMPAIGN)).toMatchObject({ readyToPay: 0 });
+    await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 60_000) }).where(eq(campaigns.id, CAMPAIGN));
+    expect((await submissionCountsFor([CAMPAIGN], conn)).get(CAMPAIGN)).toMatchObject({ readyToPay: 2 });
+  });
+
+  it("refuses a place another submission holds, and the same place twice in one request, with nothing on chain", async () => {
+    const { contractId } = await contest(3);
+    await award([w(1, 1)]);
+    const before = (await escrow.getEscrow(contractId)).milestones.length;
+    await expect(award([w(2, 1)])).rejects.toMatchObject({ code: "CONFLICT", message: "place 1 is already given to s1" });
+    await expect(award([w(2, 2), w(3, 2)])).rejects.toMatchObject({ code: "CONFLICT", message: "place 2 is given twice" });
+    expect((await escrow.getEscrow(contractId)).milestones).toHaveLength(before);
+    expect(await appends()).toHaveLength(1);
+  });
+
+  it("refuses moving a winner to another place", async () => {
+    await contest(2);
+    await award([w(1, 1)]);
+    await expect(award([w(1, 2)])).rejects.toMatchObject({ code: "CONFLICT", message: "s1 already holds place 1" });
+    // Approving again at its own place resumes, with no second append.
+    await expect(award([w(1, 1)])).resolves.toEqual({ appended: 0, txHash: "" });
+  });
+
+  it.each([0, 4])("refuses place %i on a 3-prize campaign as a validation error", async (place) => {
+    const { contractId } = await contest(1);
+    await expect(award([w(1, place)])).rejects.toMatchObject({ code: "VALIDATION" });
+    expect((await escrow.getEscrow(contractId)).milestones).toHaveLength(1);
+  });
+
+  it("a place whose milestone landed before its payout was recorded is still held", async () => {
+    const { contractId } = await contest(2);
+    const read = escrow.getEscrow.bind(escrow);
+    let reads = 0;
+    // Reads: initial, append verify, then the post-append re-read, which dies here.
+    vi.spyOn(escrow, "getEscrow").mockImplementation(async (id) => {
+      reads += 1;
+      if (reads === 3) throw new Error("rpc down");
+      return read(id);
+    });
+    await expect(award([w(1, 1)])).rejects.toThrow("rpc down");
+    expect(await payoutOf("sub_1")).toBeUndefined();
+
+    await expect(award([w(2, 1)])).rejects.toMatchObject({ code: "CONFLICT", message: "place 1 is already given to s1" });
+    await expect(award([w(1, 2)])).rejects.toMatchObject({ code: "CONFLICT", message: "s1 already holds place 1" });
+    await award([w(1, 1)]);
+    expect(await payoutOf("sub_1")).toMatchObject({ place: 1, amount: "50.0000000", status: "approved" });
+    expect((await read(contractId)).milestones).toHaveLength(2);
+  });
+
+  it("fewer winners: 1 of 3 places given, released and closed; the unassigned prizes stay for the remainder", async () => {
+    const { contractId, ids } = await contest(3);
+    await award([w(2, 1)]);
+    await releaseAll(ids);
+    expect((await escrow.getEscrow(contractId)).balance).toBe("50");
+    await closeCampaign();
+    expect((await conn.select().from(campaigns).where(eq(campaigns.id, CAMPAIGN)))[0]?.closedAt).toBeInstanceOf(Date);
+    expect((await escrow.getEscrow(contractId)).milestones[0]?.disputed).toBe(true);
+  });
+
+  it("a winner campaign takes places, never a per-post approval, and a per-post campaign never takes places", async () => {
+    await contest(1);
+    await expect(approveForPayout(CAMPAIGN, ["sub_1"], { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({ code: "VALIDATION" });
+    await conn.update(campaigns).set({ prizes: null }).where(eq(campaigns.id, CAMPAIGN));
+    await expect(award([w(1, 1)])).rejects.toMatchObject({ code: "VALIDATION" });
+    expect(await appends()).toHaveLength(0);
+  });
+
+  it("only the funder gives places", async () => {
+    await contest(1);
+    await expect(approveWinners(CAMPAIGN, [w(1, 1)], { pubkey: "G_OTHER" }, escrow, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+});

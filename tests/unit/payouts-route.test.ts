@@ -2,7 +2,7 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
-import { campaigns, decisions, sealedReviews, submissions } from "@/db/schema";
+import { campaigns, decisions, payouts as payoutRows, sealedReviews, submissions } from "@/db/schema";
 import { FakeEscrow } from "@/escrow/fake";
 import { LIMITS, openGate } from "./funder-wallet";
 import { makeTestDb } from "./db";
@@ -188,5 +188,89 @@ describe("payout and escrow input bounds", () => {
       expect((await payouts({ action: "prepare", kind: "close" }, id)).status).toBe(400);
       expect((await call(escrowRoute, { action: "abandon" }, id)).status).toBe(400);
     }
+  });
+});
+
+describe("payouts route, winner campaign", () => {
+  /** A funded 3-prize campaign with PASS submissions s1..s{count}; the deadline is past unless `open`. */
+  async function contest(count: number, open = false): Promise<void> {
+    await conn.insert(campaigns).values({
+      id: CAMPAIGN,
+      slug: "contest-1",
+      title: "Contest",
+      brief: "A brief long enough to pass validation.",
+      rewardAmount: "50",
+      prizes: ["50", "30", "20"],
+      budget: "100",
+      deadlineAt: new Date(Date.now() + 86_400_000),
+      funderPubkey: FUNDER,
+      disputeResolverPubkey: "G_DR",
+    });
+    const actor = { pubkey: FUNDER, platformAdmin: "G_ADMIN", platformOps: "G_OPS" };
+    const d = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
+    await confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn);
+    const f = await prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn);
+    await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, conn);
+    for (let n = 1; n <= count; n++) {
+      await conn.insert(submissions).values({ id: `sub_${n}`, shortId: `s${n}`, campaignId: CAMPAIGN, contributorPubkey: `G_C${n}`, workUrl: `https://x.com/a/status/${n}`, status: "decided" });
+      await conn.insert(decisions).values({
+        id: `dec_${n}`,
+        submissionId: `sub_${n}`,
+        reviewerPubkey: "G_REV",
+        outcome: "PASS",
+        reasonCode: "R00_PASS",
+        signals: {},
+        note: "",
+        canonicalJson: "{}",
+        decisionHash: "h",
+        ledgerKey: `pw:s${n}`,
+      });
+    }
+    if (!open) await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 60_000) }).where(eq(campaigns.id, CAMPAIGN));
+    as(FUNDER);
+  }
+
+  it("gives places: the amount comes from the stored prize list, never from the body", async () => {
+    await contest(2);
+    const res = await payouts({ action: "approve", winners: [{ submissionId: "sub_2", place: 1, amount: "999" }, { submissionId: "sub_1", place: 3 }] });
+    expect(res.status).toBe(200);
+    const rows = await conn.select().from(payoutRows);
+    expect(rows.map((p) => [p.submissionId, p.place, p.amount]).sort()).toEqual([
+      ["sub_1", 3, "20.0000000"],
+      ["sub_2", 1, "50.0000000"],
+    ]);
+  });
+
+  it("answers 409 before the deadline", async () => {
+    await contest(1, true);
+    const res = await payouts({ action: "approve", winners: [{ submissionId: "sub_1", place: 1 }] });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "CONFLICT", message: "winners are picked after the deadline" });
+  });
+
+  it("answers 409 for a place given twice or already held", async () => {
+    await contest(3);
+    expect((await payouts({ action: "approve", winners: [{ submissionId: "sub_1", place: 2 }, { submissionId: "sub_2", place: 2 }] })).status).toBe(409);
+    expect((await payouts({ action: "approve", winners: [{ submissionId: "sub_1", place: 2 }] })).status).toBe(200);
+    expect((await payouts({ action: "approve", winners: [{ submissionId: "sub_3", place: 2 }] })).status).toBe(409);
+    expect(await conn.select().from(payoutRows)).toHaveLength(1);
+  });
+
+  it("answers 400 for a place outside the prize list or a malformed selection", async () => {
+    await contest(2);
+    for (const body of [
+      { action: "approve", winners: [{ submissionId: "sub_1", place: 4 }] },
+      { action: "approve", winners: [{ submissionId: "sub_1", place: 0 }] },
+      { action: "approve", winners: [{ submissionId: "sub_1", place: 1.5 }] },
+      { action: "approve", winners: [{ submissionId: "sub_1", place: 1 }, { submissionId: "sub_1", place: 2 }] },
+      { action: "approve", winners: [] },
+      { action: "approve" },
+      { action: "approve", submissionIds: ["sub_1"], winners: [{ submissionId: "sub_2", place: 1 }] },
+      // A winner campaign is not approved per post.
+      { action: "approve", submissionIds: ["sub_1"] },
+    ]) {
+      expect((await payouts(body)).status).toBe(400);
+    }
+    expect(await conn.select().from(payoutRows)).toHaveLength(0);
   });
 });

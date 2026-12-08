@@ -65,12 +65,26 @@ export function leftOf(budget: string, paid: string): string {
  * no submission can fill them any more.
  */
 export function slotParts(
-  c: Pick<Campaign, "budget" | "rewardAmount"> & Partial<Pick<Campaign, "deadlineAt" | "closedAt">>,
+  c: Pick<Campaign, "budget" | "rewardAmount"> & Partial<Pick<Campaign, "deadlineAt" | "closedAt" | "prizes">>,
   counts: SubmissionCounts,
   now?: Date,
 ): { total: number; parts: Slots[] } {
-  const total = slotCount(c.budget, c.rewardAmount);
   const ended = (c.closedAt ?? null) !== null || (now !== undefined && c.deadlineAt !== undefined && deadlinePassed({ deadlineAt: c.deadlineAt }, now));
+  if (c.prizes) {
+    // One slot per place. Passes take no place until the funder gives one, so review and eligible passes are not drawn.
+    const total = c.prizes.length;
+    const taken = counts.paid + counts.awaitingSignature + counts.unfinished;
+    return {
+      total,
+      parts: [
+        { key: "paid", n: counts.paid, label: "paid" },
+        { key: "signature", n: counts.awaitingSignature, label: "to release" },
+        { key: "ready", n: counts.unfinished, label: "to approve" },
+        { key: "left", n: Math.max(0, total - taken), label: ended ? "places not given" : "places open" },
+      ],
+    };
+  }
+  const total = slotCount(c.budget, c.rewardAmount);
   const taken = counts.paid + counts.awaitingSignature + counts.readyToPay + counts.inReview;
   return {
     total,

@@ -505,7 +505,7 @@ function campaignBody(title = "Launch week") {
   return {
     title,
     brief: "Post about the testnet launch and tag the project account.",
-    rewardAmount: "10",
+    prizes: ["10"],
     budget: "100",
     deadlineAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
     disputeResolverPubkey: Keypair.random().publicKey(),
@@ -730,6 +730,8 @@ async function passedSubmission(campaignId: string): Promise<string> {
     decisionHash: "h",
     ledgerKey: "pw:s1",
   });
+  // A winner campaign's places are given after its deadline: move it into the past.
+  await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 60_000) }).where(eq(campaigns.id, campaignId));
   return contributor;
 }
 
@@ -807,7 +809,7 @@ describe("a revoked funder", () => {
     expect(list).toContain("Campaigns you funded");
     expect(list).not.toContain("New campaign");
 
-    const approve = await payoutsCall(id, { action: "approve", submissionIds: ["sub_1"] });
+    const approve = await payoutsCall(id, { action: "approve", winners: [{ submissionId: "sub_1", place: 1 }] });
     expect(approve.status).toBe(200);
     expect((await conn.select().from(payouts))[0]).toMatchObject({ submissionId: "sub_1", status: "approved" });
 
@@ -918,7 +920,7 @@ describe("a revoked funder", () => {
     await escrowStep(id, "deploy");
     await escrowStep(id, "fund");
     await passedSubmission(id);
-    expect((await payoutsCall(id, { action: "approve", submissionIds: ["sub_1"] })).status).toBe(200);
+    expect((await payoutsCall(id, { action: "approve", winners: [{ submissionId: "sub_1", place: 1 }] })).status).toBe(200);
     await changeRole({ pubkey: OTHER, role: "funder", action: "grant" }, { via: "script" }, conn);
 
     const release = await prepared(id, "release");
@@ -950,7 +952,7 @@ describe("a revoked funder", () => {
     await escrowStep(id, "deploy");
     await escrowStep(id, "fund");
     await passedSubmission(id);
-    expect((await payoutsCall(id, { action: "approve", submissionIds: ["sub_1"] })).status).toBe(200);
+    expect((await payoutsCall(id, { action: "approve", winners: [{ submissionId: "sub_1", place: 1 }] })).status).toBe(200);
     const tooMany = Array.from({ length: 51 }, (_, i) => `sub_${i}`);
     for (const body of [
       { action: "prepare", kind: "release" },

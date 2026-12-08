@@ -80,7 +80,7 @@ export function stepOwner(
 export const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /** Short label and one explanatory line for a next step, shared by the list row and the campaign page. */
-export function describeStep(step: NextStep, c: Pick<Campaign, "budget" | "rewardAmount">): { title: string; body: string } {
+export function describeStep(step: NextStep, c: Pick<Campaign, "budget" | "rewardAmount"> & Partial<Pick<Campaign, "prizes">>): { title: string; body: string } {
   const n = step.count ?? 0;
   switch (step.kind) {
     case "deploy":
@@ -92,6 +92,9 @@ export function describeStep(step: NextStep, c: Pick<Campaign, "budget" | "rewar
     case "release":
       return { title: `Release ${n}`, body: `${plural(n, "payout is", "payouts are")} approved on chain and waiting for your signature. The reward moves when you sign.` };
     case "approve":
+      if (c.prizes) {
+        return { title: "Pick winners", body: `${plural(n, "pass is", "passes are")} eligible. Give each winner a place on the board; the place sets the prize.` };
+      }
       return { title: `Approve ${n}`, body: `${plural(n, "submission", "submissions")} passed review. Approve the ones you want to pay: ${formatUsdc(c.rewardAmount)} each.` };
     case "review":
       return { title: `Review ${n}`, body: "A reviewer scores each submission against the rubric. Passes come back here to pay." };

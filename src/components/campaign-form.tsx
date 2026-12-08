@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 import { ax, figure, figureAxes, stroopsOf } from "@/components/workspace/kit";
 import { LimitMeter } from "@/components/workspace/limit-meter";
+import { equalSplit, MAX_PRIZES, ordinal } from "@/domain/prizes";
 import { fromStroops, toStroops } from "@/escrow/amount";
 import { formatDateShort, formatUsdc } from "@/lib/format";
 
@@ -25,8 +26,15 @@ export interface FunderLimitsView {
 /** What the preview card shows while the form is filled in. Read from the inputs; the form still submits its own fields. */
 interface Draft {
   title: string;
-  reward: string;
   budget: string;
+}
+
+/** How the prizes are set: the budget shared equally between the winners, or an amount per place. */
+type PrizeMode = "equal" | "custom";
+
+/** The prize list the form sends: the equal split of the budget, or the amounts typed per place. */
+function prizeList(mode: PrizeMode, budget: string, count: number, custom: readonly string[]): string[] {
+  return mode === "equal" ? equalSplit(budget, count) : custom.slice(0, count).map((p) => p.trim());
 }
 
 const DAYS = [3, 7, 14, 30] as const;
@@ -55,7 +63,11 @@ export function CampaignForm({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [days, setDays] = useState(7);
-  const [draft, setDraft] = useState<Draft>({ title: "", reward: "", budget: "" });
+  const [draft, setDraft] = useState<Draft>({ title: "", budget: "" });
+  const [winners, setWinners] = useState(3);
+  const [mode, setMode] = useState<PrizeMode>("equal");
+  const [custom, setCustom] = useState<string[]>([]);
+  const prizes = prizeList(mode, draft.budget, winners, custom);
   // `now` comes from the server render so this stays a pure function of props and state.
   const closesAt = formatDateShort(new Date(now + days * 86_400_000));
 
@@ -67,7 +79,7 @@ export function CampaignForm({
     const body = {
       title: f.get("title"),
       brief: f.get("brief"),
-      rewardAmount: f.get("rewardAmount"),
+      prizes,
       budget: f.get("budget"),
       deadlineAt: new Date(Date.now() + days * 86_400_000).toISOString(),
       disputeResolverPubkey: f.get("disputeResolverPubkey"),
@@ -93,7 +105,7 @@ export function CampaignForm({
       const v = f.get(k);
       return typeof v === "string" ? v : "";
     };
-    setDraft({ title: text("title"), reward: text("rewardAmount"), budget: text("budget") });
+    setDraft({ title: text("title"), budget: text("budget") });
   }
 
   return (
@@ -125,10 +137,24 @@ export function CampaignForm({
             placeholder="What should contributors do? What must the post include? Be specific: the rubric's 'follows the brief' signal is scored against this text."
           />
         </label>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <AmountField name="rewardAmount" label="Reward per approved submission (USDC)" placeholder="5" />
-          <AmountField name="budget" label="Total budget (USDC)" placeholder="100" />
-        </div>
+        <AmountField name="budget" label="Total budget (USDC)" placeholder="100" />
+        <PrizeEditor
+          budget={draft.budget}
+          winners={winners}
+          setWinners={(n) => {
+            setWinners(n);
+            setCustom((c) => Array.from({ length: n }, (_, i) => c[i] ?? ""));
+          }}
+          mode={mode}
+          setMode={(m) => {
+            // Setting each place starts from the equal split, so the funder edits amounts instead of typing them all.
+            if (m === "custom") setCustom(Array.from({ length: winners }, (_, i) => custom[i] || (equalSplit(draft.budget, winners)[i] ?? "")));
+            setMode(m);
+          }}
+          custom={custom}
+          setCustom={setCustom}
+          prizes={prizes}
+        />
         <fieldset>
           <legend className={labelText}>Runs for</legend>
           <div className="mt-2.5 flex flex-wrap gap-2">
@@ -195,7 +221,7 @@ export function CampaignForm({
       </form>
 
       <div className="xl:sticky xl:top-10">
-        <Preview draft={draft} days={days} closesAt={closesAt} />
+        <Preview draft={draft} prizes={prizes} days={days} closesAt={closesAt} />
       </div>
     </div>
   );
@@ -256,15 +282,117 @@ function Limits({ limits, budgetLeft, blocked }: { limits: FunderLimitsView; bud
   );
 }
 
-/** The bounty card contributors will see, drawn from what is typed so far: reward huge, one slot per reward the budget pays. */
-function Preview({ draft, days, closesAt }: { draft: Draft; days: number; closesAt: string }) {
+/**
+ * The prizes: how many winners, and either the budget shared equally between
+ * them or an amount per place. The list is fixed once the campaign is saved
+ * and shown to contributors before they post. The server checks it again.
+ */
+function PrizeEditor({
+  budget,
+  winners,
+  setWinners,
+  mode,
+  setMode,
+  custom,
+  setCustom,
+  prizes,
+}: {
+  budget: string;
+  winners: number;
+  setWinners: (n: number) => void;
+  mode: PrizeMode;
+  setMode: (m: PrizeMode) => void;
+  custom: string[];
+  setCustom: (c: string[]) => void;
+  prizes: string[];
+}) {
+  const budgetStroops = stroopsOf(budget);
+  const amounts = prizes.map(stroopsOf);
+  const sum = amounts.every((a) => a !== null) ? amounts.reduce<bigint>((t, a) => t + (a ?? 0n), 0n) : null;
+  const over = sum !== null && budgetStroops !== null && sum > budgetStroops;
+  const spare = sum !== null && budgetStroops !== null && sum < budgetStroops ? budgetStroops - sum : 0n;
+  return (
+    <fieldset className="space-y-4">
+      <legend className={labelText}>Prizes</legend>
+      <p className="text-[13px] leading-relaxed text-white/60">
+        A person reviews every post; passes are eligible. After the deadline you pick the winners and give each a place. Each place pays its own prize.
+      </p>
+      <div className="flex flex-wrap items-end gap-4">
+        <label className="block">
+          <span className="text-[13px] text-white/70">Winners</span>
+          <input
+            type="number"
+            min={1}
+            max={MAX_PRIZES}
+            value={winners}
+            onChange={(e) => setWinners(Math.min(MAX_PRIZES, Math.max(1, Math.trunc(Number(e.target.value) || 1))))}
+            className={cx(field, "w-28 font-mono")}
+          />
+        </label>
+        <div role="group" aria-label="How prizes are set" className="flex flex-wrap gap-2">
+          {(
+            [
+              ["equal", "Equal prizes"],
+              ["custom", "Set each place"],
+            ] as const
+          ).map(([m, label]) => (
+            <button
+              key={m}
+              type="button"
+              aria-pressed={mode === m}
+              onClick={() => setMode(m)}
+              className={cx(
+                "inline-flex h-11 items-center rounded-full border px-4 text-[14px] font-semibold transition-colors duration-150 sm:px-5",
+                mode === m ? "border-paper bg-paper text-paper-ink" : "border-white/12 text-white/65 hover:border-white/30 hover:text-text",
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      {mode === "equal" ? (
+        <p className="text-[13px] text-white/70">
+          {prizes[0] ? `Each of the ${winners} winners gets ${formatUsdc(prizes[0])}: the budget shared equally.` : "Set a budget to share it between the winners."}
+        </p>
+      ) : (
+        <ol className="grid gap-2 sm:grid-cols-3">
+          {Array.from({ length: winners }, (_, i) => (
+            <li key={i}>
+              <label className="flex items-center gap-2 rounded-[14px] border border-white/10 bg-white/[0.03] px-3 py-2 focus-within:border-accent">
+                <span className="w-10 shrink-0 font-mono text-[12px] text-white/60">{ordinal(i + 1)}</span>
+                <input
+                  inputMode="decimal"
+                  required
+                  aria-label={`Prize for ${ordinal(i + 1)} place (USDC)`}
+                  value={custom[i] ?? ""}
+                  onChange={(e) => setCustom(Array.from({ length: winners }, (_, j) => (j === i ? e.target.value : (custom[j] ?? ""))))}
+                  placeholder="0"
+                  className="min-w-0 flex-1 bg-transparent text-[15px] text-text outline-none placeholder:text-white/25"
+                />
+                <span className="font-mono text-[11px] text-white/55">USDC</span>
+              </label>
+            </li>
+          ))}
+        </ol>
+      )}
+      {sum !== null && budgetStroops !== null ? (
+        <p className={cx("text-[13px]", over ? "font-medium text-fail" : "text-white/60")}>
+          {over
+            ? `The prizes add up to ${formatUsdc(fromStroops(sum))}, more than the ${formatUsdc(fromStroops(budgetStroops))} budget.`
+            : `The prizes add up to ${formatUsdc(fromStroops(sum))}.${spare > 0n ? ` The other ${formatUsdc(fromStroops(spare))} of the budget goes back to you with the remainder after you close.` : ""}`}
+        </p>
+      ) : null}
+    </fieldset>
+  );
+}
+
+/** The bounty card contributors will see, drawn from what is typed so far: the prize pool huge, one slot per place. */
+function Preview({ draft, prizes, days, closesAt }: { draft: Draft; prizes: string[]; days: number; closesAt: string }) {
   // Positive decimals the preview can draw with, in stroops; validation proper is the server's.
-  const rewardStroops = stroopsOf(draft.reward);
-  const budgetStroops = stroopsOf(draft.budget);
-  const reward = rewardStroops === null ? null : fromStroops(rewardStroops);
-  const slotsBig = rewardStroops !== null && budgetStroops !== null ? budgetStroops / rewardStroops : 0n;
-  const spare = rewardStroops !== null && budgetStroops !== null && slotsBig > 0n ? budgetStroops - slotsBig * rewardStroops : 0n;
-  const slots = Number(slotsBig);
+  const amounts = prizes.map(stroopsOf);
+  const pool = amounts.length > 0 && amounts.every((a) => a !== null) ? fromStroops(amounts.reduce<bigint>((t, a) => t + (a ?? 0n), 0n)) : null;
+  const slots = prizes.length;
   const shown = Math.min(slots, 40);
   return (
     <section aria-label="Preview" className="space-y-3">
@@ -288,30 +416,32 @@ function Preview({ draft, days, closesAt }: { draft: Draft; days: number; closes
         </p>
         <div className="mt-auto pt-8">
           <p
-            className={cx("font-display text-[clamp(5rem,9vw,7rem)] leading-[0.8] transition-colors [overflow-wrap:anywhere]", !reward && "text-black/20")}
-            style={{ fontVariationSettings: figureAxes(reward ? figure(reward) : "0") }}
+            className={cx("font-display text-[clamp(5rem,9vw,7rem)] leading-[0.8] transition-colors [overflow-wrap:anywhere]", !pool && "text-black/20")}
+            style={{ fontVariationSettings: figureAxes(pool ? figure(pool) : "0") }}
           >
-            {reward ? figure(reward) : "0"}
+            {pool ? figure(pool) : "0"}
           </p>
-          <p className="mt-2 text-sm font-semibold">USDC per paid post</p>
+          <p className="mt-2 text-sm font-semibold">{`USDC prize pool · ${slots} ${slots === 1 ? "winner" : "winners"}`}</p>
+          {pool ? (
+            <p className="mt-2 text-xs text-black/65">{prizes.map((p, i) => `${ordinal(i + 1)} ${figure(p)}`).join(" · ")}</p>
+          ) : null}
           <div className="mt-5 flex min-h-6 gap-[3px]" aria-hidden="true">
             {shown > 0
               ? Array.from({ length: shown }, (_, i) => <span key={`${slots}-${i}`} className="h-6 min-w-0 flex-1 animate-pop rounded-[3px] bg-black/12" style={{ animationDelay: `${i * 12}ms` }} />)
               : <span className="h-6 flex-1 rounded-[3px] border border-dashed border-black/20" />}
           </div>
           <div className="mt-2 flex flex-wrap justify-between gap-2 text-xs text-black/60">
-            <span>{slots > 0 ? `0 of ${slots} paid${slots > shown ? ` (first ${shown} shown)` : ""}` : "Set a reward and a budget"}</span>
+            <span>{pool ? `0 of ${slots} prizes paid${slots > shown ? ` (first ${shown} shown)` : ""}` : "Set a budget and the prizes"}</span>
             <span className="whitespace-nowrap">{`Closes ${closesAt}`}</span>
           </div>
-          {spare > 0n ? (
-            <p className="mt-2 text-xs text-black/65">{`${figure(fromStroops(spare))} USDC of the budget is less than one reward. It goes back to your wallet with the remainder after the campaign is closed, less the 0.3% fee.`}</p>
-          ) : null}
           <span aria-hidden="true" className="mt-5 flex items-center justify-between rounded-full bg-black px-5 py-3.5 text-sm font-semibold text-white">
             Do this bounty <span>→</span>
           </span>
         </div>
       </div>
-      <p className="text-[12.5px] leading-relaxed text-white/60">Each contributor receives the reward less the 0.3% protocol fee. Contributors see this once the budget is in escrow.</p>
+      <p className="text-[12.5px] leading-relaxed text-white/60">
+        Each winner receives the prize less the 0.3% protocol fee. Contributors see the prizes once the budget is in escrow, before anyone posts.
+      </p>
     </section>
   );
 }

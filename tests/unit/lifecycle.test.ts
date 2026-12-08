@@ -13,6 +13,7 @@ const base: Campaign = {
   title: "Campaign",
   brief: "A brief long enough to pass validation.",
   rewardAmount: "5",
+  prizes: null,
   budget: "50",
   deadlineAt: new Date(NOW.getTime() + DAY),
   funderPubkey: "G_FUNDER",

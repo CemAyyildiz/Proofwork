@@ -8,6 +8,7 @@ import { BountyGrid, RollingTotal } from "@/components/site/directory";
 import { axes, FONT } from "@/components/site/type";
 import { cx } from "@/components/ui/cx";
 import { publicEnv } from "@/config/public-env";
+import { prizeSum } from "@/domain/prizes";
 import { xOutcomeSchema } from "@/domain/x-connect";
 import { formatDateShort, formatRelative, truncateMiddle } from "@/lib/format";
 import { publicDirectory, publicTotals, recentPayouts, type DirectoryRow } from "@/services/public-directory";
@@ -33,6 +34,7 @@ function card(c: DirectoryRow, now: Date): BountyCardData {
     title: c.title,
     team: c.team,
     reward: amount(c.rewardAmount),
+    prizes: c.prizes ? { pool: amount(prizeSum(c.prizes)), places: c.prizes.length } : null,
     budget: amount(c.budget),
     paid: c.paid,
     submissions: c.submissions,

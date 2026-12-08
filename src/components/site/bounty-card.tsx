@@ -13,6 +13,11 @@ export interface BountyCardData {
   team: string | null;
   /** Reward per approved post, as a display figure ("10"). */
   reward: string;
+  /**
+   * Winner campaign: the prize pool (all places added up) as a display figure
+   * and how many places it pays. Null on a per-post campaign.
+   */
+  prizes: { pool: string; places: number } | null;
   budget: string;
   paid: number;
   submissions: number;
@@ -43,7 +48,7 @@ export function slotsOf(budget: string, reward: string): number {
  * slots are the posts the escrow can pay for, filled for every one already paid.
  */
 export function BountyCard({ b, now, className }: { b: BountyCardData; now: number | null; className?: string }) {
-  const slots = slotsOf(b.budget, b.reward);
+  const slots = b.prizes ? b.prizes.places : slotsOf(b.budget, b.reward);
   const shown = Math.min(slots, 30);
   return (
     <Tilt className={cx("group/card relative will-change-transform", className)}>
@@ -64,9 +69,11 @@ export function BountyCard({ b, now, className }: { b: BountyCardData; now: numb
         </h3>
         <div className="relative mt-auto pt-7">
           <p className={`text-[clamp(5.5rem,9vw,7.5rem)] leading-[0.8] ${FONT}`} style={{ fontVariationSettings: axes(62, 900) }}>
-            {b.reward}
+            {b.prizes ? b.prizes.pool : b.reward}
           </p>
-          <p className="mt-2 text-sm font-semibold">USDC per paid post</p>
+          <p className="mt-2 text-sm font-semibold">
+            {b.prizes ? `USDC prize pool · ${b.prizes.places} ${b.prizes.places === 1 ? "winner" : "winners"}` : "USDC per paid post"}
+          </p>
           {shown > 0 ? (
             <div className="mt-5 flex gap-[3px]" aria-hidden="true">
               {Array.from({ length: shown }, (_, i) => (
@@ -76,7 +83,7 @@ export function BountyCard({ b, now, className }: { b: BountyCardData; now: numb
           ) : null}
           <div className={cx("mt-2 flex justify-between gap-3 text-xs", b.open ? "text-black/70" : "text-white/60")}>
             <span>
-              {b.paid} of {slots} paid
+              {b.paid} of {slots} {b.prizes ? "prizes paid" : "paid"}
             </span>
             <span>
               {b.submissions} {b.submissions === 1 ? "post" : "posts"} in

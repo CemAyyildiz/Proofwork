@@ -9,6 +9,7 @@ import {
   type CountRow,
   type StageFields,
   type SubmissionCounts,
+  winnerWindow,
 } from "@/domain/campaign-status";
 
 const NOW = new Date("2026-10-14T12:00:00Z");
@@ -184,5 +185,37 @@ describe("closeBlockers", () => {
     for (const s of ["draft", "awaiting_funding", "closed_awaiting_return", "settled", "abandoned"] as const) {
       expect(closeBlockers(s, free, counts({ inReview: 1 }), NOW)).toEqual([]);
     }
+  });
+});
+
+describe("winner campaign counts", () => {
+  const pass: CountRow = { status: "decided", payoutStatus: null, payoutAmount: null };
+  const started: CountRow = { status: "decided", payoutStatus: "delivered", payoutAmount: "50" };
+  const released: CountRow = { status: "paid", payoutStatus: "released", payoutAmount: "50" };
+
+  it("a per-post campaign has no window", () => {
+    expect(winnerWindow({ prizes: null, deadlineAt: FUTURE }, NOW)).toBeNull();
+    expect(winnerWindow({ prizes: ["50", "30"], deadlineAt: FUTURE }, NOW)).toEqual({ places: 2, picking: false });
+    expect(winnerWindow({ prizes: ["50", "30"], deadlineAt: PAST }, NOW)).toEqual({ places: 2, picking: true });
+  });
+
+  it("before the deadline no pass is ready to pay, so the funder is not asked to approve", () => {
+    const c = countSubmissions([pass, pass], { places: 3, picking: false });
+    expect(c.readyToPay).toBe(0);
+    expect(nextStep(campaignStage(funded, c, NOW), funded, c, NOW)).toMatchObject({ kind: "collect" });
+  });
+
+  it("after the deadline passes are ready while a place is free; once every place is given the rest are not selected", () => {
+    expect(countSubmissions([pass, pass, pass], { places: 2, picking: true }).readyToPay).toBe(3);
+    const full = countSubmissions([released, started, pass, pass], { places: 2, picking: true });
+    expect(full).toMatchObject({ readyToPay: 1, unfinished: 1, paid: 1 });
+    const done = countSubmissions([released, released, pass], { places: 2, picking: true });
+    expect(done.readyToPay).toBe(0);
+    expect(campaignStage(ended, done, NOW)).toBe("ready_to_close");
+  });
+
+  it("a per-post campaign counts as before", () => {
+    expect(countSubmissions([pass, pass, released]).readyToPay).toBe(2);
+    expect(countSubmissions([pass, pass, released], null)).toEqual(countSubmissions([pass, pass, released]));
   });
 });

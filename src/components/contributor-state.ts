@@ -40,6 +40,37 @@ export function timelineView(mine: MySubmission, campaignOpen: boolean): Timelin
   };
 }
 
+/**
+ * The last step of a contributor's timeline on a winner campaign, in place of
+ * "Paid": the place won and its payment, or why there is none yet. A pass
+ * without a place is "not selected" only once the campaign is closed; until
+ * then the funder may still give it one.
+ */
+export type PrizeStep =
+  | { kind: "paid"; place: number | null; amount: string; releaseTxHash: string }
+  | { kind: "won"; place: number | null; amount: string }
+  | { kind: "after-deadline" }
+  | { kind: "picking" }
+  | { kind: "not-selected" }
+  | { kind: "needs-pass" }
+  | { kind: "if-passes" };
+
+export function prizeStep(
+  mine: MySubmission,
+  view: Pick<TimelineView, "recorded" | "reReviewPending" | "paid">,
+  c: Pick<PublicCampaign, "closedAt" | "deadlineAt">,
+  now = Date.now(),
+): PrizeStep {
+  if (view.paid) return { kind: "paid", place: view.paid.place, amount: view.paid.amount, releaseTxHash: view.paid.releaseTxHash };
+  if (mine.payout) return { kind: "won", place: mine.payout.place, amount: mine.payout.amount };
+  const latest = view.recorded.at(-1) ?? null;
+  if (latest?.outcome === "PASS" && !view.reReviewPending) {
+    if (c.closedAt) return { kind: "not-selected" };
+    return c.deadlineAt.getTime() <= now ? { kind: "picking" } : { kind: "after-deadline" };
+  }
+  return latest?.outcome === "FAIL" && !view.reReviewPending ? { kind: "needs-pass" } : { kind: "if-passes" };
+}
+
 /** The browser's latest read of the connected wallet on Horizon testnet. */
 export type WalletCheck = { status: "checking" } | { status: "unreachable" } | { status: "read"; account: AccountState };
 

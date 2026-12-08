@@ -6,7 +6,8 @@ import { jsonRoute, parseRouteId } from "@/lib/http";
 import { enforce, limiters } from "@/lib/ratelimit";
 import { canManageCampaign } from "@/services/access";
 import { getCampaignById } from "@/services/campaign";
-import { approveForPayout, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp } from "@/services/payout";
+import { MAX_PRIZES } from "@/domain/prizes";
+import { approveForPayout, approveWinners, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp } from "@/services/payout";
 
 export const runtime = "nodejs";
 
@@ -17,8 +18,22 @@ const submissionIds = z
   // A repeated id would be approved or released twice in one request; refuse rather than dedupe.
   .refine((ids) => new Set(ids).size === ids.length, "duplicate submission id");
 
+/**
+ * A winner campaign's places, one per submission. A place out of range for
+ * the campaign, or given twice, is the service's to refuse: it knows the
+ * prize list and answers a reused place as a conflict.
+ */
+const winners = z
+  .array(z.object({ submissionId: z.string().min(1).max(64), place: z.number().int().min(1).max(MAX_PRIZES) }))
+  .min(1)
+  .max(MAX_PRIZES)
+  .refine((ws) => new Set(ws.map((w) => w.submissionId)).size === ws.length, "duplicate submission id");
+
 const schema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("approve"), submissionIds }),
+  // Per-post campaigns approve submissions; winner campaigns give places. Exactly one of the two.
+  z
+    .object({ action: z.literal("approve"), submissionIds: submissionIds.optional(), winners: winners.optional() })
+    .refine((b) => (b.submissionIds === undefined) !== (b.winners === undefined), "send either submissionIds or winners"),
   // A release is built only for the submissions the funder selected; a close takes none.
   z.discriminatedUnion("kind", [
     z.object({ action: z.literal("prepare"), kind: z.literal("release"), submissionIds }),
@@ -53,7 +68,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     const escrow = getEscrow();
     switch (input.action) {
       case "approve":
-        return approveForPayout(id, input.submissionIds, user, escrow);
+        return input.winners ? approveWinners(id, input.winners, user, escrow) : approveForPayout(id, input.submissionIds ?? [], user, escrow);
       case "prepare":
         return input.kind === "close" ? { ops: [await prepareClose(id, user, escrow)] } : { ops: await prepareReleaseOp(id, input.submissionIds, user, escrow) };
       case "submit": {

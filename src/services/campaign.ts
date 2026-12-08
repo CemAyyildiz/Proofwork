@@ -6,6 +6,7 @@ import { env, type FunderLimits } from "@/config/env";
 import { db, type Db } from "@/db/client";
 import { campaigns, escrowOps, type Campaign, type EscrowOp } from "@/db/schema";
 import type { SubmissionCounts } from "@/domain/campaign-status";
+import { largestPrize, prizeSum, prizesSchema } from "@/domain/prizes";
 import { assessFunding, describeMissing, type FundingReadiness, type FundingStep } from "@/domain/funding-readiness";
 import { assertPositiveAmount, fromStroops, toStroops } from "@/escrow/amount";
 import type { EscrowPort, Submitted } from "@/escrow/port";
@@ -18,7 +19,6 @@ import { countSubmissionsByCampaign } from "./submission-counts";
 import { publicEnv } from "@/config/public-env";
 
 const CLOSE_MILESTONE_AMOUNT = "0.0000001";
-const MAX_REWARDS = 49n;
 
 const amount = z.string().trim().refine((v) => {
   try {
@@ -29,26 +29,32 @@ const amount = z.string().trim().refine((v) => {
   }
 }, "must be a positive USDC amount with at most 7 decimals");
 
+/**
+ * Every new campaign is a winner campaign: the funder sets one prize per
+ * place, and the places are given after the deadline. Per-post campaigns are
+ * no longer created; the ones that exist keep working.
+ */
 export const createCampaignSchema = z
   .object({
     title: z.string().trim().min(3).max(100),
     brief: z.string().trim().min(20).max(4000),
-    rewardAmount: amount,
+    prizes: prizesSchema,
     budget: amount,
     deadlineAt: z.coerce.date().refine((d) => d.getTime() > Date.now() + 60 * 60 * 1000, "deadline must be at least one hour away"),
     disputeResolverPubkey: z.string().refine((v) => StrKey.isValidEd25519PublicKey(v), "invalid public key"),
     founderSealedReview: z.boolean().default(false),
   })
-  .refine((c) => toStroops(c.budget) >= toStroops(c.rewardAmount), { message: "budget must cover at least one reward", path: ["budget"] })
-  // Escrow holds 50 milestones: the close milestone plus 49 rewards. Bigint division floors.
-  .refine((c) => {
-    const reward = toStroops(c.rewardAmount);
-    // A zero reward is already reported by the field refine.
-    return reward === 0n || toStroops(c.budget) / reward <= MAX_REWARDS;
-  }, {
-    message: "budget covers more than 49 rewards; the escrow holds 49 reward milestones",
-    path: ["budget"],
-  });
+  .refine(
+    (c) => {
+      // An amount that is not well formed is reported by its own field; the sum is checked once every amount is.
+      try {
+        return toStroops(c.budget) >= toStroops(prizeSum(c.prizes));
+      } catch {
+        return true;
+      }
+    },
+    { message: "the prizes add up to more than the budget", path: ["prizes"] },
+  );
 
 export type CreateCampaignInput = z.infer<typeof createCampaignSchema>;
 
@@ -152,7 +158,8 @@ export async function createCampaign(
       slug: slugify(input.title),
       title: input.title,
       brief: input.brief,
-      rewardAmount: input.rewardAmount,
+      rewardAmount: largestPrize(input.prizes),
+      prizes: input.prizes,
       budget: input.budget,
       deadlineAt: input.deadlineAt,
       funderPubkey: actor.pubkey,

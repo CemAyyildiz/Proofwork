@@ -11,7 +11,9 @@ import { Pill, type PillTone } from "@/components/ui/pill";
 import { publicEnv } from "@/config/public-env";
 import type { Payout, Submission } from "@/db/schema";
 import { isReadyToPay, type SubmissionCounts } from "@/domain/campaign-status";
+import { ordinal } from "@/domain/prizes";
 import { reasonLabel } from "@/domain/rubric";
+import { formatUsdc } from "@/lib/format";
 import { signTransaction } from "@/wallet/kit";
 import { plural } from "./campaign-phase";
 import { payoutsCall } from "./funder-api";
@@ -33,6 +35,21 @@ export interface BoardRow {
   releaseTxHash: string | null;
   /** The payout's milestone on chain, once one is appended. */
   milestoneIndex: number | null;
+  /** The place this submission's payout won, on a winner campaign. */
+  place: number | null;
+}
+
+/**
+ * A winner campaign as the board needs it. Its passes are not ticked but
+ * given a place each, and only once the deadline has passed.
+ */
+export interface WinnerBoard {
+  /** The prize for each place, place 1 first. Decimal strings. */
+  prizes: string[];
+  /** The deadline has passed, so places can be given. */
+  picking: boolean;
+  /** The deadline as the page shows it, for the notice before it. */
+  deadline: string;
 }
 
 type Tab = "all" | "review" | "ready" | "signature" | "paid" | "rejected";
@@ -98,6 +115,8 @@ interface Selection {
   /** New rewards the escrow still covers; passes already started on chain need none. */
   free: number;
   releasable: string[];
+  /** A winner campaign: approve means giving places on the board, not ticking rows. */
+  winners: boolean;
 }
 
 const SelectionContext = createContext<Selection | null>(null);
@@ -117,12 +136,14 @@ export function BoardSelection({
   closed,
   escrow,
   payLock = null,
+  winners = null,
   children,
 }: {
   rows: BoardRow[];
   closed: boolean;
   escrow: EscrowShape;
   payLock?: PayLock | null;
+  winners?: WinnerBoard | null;
   children: ReactNode;
 }) {
   const [tab, setTab] = useState<Tab>("all");
@@ -140,6 +161,7 @@ export function BoardSelection({
         eligible: eligible.length,
         free,
         releasable: releasable.map((r) => r.submissionId),
+        winners: winners !== null,
       }}
     >
       {children}
@@ -156,6 +178,21 @@ export function BoardSelection({
 export function SelectForStep({ kind }: { kind: "approve" | "release" }) {
   const ctx = useContext(SelectionContext);
   if (!ctx) return null;
+  if (kind === "approve" && ctx.winners) {
+    // Winners are given places row by row: this only opens the board on the eligible passes.
+    return (
+      <Button
+        onClick={() => {
+          ctx.setTab("ready");
+          ctx.setSelected(new Set());
+          focusBoard();
+        }}
+        aria-controls={BOARD_ID}
+      >
+        Pick winners on the board ↓
+      </Button>
+    );
+  }
   const ids = kind === "approve" ? ctx.pick : ctx.releasable;
   if (kind === "approve" && ids.length === 0 && ctx.eligible > 0) {
     return <p className="text-[14px] text-white/70">The escrow has no room left for another reward, so these passes can&apos;t be approved.</p>;
@@ -167,12 +204,7 @@ export function SelectForStep({ kind }: { kind: "approve" | "release" }) {
   const go = () => {
     ctx.setTab(tab);
     ctx.setSelected(new Set(ids));
-    // The section heading takes focus, so a screen reader lands on the board; its scroll margin clears the sticky phone header.
-    const heading = document.getElementById(BOARD_HEADING_ID);
-    if (heading) {
-      heading.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
-      heading.focus({ preventScroll: true });
-    }
+    focusBoard();
   };
   const what = kind === "approve" ? "ready" : "approved";
   return (
@@ -185,6 +217,15 @@ export function SelectForStep({ kind }: { kind: "approve" | "release" }) {
   );
 }
 
+/** The section heading takes focus, so a screen reader lands on the board; its scroll margin clears the sticky phone header. */
+function focusBoard(): void {
+  const heading = document.getElementById(BOARD_HEADING_ID);
+  if (heading) {
+    heading.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+    heading.focus({ preventScroll: true });
+  }
+}
+
 /**
  * Why "Select K of N" ticks fewer than every pass: passes already started on
  * chain cost no room and come first, then new ones, oldest first, as far as
@@ -195,6 +236,19 @@ function cappedNote(resumed: number, free: number): string {
   if (free === 0) return `The escrow has no room for another reward; ${started}.`;
   const covers = `The escrow covers ${plural(free, "more reward", "more rewards")}, so the oldest new passes come first`;
   return started ? `${covers}; ${started}.` : `${covers}.`;
+}
+
+/**
+ * A winner campaign's payout chip: the place in front of the payout's state,
+ * and for a pass without one, whether a place can still be given.
+ */
+function winnerPill(r: BoardRow, closed: boolean, picking: boolean): { tone: PillTone; label: string } | null {
+  if (r.payoutStatus === null) {
+    if (r.status !== "decided" || r.outcome !== "PASS") return null;
+    return { tone: "wait", label: closed ? "Not selected" : picking ? "Eligible · give a place" : "Eligible" };
+  }
+  const pill = payoutPill(r);
+  return pill && r.place !== null ? { ...pill, label: `${ordinal(r.place)} · ${pill.label}` } : pill;
 }
 
 function payoutPill(r: BoardRow): { tone: PillTone; label: string } | null {
@@ -236,6 +290,7 @@ export function SubmissionsBoard({
   closed,
   escrow,
   payLock = null,
+  winners = null,
 }: {
   campaignId: string;
   funderPubkey: string;
@@ -245,6 +300,8 @@ export function SubmissionsBoard({
   escrow: EscrowShape;
   /** Set on a founder-sealed campaign the viewer may not pay out: the rows are read-only and the bar is a note. */
   payLock?: PayLock | null;
+  /** Set on a winner campaign: passes get a place each instead of a tick. */
+  winners?: WinnerBoard | null;
 }) {
   const router = useRouter();
   const shared = useContext(SelectionContext);
@@ -258,18 +315,25 @@ export function SubmissionsBoard({
   const [progress, setProgress] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ tone: "pass" | "fail"; text: string } | null>(null);
   const [outcome, setOutcome] = useState<{ result: ReleaseResult; total: number } | null>(null);
+  /** Winner campaign: the place picked for each pass, by submission id. */
+  const [places, setPlaces] = useState<ReadonlyMap<string, number>>(new Map());
 
   const { eligible, releasable } = actionable(rows, closed, payLock !== null);
-  const selectable = new Set([...eligible, ...releasable].map((r) => r.submissionId));
-  const toApprove = eligible.filter((r) => selected.has(r.submissionId));
+  // On a winner campaign a pass is given a place, not ticked; only approved payouts are ticked, to release.
+  const selectable = new Set([...(winners ? [] : eligible), ...releasable].map((r) => r.submissionId));
+  // A pass whose payout already started keeps the place it was given; approving again finishes it.
+  const placeOf = (r: BoardRow): number | undefined => places.get(r.submissionId) ?? r.place ?? undefined;
+  const placed = winners && winners.picking ? eligible.filter((r) => placeOf(r) !== undefined) : [];
+  const toApprove = winners ? placed : eligible.filter((r) => selected.has(r.submissionId));
   const toRelease = releasable.filter((r) => selected.has(r.submissionId)).map((r) => r.submissionId);
   const matchOf = (t: Tab) => TABS.find((x) => x.id === t)?.match ?? (() => true);
   const visible = rows.filter(matchOf(tab));
 
   // The approve guard refuses the whole batch when the escrow can't cover its new milestones; say so before the click.
+  // A winner campaign's prizes fit the budget by construction; the server still checks the balance.
   const free = freeSlots(rows, escrow);
   const fresh = toApprove.filter(needsMilestone).length;
-  const overBy = Math.max(0, fresh - free);
+  const overBy = winners ? 0 : Math.max(0, fresh - free);
 
   const anySelectable = visible.some((r) => selectable.has(r.submissionId));
   const announce = toApprove.length + toRelease.length;
@@ -301,8 +365,13 @@ export function SubmissionsBoard({
     reset();
     setBusy("approve");
     try {
-      await payoutsCall(campaignId, { action: "approve", submissionIds: ids });
-      setNotice({ tone: "pass", text: `${plural(ids.length, "payout", "payouts")} approved on chain; no money moved. Release to pay.` });
+      if (winners) {
+        await payoutsCall(campaignId, { action: "approve", winners: toApprove.map((r) => ({ submissionId: r.submissionId, place: placeOf(r) })) });
+        setPlaces(new Map());
+      } else {
+        await payoutsCall(campaignId, { action: "approve", submissionIds: ids });
+      }
+      setNotice({ tone: "pass", text: `${plural(ids.length, winners ? "prize" : "payout", winners ? "prizes" : "payouts")} approved on chain; no money moved. Release to pay.` });
       setTab("signature");
     } catch (e) {
       setNotice({ tone: "fail", text: e instanceof Error ? e.message : "approve failed" });
@@ -335,8 +404,42 @@ export function SubmissionsBoard({
     }
   }
 
+  /** Places another submission holds, on record or picked here; each place goes to one submission. */
+  function takenBy(place: number, submissionId: string): boolean {
+    return rows.some((r) => r.submissionId !== submissionId && r.place === place) || [...places].some(([id, p]) => id !== submissionId && p === place);
+  }
+
+  function pickPlace(submissionId: string, place: number | null) {
+    const next = new Map(places);
+    if (place === null) next.delete(submissionId);
+    else next.set(submissionId, place);
+    setPlaces(next);
+  }
+
+  const picker = (r: BoardRow): ReactNode => {
+    if (!winners || !eligible.includes(r)) return null;
+    // A payout already started offers only its own place.
+    const options = r.place !== null ? [r.place] : winners.prizes.map((_, i) => i + 1);
+    return (
+      <select
+        aria-label={`Place for ${r.shortId}`}
+        value={placeOf(r) ?? ""}
+        disabled={busy !== null || !winners.picking}
+        onChange={(e) => pickPlace(r.submissionId, e.target.value === "" ? null : Number(e.target.value))}
+        className="h-[30px] rounded-full border border-white/15 bg-[#151515] px-3 text-[12.5px] font-semibold text-text outline-none transition-colors hover:border-white/35 focus-visible:border-accent disabled:opacity-50"
+      >
+        {r.place === null ? <option value="">{winners.picking ? "Give a place…" : "After the deadline"}</option> : null}
+        {options.map((p) => (
+          <option key={p} value={p} disabled={takenBy(p, r.submissionId)}>
+            {`${ordinal(p)} · ${formatUsdc(winners.prizes[p - 1] ?? "0")}`}
+          </option>
+        ))}
+      </select>
+    );
+  };
+
   const status =
-    busy !== null ? "" : overBy > 0 ? `${announce} selected · the escrow covers ${plural(free, "new reward", "new rewards")}; untick ${overBy}` : announce > 0 ? `${announce} selected` : "Tick rows to act on them";
+    busy !== null ? "" : winners && !winners.picking ? `Winners are picked after the deadline, ${winners.deadline}` : overBy > 0 ? `${announce} selected · the escrow covers ${plural(free, "new reward", "new rewards")}; untick ${overBy}` : announce > 0 ? `${announce} selected` : winners ? "Give places to the winners" : "Tick rows to act on them";
 
   return (
     <div id={BOARD_ID} className="space-y-4">
@@ -354,8 +457,11 @@ export function SubmissionsBoard({
                 active ? "bg-paper text-paper-ink" : "border border-white/10 text-white/55 hover:border-white/25 hover:text-text",
               )}
             >
-              {t.label}
-              <span className={cx("font-mono text-[11px]", active ? "text-black/60" : "text-white/55")}>{t.count(counts)}</span>
+              {winners && t.id === "ready" ? "Eligible" : t.label}
+              <span className={cx("font-mono text-[11px]", active ? "text-black/60" : "text-white/55")}>
+                {/* Every pass without a payout is eligible for a place, whatever the step count says. */}
+                {winners && t.id === "ready" ? rows.filter((r) => isReadyToPay(r) && r.outcome === "PASS").length : t.count(counts)}
+              </span>
             </button>
           );
         })}
@@ -390,6 +496,8 @@ export function SubmissionsBoard({
                   selected={selected.has(r.submissionId)}
                   onToggle={toggle}
                   disabled={busy !== null}
+                  payout={winners ? winnerPill(r, closed, winners.picking) : payoutPill(r)}
+                  picker={picker(r)}
                 />
               ))}
             </tbody>
@@ -427,7 +535,7 @@ export function SubmissionsBoard({
               busyLabel="Adding milestones…"
               onClick={() => void approve()}
             >
-              {`Approve ${toApprove.length} for payout`}
+              {winners ? `Approve ${plural(toApprove.length, "winner", "winners")}` : `Approve ${toApprove.length} for payout`}
             </Button>
             <Button variant="secondary" size="sm" className="flex-1 sm:flex-none" disabled={busy !== null || toRelease.length === 0} busy={busy === "release"} busyLabel={progress ?? "Preparing…"} onClick={() => void release()}>
               {`Release ${plural(toRelease.length, "payout", "payouts")}`}
@@ -560,6 +668,8 @@ function Row({
   selected,
   onToggle,
   disabled,
+  payout,
+  picker,
 }: {
   r: BoardRow;
   gutter: boolean;
@@ -567,10 +677,12 @@ function Row({
   selected: boolean;
   onToggle: (id: string) => void;
   disabled: boolean;
+  payout: { tone: PillTone; label: string } | null;
+  /** A winner campaign's place control for this pass, or null. */
+  picker: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const detailId = useId();
-  const payout = payoutPill(r);
   const reason = r.reasonCode && r.reasonCode !== "R00_PASS" ? reasonLabel(r.reasonCode) : null;
   const note = r.note && r.status !== "pending" ? r.note : null;
   const why = reason !== null || note !== null;
@@ -646,6 +758,7 @@ function Row({
               <span className="hidden text-[12px] text-white/25 md:inline">—</span>
             )}
             {r.releaseTxHash ? <HashChip className="max-md:hidden" value={r.releaseTxHash} head={4} tail={4} href={publicEnv.explorerTxUrl(r.releaseTxHash)} /> : null}
+            {picker}
           </div>
         </td>
       </tr>

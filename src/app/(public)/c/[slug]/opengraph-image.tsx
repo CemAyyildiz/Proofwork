@@ -1,5 +1,6 @@
 import { ImageResponse } from "next/og";
 import { OgCard } from "@/components/og/card";
+import { prizeSum } from "@/domain/prizes";
 import { formatUsdc } from "@/lib/format";
 import { publicCampaign } from "@/services/submission";
 
@@ -13,7 +14,11 @@ export default async function Image({ params }: { params: Promise<{ slug: string
     <OgCard
       eyebrow="Bounty campaign"
       title={c?.title ?? "Campaign not found"}
-      footer={c ? `${formatUsdc(c.rewardAmount)} per approved post · reviewed by a person · paid from escrow` : "proofwork.online"}
+      footer={
+        c
+          ? `${c.prizes ? `${formatUsdc(prizeSum(c.prizes))} prize pool · ${c.prizes.length} ${c.prizes.length === 1 ? "winner" : "winners"}` : `${formatUsdc(c.rewardAmount)} per approved post`} · reviewed by a person · paid from escrow`
+          : "proofwork.online"
+      }
     />,
     size,
   );

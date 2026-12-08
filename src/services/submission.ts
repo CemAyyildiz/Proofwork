@@ -51,6 +51,8 @@ export interface PublicCampaign {
   title: string;
   brief: string;
   rewardAmount: string;
+  /** Winner campaign: the prize for each place, place 1 first. Null on a per-post campaign. */
+  prizes: string[] | null;
   /** Total budget the funder committed, for the "N of M USDC left" meter. */
   budget: string;
   deadlineAt: Date;
@@ -94,6 +96,7 @@ function toPublic(c: Campaign, now = new Date()): PublicCampaign {
     title: c.title,
     brief: c.brief,
     rewardAmount: c.rewardAmount,
+    prizes: c.prizes,
     budget: c.budget,
     deadlineAt: c.deadlineAt,
     escrowContractId: c.escrowContractId,

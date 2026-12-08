@@ -1,0 +1,71 @@
+import { z } from "zod";
+import { fromStroops, toStroops } from "@/escrow/amount";
+
+/**
+ * A winner campaign's prize list: one USDC amount per place, place 1 first.
+ * The funder sets it at creation and it is public before anyone posts. After
+ * the deadline the funder gives places to eligible posts; each place pays its
+ * own amount through one escrow milestone. A campaign without a list is a
+ * legacy per-post campaign.
+ */
+
+/** The escrow holds 50 milestones: the close milestone plus 49 prizes. */
+export const MAX_PRIZES = 49;
+
+const AMOUNT = /^\d+(?:\.\d{1,7})?$/;
+
+/** A positive USDC amount with at most 7 decimals, canonicalised ("5.50" → "5.5"). */
+export const prizeAmountSchema = z
+  .string()
+  .trim()
+  .refine((v) => AMOUNT.test(v) && toStroops(v) > 0n, "must be a positive USDC amount with at most 7 decimals")
+  .transform((v) => fromStroops(toStroops(v)));
+
+export const prizesSchema = z
+  .array(prizeAmountSchema)
+  .min(1, "set at least one prize")
+  .max(MAX_PRIZES, `at most ${MAX_PRIZES} prizes; the escrow holds ${MAX_PRIZES} prize milestones`);
+
+/** The prizes added up, a decimal string. */
+export function prizeSum(prizes: readonly string[]): string {
+  return fromStroops(prizes.reduce((sum, p) => sum + toStroops(p), 0n));
+}
+
+/** The largest prize; "0" for an empty list. */
+export function largestPrize(prizes: readonly string[]): string {
+  return fromStroops(prizes.reduce((max, p) => (toStroops(p) > max ? toStroops(p) : max), 0n));
+}
+
+/** The prize for a 1-based place, or null when the list has no such place. */
+export function prizeFor(prizes: readonly string[], place: number): string | null {
+  if (!Number.isInteger(place) || place < 1) return null;
+  return prizes[place - 1] ?? null;
+}
+
+/**
+ * `total` shared equally between `count` places, in whole stroops. What does
+ * not divide (fewer than `count` stroops) is left out and goes back with the
+ * remainder. Empty when the count is out of range or a share would be zero.
+ */
+export function equalSplit(total: string, count: number): string[] {
+  if (!AMOUNT.test(total.trim()) || !Number.isInteger(count) || count < 1 || count > MAX_PRIZES) return [];
+  const share = toStroops(total.trim()) / BigInt(count);
+  if (share === 0n) return [];
+  return Array.from({ length: count }, () => fromStroops(share));
+}
+
+/** "1st", "2nd", "3rd", "4th", "11th", "22nd". */
+export function ordinal(n: number): string {
+  const tens = n % 100;
+  if (tens >= 11 && tens <= 13) return `${n}th`;
+  switch (n % 10) {
+    case 1:
+      return `${n}st`;
+    case 2:
+      return `${n}nd`;
+    case 3:
+      return `${n}rd`;
+    default:
+      return `${n}th`;
+  }
+}

@@ -60,9 +60,32 @@ export function isReadyToPay(r: Pick<CountRow, "status" | "payoutStatus">): bool
   return r.status === "decided" && RESUMABLE.has(r.payoutStatus);
 }
 
-export function countSubmissions(rows: readonly CountRow[]): SubmissionCounts {
+/**
+ * How a winner campaign's passes count, from `winnerWindow`: how many places
+ * its prize list has, and whether the funder may give them yet (only after
+ * the deadline). Null for a legacy per-post campaign.
+ */
+export interface WinnerWindow {
+  places: number;
+  picking: boolean;
+}
+
+export function winnerWindow(c: Pick<Campaign, "prizes" | "deadlineAt">, now: Date): WinnerWindow | null {
+  return c.prizes === null ? null : { places: c.prizes.length, picking: deadlinePassed(c, now) };
+}
+
+/**
+ * On a winner campaign a pass with no payout yet is ready to pay only while
+ * the funder can give it a place: after the deadline, with a place still
+ * free. Before the deadline the funder is not asked to pick, and once every
+ * place is given the passes left over are not selected. A payout already
+ * started counts as before, whatever the window.
+ */
+export function countSubmissions(rows: readonly CountRow[], winners: WinnerWindow | null = null): SubmissionCounts {
   let paidAmount = "0";
   const counts = { total: rows.length, inReview: 0, readyToPay: 0, unfinished: 0, awaitingSignature: 0, paid: 0, rejected: 0 };
+  const placesFree = winners ? winners.places - rows.filter((r) => r.payoutStatus !== null).length : 0;
+  const pickable = winners === null || (winners.picking && placesFree > 0);
   for (const r of rows) {
     if (r.status === "pending" || r.status === "appealed") counts.inReview += 1;
     else if (r.status === "rejected") counts.rejected += 1;
@@ -71,7 +94,7 @@ export function countSubmissions(rows: readonly CountRow[]): SubmissionCounts {
       if (r.payoutAmount) paidAmount = addAmounts(paidAmount, r.payoutAmount);
     } else if (r.payoutStatus === "approved") {
       counts.awaitingSignature += 1;
-    } else if (isReadyToPay(r)) {
+    } else if (isReadyToPay(r) && (r.payoutStatus !== null || pickable)) {
       counts.readyToPay += 1;
       if (r.payoutStatus === "milestone_added" || r.payoutStatus === "delivered") counts.unfinished += 1;
     }

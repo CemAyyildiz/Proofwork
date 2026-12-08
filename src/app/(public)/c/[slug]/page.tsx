@@ -15,6 +15,7 @@ import { campaignFor } from "./campaign";
 import { xConfig } from "@/config/env";
 import { testnetFallback } from "@/config/network";
 import { publicEnv } from "@/config/public-env";
+import { ordinal, prizeSum } from "@/domain/prizes";
 import { PASS_THRESHOLD } from "@/domain/rubric";
 import { xOutcomeSchema } from "@/domain/x-connect";
 import { getEscrow } from "@/escrow";
@@ -38,7 +39,10 @@ const WORDS = ["Zero", "One", "Two", "Three", "Four", "Five", "Six"];
 export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }): Promise<Metadata> {
   const c = await campaignFor((await params).slug);
   if (!c) return { title: "Campaign not found" };
-  const description = `${formatUsdc(c.rewardAmount)}${publicEnv.isMainnet ? "" : " (testnet)"} per approved post, reviewed by a person, paid from escrow on Stellar.`;
+  const net = publicEnv.isMainnet ? "" : " (testnet)";
+  const description = c.prizes
+    ? `${formatUsdc(prizeSum(c.prizes))}${net} prize pool for ${c.prizes.length} ${c.prizes.length === 1 ? "winner" : "winners"}, reviewed by a person, paid from escrow on Stellar.`
+    : `${formatUsdc(c.rewardAmount)}${net} per approved post, reviewed by a person, paid from escrow on Stellar.`;
   return {
     title: c.title,
     description,
@@ -78,7 +82,10 @@ export default async function ContributorCampaignPage({
   const now = new Date();
   const [facts, payouts] = await Promise.all([campaignFacts(c.id), campaignPayouts(c.id)]);
   const money = moneyOf(c, stage, payouts.map((p) => p.amount), facts.paid);
-  const reward = amount(c.rewardAmount);
+  // A winner campaign leads with its prize pool; a per-post one with its reward.
+  const reward = amount(c.prizes ? prizeSum(c.prizes) : c.rewardAmount);
+  // The fee example in the payouts list: the 1st prize on a winner campaign.
+  const sample = c.prizes?.[0] ?? c.rewardAmount;
   // The next thing a contributor does here, for the phone's bottom bar.
   const next = !user ? "Connect a wallet to submit" : xAvailable && !xConnected ? "Connect X to submit" : "Submit your post";
 
@@ -137,7 +144,7 @@ export default async function ContributorCampaignPage({
       </section>
 
       <Payouts
-        fee={{ gross: reward, net: amount(netOfFee(c.rewardAmount)) }}
+        fee={{ gross: amount(sample), net: amount(netOfFee(sample)) }}
         payouts={payouts.map((p) => ({
           shortId: p.shortId,
           amount: amount(p.amount),
@@ -148,7 +155,7 @@ export default async function ContributorCampaignPage({
         }))}
       />
 
-      {stage === "open" && !mine ? <SubmitBar label={`${next} · ${formatUsdc(c.rewardAmount)}`} /> : null}
+      {stage === "open" && !mine ? <SubmitBar label={`${next} · ${c.prizes ? `${formatUsdc(prizeSum(c.prizes))} pool` : formatUsdc(c.rewardAmount)}`} /> : null}
     </div>
   );
 }
@@ -160,7 +167,7 @@ interface Money {
   funded: boolean;
   closed: boolean;
   budget: string;
-  /** Posts the budget pays for at this reward. */
+  /** Posts the budget pays for at this reward; on a winner campaign, its places. */
   total: number;
   paidCount: number;
   /** USDC released so far, a decimal string. */
@@ -181,7 +188,7 @@ function moneyOf(c: PublicCampaign, stage: Stage, released: readonly string[], p
     funded: c.funded,
     closed,
     budget: c.budget,
-    total: per > 0n ? Number(toStroops(c.budget) / per) : 0,
+    total: c.prizes ? c.prizes.length : per > 0n ? Number(toStroops(c.budget) / per) : 0,
     paidCount,
     paid,
     left,
@@ -217,6 +224,7 @@ function Hero({
   const words = c.title.split(/\s+/);
   const open = stage === "open";
   const { funded, closed, total, paidCount: paid } = money;
+  const unit = c.prizes ? ["prize", "prizes"] : ["post", "posts"];
   const shown = Math.min(Math.max(total, 1), 60);
   const now = new Date();
   return (
@@ -267,9 +275,11 @@ function Hero({
             </p>
             <div className="pb-3">
               <p className="text-xl font-semibold">USDC{publicEnv.isMainnet ? "" : <span className="ml-2 font-mono text-[11px] uppercase tracking-[0.14em] text-white/55">testnet</span>}</p>
-              <p className="text-sm text-white/60">per paid post</p>
+              <p className="text-sm text-white/60">{c.prizes ? `prize pool · ${c.prizes.length} ${c.prizes.length === 1 ? "winner" : "winners"}` : "per paid post"}</p>
               <p className="mt-2 max-w-[16rem] text-xs leading-relaxed text-white/55">
-                The escrow takes its 0.3% protocol fee from each payout, so {reward} arrives as {amount(netOfFee(c.rewardAmount))}.{" "}
+                {c.prizes
+                  ? "Passes are eligible; after the deadline the funder picks the winners and gives each a place. The escrow takes its 0.3% protocol fee from each prize. "
+                  : `The escrow takes its 0.3% protocol fee from each payout, so ${reward} arrives as ${amount(netOfFee(c.rewardAmount))}. `}
                 {publicEnv.isMainnet ? "Paid in USDC on Stellar mainnet." : "Testnet USDC, not real money."}
               </p>
             </div>
@@ -298,6 +308,8 @@ function Hero({
           </div>
         </div>
 
+        {c.prizes ? <PrizeList prizes={c.prizes} /> : null}
+
         <div className="mt-12">
           <div className="grid gap-1 sm:gap-1.5" style={{ gridTemplateColumns: `repeat(${Math.min(shown, 30)}, minmax(0, 1fr))` }} aria-hidden="true">
             {Array.from({ length: shown }, (_, i) => {
@@ -318,7 +330,7 @@ function Hero({
             {!funded ? (
               <>
                 <span>
-                  {total} {total === 1 ? "post" : "posts"} {stage === "ended" ? "budgeted" : "once funded"}
+                  {total} {total === 1 ? unit[0] : unit[1]} {stage === "ended" ? "budgeted" : "once funded"}
                   {total > shown ? ` (first ${shown} shown)` : ""}
                 </span>
                 <span>
@@ -352,6 +364,23 @@ function Hero({
   );
 }
 
+/** A winner campaign's prizes by place, public before anyone posts. */
+function PrizeList({ prizes }: { prizes: readonly string[] }) {
+  return (
+    <div className="mt-10">
+      <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-white/55">Prizes by place</p>
+      <ol className="mt-3 flex flex-wrap gap-2">
+        {prizes.map((p, i) => (
+          <li key={i} className="inline-flex items-baseline gap-2 rounded-full border border-white/15 px-4 py-2 text-sm">
+            <span className="font-mono text-[11px] uppercase tracking-[0.12em] text-white/55">{ordinal(i + 1)}</span>
+            <span className="font-semibold">{amount(p)} USDC</span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
 /* ───────────────────────────── the ticket: the clock, your steps, the budget ───────────────────────────── */
 
 function Ticket({ c, stage, money, children }: { c: PublicCampaign; stage: Stage; money: Money; children: ReactNode }) {
@@ -378,7 +407,7 @@ function Ticket({ c, stage, money, children }: { c: PublicCampaign; stage: Stage
             <span className={money.paidCount > 0 ? "text-accent" : undefined}>{money.paidCount}</span>
             <span className="text-white/45"> / {money.total}</span>
           </p>
-          <p className="mt-2 text-sm text-white/60">posts paid from this escrow</p>
+          <p className="mt-2 text-sm text-white/60">{c.prizes ? "prizes" : "posts"} paid from this escrow</p>
         </div>
       ) : null}
 

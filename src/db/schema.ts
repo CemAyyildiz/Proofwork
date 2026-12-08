@@ -86,7 +86,14 @@ export const campaigns = pgTable("campaign", {
   slug: text("slug").notNull().unique(),
   title: text("title").notNull(),
   brief: text("brief").notNull(),
+  /** Per-post reward on a legacy campaign; on a winner campaign the largest prize, so reads that expect one amount stay valid. */
   rewardAmount: numeric("reward_amount", { precision: 18, scale: 7 }).notNull(),
+  /**
+   * Winner campaign: one prize per place, place 1 first, as USDC decimal
+   * strings (domain/prizes.ts). Fixed at creation. Null = legacy per-post
+   * campaign, where every approved pass is paid `reward_amount`.
+   */
+  prizes: jsonb("prizes").$type<string[]>(),
   budget: numeric("budget", { precision: 18, scale: 7 }).notNull(),
   deadlineAt: timestamp("deadline_at", { withTimezone: true }).notNull(),
   funderPubkey: text("funder_pubkey").notNull(),
@@ -214,6 +221,8 @@ export const payouts = pgTable(
       .references(() => submissions.id)
       .unique(),
     milestoneIndex: integer("milestone_index"),
+    /** The prize place (1-based) this payout won on a winner campaign; null on a legacy per-post campaign. */
+    place: integer("place"),
     amount: numeric("amount", { precision: 18, scale: 7 }).notNull(),
     status: payoutStatus("status").notNull(),
     releaseTxHash: text("release_tx_hash"),

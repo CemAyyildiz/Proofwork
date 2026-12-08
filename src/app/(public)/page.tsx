@@ -2,6 +2,7 @@ import { stageOf, type Stage } from "@/components/contributor-state";
 import { amount } from "@/components/site/amount";
 import { Home, type HomeData } from "@/components/site/home";
 import { publicEnv } from "@/config/public-env";
+import { prizeSum } from "@/domain/prizes";
 import { currentUser } from "@/lib/current-user";
 import { formatDateShort, formatRelative, truncateMiddle } from "@/lib/format";
 import { log } from "@/lib/logger";
@@ -50,6 +51,7 @@ export default async function HomePage() {
         title: c.title,
         team: c.team,
         reward: amount(c.rewardAmount),
+        prizes: c.prizes ? { pool: amount(prizeSum(c.prizes)), places: c.prizes.length } : null,
         budget: amount(c.budget),
         paid: c.paid,
         submissions: c.submissions,

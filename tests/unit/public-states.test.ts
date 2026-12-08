@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { stageOf, timelineView, xExploreNotice, xNotice, type XNotice } from "@/components/contributor-state";
+import { prizeStep, stageOf, timelineView, xExploreNotice, xNotice, type XNotice } from "@/components/contributor-state";
 import { sealFor } from "@/components/hash-check";
 import type { Decision, Payout, Submission } from "@/db/schema";
 import type { MySubmission } from "@/services/submission";
@@ -125,7 +125,7 @@ function decision(id: string, outcome: "PASS" | "FAIL", txHash: string | null): 
 }
 
 function payout(status: Payout["status"], releaseTxHash: string | null): Payout {
-  return { id: "pay_1", submissionId: "sub_1", milestoneIndex: 1, amount: "5", status, releaseTxHash, releasedAt: null, createdAt: new Date(NOW) };
+  return { id: "pay_1", submissionId: "sub_1", milestoneIndex: 1, place: null, amount: "5", status, releaseTxHash, releasedAt: null, createdAt: new Date(NOW) };
 }
 
 function mine(status: Submission["status"], decisions: Decision[], p: Payout | null = null): MySubmission {
@@ -159,6 +159,31 @@ describe("timelineView", () => {
   it("offers no re-review when the campaign is closed or after two decisions", () => {
     expect(timelineView(mine("rejected", [decision("d1", "FAIL", "tx")]), false).canAppeal).toBe(false);
     expect(timelineView(mine("rejected", [decision("d1", "FAIL", "tx"), decision("d2", "FAIL", "tx2")]), true).canAppeal).toBe(false);
+  });
+});
+
+describe("prizeStep (winner campaign)", () => {
+  const open = { closedAt: null, deadlineAt: new Date(NOW + 86_400_000) };
+  const ended = { closedAt: null, deadlineAt: new Date(NOW - 60_000) };
+  const closed = { closedAt: new Date(NOW), deadlineAt: new Date(NOW - 60_000) };
+  const step = (m: MySubmission, c: { closedAt: Date | null; deadlineAt: Date }) => prizeStep(m, timelineView(m, false), c, NOW);
+  const won = (status: Payout["status"], tx: string | null): Payout => ({ ...payout(status, tx), place: 2, amount: "30" });
+
+  it("a pass waits for the deadline, then for the funder's pick, and is not selected once closed without a place", () => {
+    const m = mine("decided", [decision("d1", "PASS", "tx")]);
+    expect(step(m, open)).toEqual({ kind: "after-deadline" });
+    expect(step(m, ended)).toEqual({ kind: "picking" });
+    expect(step(m, closed)).toEqual({ kind: "not-selected" });
+  });
+
+  it("names the place won, and the release once it is on chain", () => {
+    expect(step(mine("decided", [decision("d1", "PASS", "tx")], won("approved", null)), ended)).toEqual({ kind: "won", place: 2, amount: "30" });
+    expect(step(mine("paid", [decision("d1", "PASS", "tx")], won("released", "rtx")), closed)).toEqual({ kind: "paid", place: 2, amount: "30", releaseTxHash: "rtx" });
+  });
+
+  it("a fail is never not selected, and a post in review only might be", () => {
+    expect(step(mine("rejected", [decision("d1", "FAIL", "tx")]), closed)).toEqual({ kind: "needs-pass" });
+    expect(step(mine("pending", []), open)).toEqual({ kind: "if-passes" });
   });
 });
 
