@@ -206,6 +206,23 @@ Month 1 gave no basis for changing a signal: 2 decisions, both PASS, no FAIL and
 
 Every hash below opens on [stellar.expert](https://stellar.expert/explorer/testnet) (Stellar testnet).
 
+### Month 3 · Winners by place, testnet run, 2026-12-08
+
+A winner campaign run once through the app's own services against Trustless Work's testnet API: prizes 3 / 2 / 1 USDC, budget 7 USDC, five eligible passes. A place given before the deadline was refused ("winners are picked after the deadline"). After the deadline the funder gave places 1–3 to three of the five; one `update-escrow` appended three milestones of different amounts, each described `<shortId> #<place> <url>`, and the descriptions read back unchanged from chain. Submissions and PASS decisions were written to the run's database directly: the X check and the review screen are unchanged by this feature and covered by the Month 2 run. Escrow [`CDGN2QFL…NIS5PJXYZ`](https://stellar.expert/explorer/testnet/contract/CDGN2QFL4VELMOD2JGJB7HWMYQ5VV4G7XVJG7OZULFJGW3LNIS5PJXYZ).
+
+| Transaction | Hash |
+|---|---|
+| Escrow deployed | [09ca5df3…](https://stellar.expert/explorer/testnet/tx/09ca5df3b1e4993ed1020613f3fa42e35cc7daf0236d427dc20b192abe48416c) |
+| Budget funded (7 USDC) | [272a3b45…](https://stellar.expert/explorer/testnet/tx/272a3b45893a037143840ed727447c008f7ff7a5e7ff5da093714e837a9ea829) |
+| Three prize milestones appended (3, 2, 1 USDC) | [180595bd…](https://stellar.expert/explorer/testnet/tx/180595bd4deed491e44867f06ece08d48a6170c56c9f19e48efe5d95c51416a9) |
+| 2nd place released | [9e23b8ed…](https://stellar.expert/explorer/testnet/tx/9e23b8ed049b156927c407dfe30e2f007a9e61c3c8bb0d89a64d434df1afa829) |
+| 1st place released | [191d3ecd…](https://stellar.expert/explorer/testnet/tx/191d3ecd2f7bb0ed9ae80ff469b380338aecb4961393deaa4c72d33908e41ecf) |
+| 3rd place released | [59c1c2fb…](https://stellar.expert/explorer/testnet/tx/59c1c2fb9e71dcebe96892841c7d98306648ec36043331173c78f0d9c47778ea) |
+| Campaign closed | [7eff1f7e…](https://stellar.expert/explorer/testnet/tx/7eff1f7e731c7f6325673d84a4fe2d71d8651d0a6b43d57e5667ee6fc1cf0f2d) |
+| Remainder returned to the funder | [6d971286…](https://stellar.expert/explorer/testnet/tx/6d971286744387062760628a3b9c35fffb268051727d5ceb5614ff9bb5724515) |
+
+The winners received 2.991, 1.994 and 0.997 USDC (each prize less the 0.3% Trustless Work fee); the two passes left without a place received nothing, and the unassigned 1 USDC went back to the funder with the remainder.
+
 ### Month 2 · Live run on proofwork.online, 2026-10-29
 
 The whole Month 2 path, run once in the app's own pages with three Freighter wallets: a team wallet and a contributor wallet created for the run, and the operator. No script or database change was used between the access request and the payout. The Month 2 demo video was recorded from this run.
