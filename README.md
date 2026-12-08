@@ -303,6 +303,13 @@ Conversations in Month 2 (October–November 2026). Teams are named; people are 
 | Beaver402 | Running a campaign on Proofwork | Agreed to be named as a pilot partner |
 | Stellar Türkiye chapter | Where Proofwork stands, and when to apply to the Stellar Community Fund | Apply after the third Instawards month, with integrations and users in place |
 
+Month 3 (November–December 2026):
+
+| Team | What happened | Next step |
+|---|---|---|
+| Overblock | Stellar Builder Day İzmir content campaign on mainnet, run with Overblock and Stellar Türkiye; the budget was funded from Proofwork's wallet | Feedback: let the funder set the prizes and pick the winners after the deadline. Built in Month 3 (winners by place) |
+| LCRD (on-chain credit, Stellar testnet) | Proofwork's escrow-settled payouts as a verified income source for LCRD's credit score | Integration partner: Proofwork is listed among LCRD's verified income sources, next to GrantFox and Drips Wave ([announcement](https://x.com/proofworkapp/status/2130304274852626876)) |
+
 Website traffic, last 30 days to 2026-10-29 (Vercel Web Analytics): 77 visitors, 197 page views ([chart](docs/screenshots/traffic-30-days.jpg), [pages and referrers](docs/screenshots/traffic-pages-referrers.jpg)).
 
 ---
