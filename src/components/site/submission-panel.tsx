@@ -43,6 +43,7 @@ export function SubmissionPanel({
   xConnected,
   xAvailable,
   xNote,
+  placesLeft = null,
 }: {
   c: PublicCampaign;
   stage: Stage;
@@ -53,12 +54,14 @@ export function SubmissionPanel({
   /** False when the deployment has no X credentials: the step says submissions are not possible yet, and the form stays locked. */
   xAvailable: boolean;
   xNote: XNotice | null;
+  /** Winner campaign: places no payout holds yet. Null on a per-post campaign. */
+  placesLeft?: number | null;
 }) {
   if (mine) {
     return (
       <>
         <PanelTitle>Your submission</PanelTitle>
-        <Timeline mine={mine} campaign={c} />
+        <Timeline mine={mine} campaign={c} placesLeft={placesLeft} />
       </>
     );
   }
@@ -144,7 +147,16 @@ function passCount(d: Decision): number {
   return SIGNALS.filter((s) => d.signals[s.id] === true).length;
 }
 
-export function Timeline({ mine, campaign: c }: { mine: MySubmission; campaign: Pick<PublicCampaign, "open" | "prizes" | "closedAt" | "deadlineAt"> }) {
+export function Timeline({
+  mine,
+  campaign: c,
+  placesLeft = null,
+}: {
+  mine: MySubmission;
+  campaign: Pick<PublicCampaign, "open" | "prizes" | "closedAt" | "deadlineAt">;
+  /** Winner campaign: places no payout holds yet; unknown counts as every place free. */
+  placesLeft?: number | null;
+}) {
   const s = mine.submission;
   const view = timelineView(mine, c.open);
   const { recorded, unrecorded, reReviewPending, canAppeal, paid } = view;
@@ -207,7 +219,7 @@ export function Timeline({ mine, campaign: c }: { mine: MySubmission; campaign: 
       ) : null}
 
       {c.prizes !== null ? (
-        <PrizeRow step={prizeStep(mine, view, c)} />
+        <PrizeRow step={prizeStep(mine, view, { ...c, placesLeft: placesLeft ?? c.prizes.length })} />
       ) : paid ? (
         <StepRow
           state="done"

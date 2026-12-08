@@ -13,6 +13,7 @@ vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => undefined
 
 const { SubmitForm, urlGate } = await import("@/components/submit-form");
 const { XConnectStep } = await import("@/components/x-connect");
+const { Timeline } = await import("@/components/site/submission-panel");
 
 const HASH = "6a72919fdfbd4426a88b50a293779bede72201987328912e593acbffd721220f";
 
@@ -163,10 +164,10 @@ describe("timelineView", () => {
 });
 
 describe("prizeStep (winner campaign)", () => {
-  const open = { closedAt: null, deadlineAt: new Date(NOW + 86_400_000) };
-  const ended = { closedAt: null, deadlineAt: new Date(NOW - 60_000) };
-  const closed = { closedAt: new Date(NOW), deadlineAt: new Date(NOW - 60_000) };
-  const step = (m: MySubmission, c: { closedAt: Date | null; deadlineAt: Date }) => prizeStep(m, timelineView(m, false), c, NOW);
+  const open = { closedAt: null, deadlineAt: new Date(NOW + 86_400_000), placesLeft: 3 };
+  const ended = { closedAt: null, deadlineAt: new Date(NOW - 60_000), placesLeft: 3 };
+  const closed = { closedAt: new Date(NOW), deadlineAt: new Date(NOW - 60_000), placesLeft: 3 };
+  const step = (m: MySubmission, c: { closedAt: Date | null; deadlineAt: Date; placesLeft: number }) => prizeStep(m, timelineView(m, false), c, NOW);
   const won = (status: Payout["status"], tx: string | null): Payout => ({ ...payout(status, tx), place: 2, amount: "30" });
 
   it("a pass waits for the deadline, then for the funder's pick, and is not selected once closed without a place", () => {
@@ -176,14 +177,53 @@ describe("prizeStep (winner campaign)", () => {
     expect(step(m, closed)).toEqual({ kind: "not-selected" });
   });
 
+  it("after the deadline with every place given, a pass without one is not selected even before close", () => {
+    expect(step(mine("decided", [decision("d1", "PASS", "tx")]), { ...ended, placesLeft: 0 })).toEqual({ kind: "not-selected" });
+  });
+
   it("names the place won, and the release once it is on chain", () => {
-    expect(step(mine("decided", [decision("d1", "PASS", "tx")], won("approved", null)), ended)).toEqual({ kind: "won", place: 2, amount: "30" });
+    expect(step(mine("decided", [decision("d1", "PASS", "tx")], won("approved", null)), { ...ended, placesLeft: 0 })).toEqual({ kind: "won", place: 2, amount: "30" });
     expect(step(mine("paid", [decision("d1", "PASS", "tx")], won("released", "rtx")), closed)).toEqual({ kind: "paid", place: 2, amount: "30", releaseTxHash: "rtx" });
   });
 
   it("a fail is never not selected, and a post in review only might be", () => {
     expect(step(mine("rejected", [decision("d1", "FAIL", "tx")]), closed)).toEqual({ kind: "needs-pass" });
     expect(step(mine("pending", []), open)).toEqual({ kind: "if-passes" });
+  });
+});
+
+describe("Timeline on a winner campaign", () => {
+  const prizes = ["50", "30", "20"];
+  const timeline = (m: MySubmission, c: { closedAt: Date | null; deadlineAt: Date }, placesLeft: number | null = null) =>
+    renderToStaticMarkup(createElement(Timeline, { mine: m, campaign: { open: false, prizes, ...c }, placesLeft }));
+  const ended = { closedAt: null, deadlineAt: new Date(Date.now() - 60_000) };
+  const closed = { closedAt: new Date(), deadlineAt: new Date(Date.now() - 60_000) };
+  const won = (status: Payout["status"], tx: string | null): Payout => ({ ...payout(status, tx), place: 2, amount: "30" });
+
+  it("a won place waiting for release names the place and the prize, with no Paid row", () => {
+    const html = timeline(mine("decided", [decision("d1", "PASS", "tx")], won("approved", null)), ended);
+    expect(html).toContain("Won 2nd place · 30 USDC");
+    expect(html).not.toMatch(/>Paid</);
+    // The same submission on a per-post campaign has the Paid row this one leaves out.
+    const legacy = renderToStaticMarkup(createElement(Timeline, { mine: mine("decided", [decision("d1", "PASS", "tx")]), campaign: { open: false, prizes: null, ...ended } }));
+    expect(legacy).toMatch(/>Paid</);
+  });
+
+  it("a released prize shows the place, the amount and its transaction", () => {
+    const html = timeline(mine("paid", [decision("d1", "PASS", "tx")], won("released", "rtx")), closed);
+    expect(html).toContain("Won 2nd place");
+    expect(html).toContain("30 USDC");
+    expect(html).toContain("released");
+    expect(html).not.toMatch(/>Paid</);
+  });
+
+  it("a pass without a place reads Not selected once closed, or once no place is left", () => {
+    const m = mine("decided", [decision("d1", "PASS", "tx")]);
+    for (const html of [timeline(m, closed), timeline(m, ended, 0)]) {
+      expect(html).toContain("Not selected");
+      expect(html).not.toMatch(/>Paid</);
+    }
+    expect(timeline(m, ended, 1)).toContain("The funder is picking the winners");
   });
 });
 

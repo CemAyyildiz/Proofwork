@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Db } from "@/db/client";
 import { campaigns, decisions, escrowOps, payouts, submissions } from "@/db/schema";
@@ -181,6 +182,25 @@ describe("campaign evidence dump", () => {
   it("escapes table and link syntax in cells", async () => {
     const { cell } = await import("@/services/evidence");
     expect(cell("a|b `c` [d](e)\nf")).toBe("a\\|b \\`c\\` \\[d\\](e) f");
+  });
+
+  it("a winner campaign lists its prizes by place instead of a reward, and each release names its place", async () => {
+    await conn.update(campaigns).set({ prizes: ["10", "6", "4"] }).where(eq(campaigns.id, CAMPAIGN));
+    await conn.update(payouts).set({ place: 1 }).where(eq(payouts.id, "pay_1"));
+    const e = await loadCampaignEvidence(conn, "live-1");
+    expect(e.ops.get("release")?.[0]?.detail).toBe("s1aaaaaa · GCN7…Y2M4 · 1st place · 10 USDC · milestone 1");
+    const md = renderCampaignEvidence(e, { siteUrl: "https://proofwork.online", generatedAt: new Date("2026-09-26T00:00:00Z") });
+    expect(md).toContain("| Prizes by place | 1st 10 USDC · 2nd 6 USDC · 3rd 4 USDC |");
+    expect(md).not.toContain("Reward per approved submission");
+
+    await conn.update(campaigns).set({ prizes: ["5", "5", "5"] }).where(eq(campaigns.id, CAMPAIGN));
+    const equal = renderCampaignEvidence(await loadCampaignEvidence(conn, "live-1"), { siteUrl: "https://proofwork.online", generatedAt: new Date("2026-09-26T00:00:00Z") });
+    expect(equal).toContain("| Prizes by place | 3 × 5 USDC |");
+  });
+
+  it("a per-post campaign keeps its reward row", async () => {
+    const md = renderCampaignEvidence(await loadCampaignEvidence(conn, "live-1"), { siteUrl: "https://proofwork.online", generatedAt: new Date("2026-09-26T00:00:00Z") });
+    expect(md).toContain("| Reward per approved submission | 10 USDC |");
   });
 
   it("refuses an unknown slug", async () => {

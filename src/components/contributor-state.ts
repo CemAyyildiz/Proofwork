@@ -58,7 +58,8 @@ export type PrizeStep =
 export function prizeStep(
   mine: MySubmission,
   view: Pick<TimelineView, "recorded" | "reReviewPending" | "paid">,
-  c: Pick<PublicCampaign, "closedAt" | "deadlineAt">,
+  /** `placesLeft`: places no payout holds yet. At 0 after the deadline a pass without a place can no longer win. */
+  c: Pick<PublicCampaign, "closedAt" | "deadlineAt"> & { placesLeft: number },
   now = Date.now(),
 ): PrizeStep {
   if (view.paid) return { kind: "paid", place: view.paid.place, amount: view.paid.amount, releaseTxHash: view.paid.releaseTxHash };
@@ -66,7 +67,8 @@ export function prizeStep(
   const latest = view.recorded.at(-1) ?? null;
   if (latest?.outcome === "PASS" && !view.reReviewPending) {
     if (c.closedAt) return { kind: "not-selected" };
-    return c.deadlineAt.getTime() <= now ? { kind: "picking" } : { kind: "after-deadline" };
+    if (c.deadlineAt.getTime() > now) return { kind: "after-deadline" };
+    return c.placesLeft > 0 ? { kind: "picking" } : { kind: "not-selected" };
   }
   return latest?.outcome === "FAIL" && !view.reReviewPending ? { kind: "needs-pass" } : { kind: "if-passes" };
 }

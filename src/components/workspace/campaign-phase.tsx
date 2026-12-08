@@ -114,6 +114,8 @@ export function describeStep(step: NextStep, c: Pick<Campaign, "budget" | "rewar
 /** Why Close is off, one line per blocker. */
 export function describeBlocker(b: CloseBlocker): string {
   switch (b.kind) {
+    case "deadline":
+      return "a winner campaign closes after its deadline, once you can give its places";
     case "lease":
       return "payout run in progress";
     case "review":

@@ -219,3 +219,12 @@ describe("winner campaign counts", () => {
     expect(countSubmissions([pass, pass, released], null)).toEqual(countSubmissions([pass, pass, released]));
   });
 });
+
+describe("closeBlockers on a winner campaign", () => {
+  const open = { payoutLockUntil: null, deadlineAt: FUTURE };
+  it("blocks Close before the deadline, not after, and never for a per-post campaign", () => {
+    expect(closeBlockers("open", { ...open, prizes: ["50", "30"] }, counts(), NOW)).toEqual([{ kind: "deadline" }]);
+    expect(closeBlockers("ready_to_close", { ...open, deadlineAt: PAST, prizes: ["50", "30"] }, counts(), NOW)).toEqual([]);
+    expect(closeBlockers("open", { ...open, prizes: null }, counts(), NOW)).toEqual([]);
+  });
+});

@@ -1230,6 +1230,8 @@ async function closedCampaign(resolver: string): Promise<{ id: string; slug: str
   await conn.update(campaigns).set({ disputeResolverPubkey: resolver }).where(eq(campaigns.id, id));
   await escrowStep(id, "deploy");
   await escrowStep(id, "fund");
+  // A funded winner campaign closes after its deadline.
+  await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 60_000) }).where(eq(campaigns.id, id));
   const op = await prepared(id, "close");
   expect((await payoutsCall(id, { action: "submit", kind: "close", opId: op.opId, signedXdr: op.unsignedXdr })).status).toBe(200);
   const contractId = (await campaignRow(id)).escrowContractId;

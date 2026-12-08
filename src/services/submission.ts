@@ -233,6 +233,16 @@ export interface MySubmission {
   payout: Payout | null;
 }
 
+/** How many payouts a campaign has, at any step: on a winner campaign, the places given. */
+export async function payoutCount(campaignId: string, conn: Db = db): Promise<number> {
+  const rows = await conn
+    .select({ id: payouts.id })
+    .from(payouts)
+    .innerJoin(submissions, eq(submissions.id, payouts.submissionId))
+    .where(eq(submissions.campaignId, campaignId));
+  return rows.length;
+}
+
 export async function mySubmission(campaignId: string, pubkey: string, conn: Db = db): Promise<MySubmission | null> {
   const s = (
     await conn

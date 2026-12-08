@@ -62,14 +62,14 @@ With `SEALED_DUAL_REVIEW_ENABLED=true`, a campaign funder or operator can assign
 | Step | Who signs | What happens on-chain |
 |---|---|---|
 | Request funder access | Team wallet (login only) | Nothing; the operator approves on `/admin`, and the grant is logged |
-| Create campaign, deploy escrow | Funder wallet | Multi-release escrow deployed with a "campaign close" milestone |
+| Create campaign, deploy escrow | Funder wallet | Multi-release escrow deployed with a "campaign close" milestone; the prize for each place is fixed at creation and shown before anyone posts |
 | Fund budget | Funder wallet | USDC moves into the escrow contract |
 | Connect X, submit work | Contributor wallet (login only) | Nothing; the link is stored only if X says the connected account wrote the post |
 | Review | Reviewer wallet (login only) | One `manage_data` + `memo_hash` transaction per decision, sent from the decision ledger account |
 | Re-review (once) | Contributor requests, reviewer decides | A second decision under ledger key `pw:<id>:a1`, linked to the first by hash |
-| Approve for payout | Platform keys | One milestone per approved submission, marked delivered and approved |
+| Pick winners (after the deadline) | Funder selects, platform keys sign | One milestone per place given, description `<shortId> #<place> <url>`, paying that place's prize; marked delivered and approved |
 | Release | Funder wallet | One transaction per milestone; USDC goes to the contributor |
-| Close | Funder wallet, then dispute resolver | Close milestone disputed; the resolver returns the remainder to the funder, less the 0.3% protocol fee |
+| Close (after the deadline) | Funder wallet, then dispute resolver | Close milestone disputed; the resolver returns the remainder, including prizes not given, to the funder, less the 0.3% protocol fee |
 
 **Escrow roles.** The funder is the release signer. The platform keys hold the platform address (they append milestones) and the service provider and approver roles (they mark milestones delivered and approved). A separate key is the dispute resolver. Platform keys can never move money: the funder's release signature is the final approval.
 
@@ -101,7 +101,8 @@ With `SEALED_DUAL_REVIEW_ENABLED=true`, a campaign funder or operator can assign
 
 **Key design decisions**
 
-- **One multi-release escrow per campaign.** It is deployed with a single close milestone (Trustless Work v1 needs at least one) and funded once with the whole budget. A reward milestone is appended for each approved submission after funding, which was verified on testnet in the Week 1 spike.
+- **One multi-release escrow per campaign.** It is deployed with a single close milestone (Trustless Work v1 needs at least one) and funded once with the whole budget. Milestones are appended after funding, which was verified on testnet in the Week 1 spike.
+- **Winners by place.** A new campaign sets one prize per place at creation (at most 49, adding up to no more than the budget). Reviewers only mark posts PASS or FAIL. After the deadline the funder gives places to passed posts; each place appends one milestone paying its own prize from the stored list, and the funder releases it. A place goes to one post and a post holds one place. Passes left without a place are not selected, and prizes not given return with the remainder. Campaigns created before this paid a fixed reward per approved post; they keep working that way.
 - **The server prepares, the wallet signs.** The server builds every wallet-signed operation (deploy, fund, release, close). It accepts the signed envelope only if it hashes to exactly what was prepared, so the Trustless Work API key can never submit an arbitrary transaction.
 - **Money state comes from the chain.** Every escrow write moves from intent to submitted to confirmed under an idempotency key. It is confirmed only after the escrow is read back and shows the effect. Nothing is shown as paid because of a database write alone.
 - **Remainder return.** Trustless Work has no time-based auto-return. At the deadline the funder closes the campaign, which disputes the close milestone. The dispute resolver then signs `withdraw-remaining-funds`, with the escrow's funder as the only destination. The 0.3% protocol fee is taken here too.
@@ -120,7 +121,7 @@ With `SEALED_DUAL_REVIEW_ENABLED=true`, a campaign funder or operator can assign
 
 ## Review rubric
 
-**Current version: v2.** Before any money moves, a human reviewer answers the same six yes/no questions for every submission. A submission **passes at 4 of 6**. With **3 or fewer** it fails. A pass only makes the submission eligible for a reward: the funder's approval is the final human check.
+**Current version: v2.** Before any money moves, a human reviewer answers the same six yes/no questions for every submission. A submission **passes at 4 of 6**. With **3 or fewer** it fails. A pass only makes the submission eligible for a prize: the funder's choice of winners is the final human check.
 
 | # | Signal | What it asks | Fail code |
 |---|---|---|---|

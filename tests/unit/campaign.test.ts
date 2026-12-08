@@ -8,6 +8,8 @@ import { campaigns, decisions, escrowOps, payouts, submissions, type Campaign } 
 import { assessFunding, describeMissing, feeFloor, TRUSTLINE_RESERVE_XLM, TX_FEE_FLOOR_XLM, USDC_FAUCET_URL } from "@/domain/funding-readiness";
 import { FakeEscrow } from "@/escrow/fake";
 import { BALANCE_TIMEOUT_MS, EscrowBalance } from "@/components/escrow-balance";
+import { slotParts } from "@/components/workspace/campaign-list";
+import { NO_SUBMISSIONS } from "@/domain/campaign-status";
 import { shortKey } from "@/lib/format";
 import { jsonRoute } from "@/lib/http";
 import { log } from "@/lib/logger";
@@ -82,11 +84,21 @@ describe("createCampaignSchema prizes", () => {
     expect(parsed).not.toHaveProperty("releaseSignerPubkey");
   });
 
-  it("per-post mode is no longer creatable: a reward without prizes fails, and a reward beside prizes is dropped", () => {
-    const res = createCampaignSchema.safeParse({ ...base, prizes: undefined, rewardAmount: "10", budget: "100" });
-    expect(res.success).toBe(false);
-    expect(res.error?.issues).toEqual([expect.objectContaining({ path: ["prizes"] })]);
-    expect(createCampaignSchema.parse({ ...base, rewardAmount: "10", budget: "100" })).not.toHaveProperty("rewardAmount");
+  it("per-post mode is no longer creatable: a reward is refused, with prizes or without", () => {
+    const refused = expect.objectContaining({ path: ["rewardAmount"], message: "per-post campaigns can no longer be created; set prizes by place instead" });
+    const without = createCampaignSchema.safeParse({ ...base, prizes: undefined, rewardAmount: "10", budget: "100" });
+    expect(without.success).toBe(false);
+    expect(without.error?.issues).toEqual(expect.arrayContaining([expect.objectContaining({ path: ["prizes"] }), refused]));
+    const beside = createCampaignSchema.safeParse({ ...base, rewardAmount: "10", budget: "100" });
+    expect(beside.success).toBe(false);
+    expect(beside.error?.issues).toEqual([refused]);
+  });
+
+  it("a route on the schema answers 400 to a body with a per-post reward", async () => {
+    const route = jsonRoute(createCampaignSchema, async () => ({ ok: true }));
+    const res = await route(new Request("http://test/api/campaigns", { method: "POST", body: JSON.stringify({ ...base, rewardAmount: "10", budget: "100" }) }));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "VALIDATION", details: { issues: [{ path: ["rewardAmount"] }] } });
   });
 
   it.each([
@@ -320,6 +332,8 @@ describe("per-funder caps", () => {
     await expect(draft("10")).rejects.toMatchObject({ code: "CONFLICT" });
 
     await fund(a);
+    // A funded winner campaign closes after its deadline.
+    await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 60_000) }).where(eq(campaigns.id, a.id));
     const closing = await prepareClose(a.id, actor, escrow, conn);
     await confirmClose({ campaignId: a.id, opId: closing.opId, signedXdr: closing.unsignedXdr }, actor, escrow, conn);
     expect((await campaignRow(a.id)).closedAt).toBeInstanceOf(Date);
@@ -883,7 +897,10 @@ describe("caps and readiness through the routes and pages", () => {
     const html = await newCampaignPage();
     expect(html).toContain("1 of 3 in use");
     expect(html).toContain("40 USDC of 250 USDC in use, 210 USDC left");
-    expect(disabled(html, "Save campaign")).toBe(false);
+    // No limit is reached; Save waits only on the empty form's prizes, and says so.
+    expect(html).not.toContain("limit, so a new campaign can");
+    expect(disabled(html, "Save campaign")).toBe(true);
+    expect(html).toContain("Set a budget.");
   });
 
   it("a refused create answers 409 with the environment's limit in the message and stores nothing", async () => {
@@ -1157,10 +1174,18 @@ describe("caps and readiness through the routes and pages", () => {
     expect((await campaignRow(deployedOnly.id)).closedAt).toBeNull();
   });
 
-  it("a funded campaign with no submissions shows Close campaign, enabled", async () => {
+  it("a funded winner campaign offers Close only after its deadline; with no submissions it is then enabled", async () => {
     const { id, slug } = await created("50");
     await escrowStep(id, "deploy");
     await escrowStep(id, "fund");
+    const early = await campaignPage(slug);
+    expect(disabled(early, "Close campaign")).toBe(true);
+    expect(early).toContain("a winner campaign closes after its deadline, once you can give its places");
+    const refused = await payoutsCall(id, { action: "prepare", kind: "close" });
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ message: "a winner campaign closes after its deadline" });
+
+    await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 60_000) }).where(eq(campaigns.id, id));
     const html = await campaignPage(slug);
     expect(html).toContain("No submissions yet.");
     expect(html).toContain("Close campaign");
@@ -1495,6 +1520,48 @@ describe("caps and readiness through the routes and pages", () => {
       expect(page).toContain("Waits on Contributors");
       expect(page).toContain("Signed in with");
       expect(html).toContain(`aria-label="${FUNDER}"`);
+    });
+
+    const contest = { prizes: ["50", "30", "20"], rewardAmount: "50", budget: "100" };
+
+    it("a prize campaign after its deadline with a pass: the funder's step is to pick winners, on the list and the page", async () => {
+      const c = await seeded({ ...ended, ...contest }, [{ status: "decided" }]);
+      const { row, page } = await both(c);
+      expect(row).toContain("Next: Pick winners · Funder");
+      expect(page).toContain("Pick winners");
+      expect(page).toContain("1 pass is eligible. Give each winner a place on the board; the place sets the prize.");
+      expect(page).toContain("Waits on Funder");
+    });
+
+    it("a prize campaign's slot meter draws one slot per place: open places when funded, the prize count when not", async () => {
+      const funded3 = await seeded({ ...funded, ...contest });
+      expect(slotParts(funded3, NO_SUBMISSIONS).total).toBe(3);
+      const page = text((await both(funded3)).html);
+      expect(page).toContain("3 places open");
+      expect(page).toContain("1st 50 USDC · 2nd 30 USDC · 3rd 20 USDC");
+
+      const unfunded = await seeded(contest);
+      expect(slotParts(unfunded, NO_SUBMISSIONS).total).toBe(3);
+      expect(text(await campaignPage(unfunded.slug))).toContain("3 prizes, given after the deadline");
+
+      const equal = await seeded({ ...funded, prizes: ["10", "10", "10", "10"], rewardAmount: "10", budget: "40" });
+      expect(text(await campaignPage(equal.slug))).toContain("4 × 10 USDC");
+    });
+
+    it("prizes 50/30/20 on 100: with two places given and one pass left, no escrow-room note, unlike a per-post campaign of the same shape", async () => {
+      for (const payout of ["approved", "released"] as const) {
+        const c = await seeded({ ...ended, ...contest }, [{ status: payout === "released" ? "paid" : "decided", payout }, { status: payout === "released" ? "paid" : "decided", payout }, { status: "decided" }]);
+        expect(await campaignPage(c.slug)).not.toContain("no room left");
+      }
+      const legacy = await seeded({ ...ended, rewardAmount: "50", budget: "100" }, [{ status: "paid", payout: "released" }, { status: "paid", payout: "released" }, { status: "decided" }]);
+      expect(await campaignPage(legacy.slug)).toContain("no room left");
+    });
+
+    it("a prize campaign with every place given: the pass left over reads No places left and gets no picker", async () => {
+      const c = await seeded({ ...ended, prizes: ["50"], rewardAmount: "50", budget: "100" }, [{ status: "decided", payout: "approved" }, { status: "decided" }]);
+      const html = await campaignPage(c.slug);
+      expect(html).toContain("No places left");
+      expect(html).not.toContain("<select");
     });
 
     it("reviewing and paying: after the deadline with one in review, the reviewer's step, and never shown as open", async () => {

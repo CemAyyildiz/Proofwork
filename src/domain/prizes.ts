@@ -54,6 +54,21 @@ export function equalSplit(total: string, count: number): string[] {
   return Array.from({ length: count }, () => fromStroops(share));
 }
 
+/** True when every place pays the same prize. */
+export function allEqual(prizes: readonly string[]): boolean {
+  return prizes.every((p) => toStroops(p) === toStroops(prizes[0] ?? "0"));
+}
+
+/**
+ * The prize list in one line, each amount written by `format`: "10 × 5 USDC"
+ * when every place pays the same, else "1st 50 USDC · 2nd 30 USDC".
+ */
+export function describePrizes(prizes: readonly string[], format: (amount: string) => string): string {
+  const first = prizes[0];
+  if (prizes.length > 1 && first !== undefined && allEqual(prizes)) return `${prizes.length} × ${format(first)}`;
+  return prizes.map((p, i) => `${ordinal(i + 1)} ${format(p)}`).join(" · ");
+}
+
 /** "1st", "2nd", "3rd", "4th", "11th", "22nd". */
 export function ordinal(n: number): string {
   const tens = n % 100;

@@ -186,6 +186,8 @@ export function nextStep(stage: CampaignStage, c: Pick<Campaign, "deadlineAt">, 
  * to pay do not block; their money comes back with the remainder.
  */
 export type CloseBlocker =
+  /** A winner campaign before its deadline: its prize pool stays until places can be given. */
+  | { kind: "deadline" }
   | { kind: "lease" }
   | { kind: "review"; count: number }
   | { kind: "unfinished"; count: number }
@@ -193,9 +195,15 @@ export type CloseBlocker =
 
 const CLOSABLE: ReadonlySet<CampaignStage> = new Set(["open", "reviewing_and_paying", "ready_to_close"]);
 
-export function closeBlockers(stage: CampaignStage, c: Pick<Campaign, "payoutLockUntil">, counts: SubmissionCounts, now: Date): CloseBlocker[] {
+export function closeBlockers(
+  stage: CampaignStage,
+  c: Pick<Campaign, "payoutLockUntil"> & Partial<Pick<Campaign, "prizes" | "deadlineAt">>,
+  counts: SubmissionCounts,
+  now: Date,
+): CloseBlocker[] {
   if (!CLOSABLE.has(stage)) return [];
   const out: CloseBlocker[] = [];
+  if ((c.prizes ?? null) !== null && c.deadlineAt !== undefined && !deadlinePassed({ deadlineAt: c.deadlineAt }, now)) out.push({ kind: "deadline" });
   if (c.payoutLockUntil !== null && c.payoutLockUntil.getTime() > now.getTime()) out.push({ kind: "lease" });
   if (counts.inReview > 0) out.push({ kind: "review", count: counts.inReview });
   if (counts.unfinished > 0) out.push({ kind: "unfinished", count: counts.unfinished });

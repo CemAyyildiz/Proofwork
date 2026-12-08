@@ -15,7 +15,7 @@ import { campaignFor } from "./campaign";
 import { xConfig } from "@/config/env";
 import { testnetFallback } from "@/config/network";
 import { publicEnv } from "@/config/public-env";
-import { ordinal, prizeSum } from "@/domain/prizes";
+import { allEqual, ordinal, prizeSum } from "@/domain/prizes";
 import { PASS_THRESHOLD } from "@/domain/rubric";
 import { xOutcomeSchema } from "@/domain/x-connect";
 import { getEscrow } from "@/escrow";
@@ -24,7 +24,7 @@ import { currentUser } from "@/lib/current-user";
 import { formatDateShort, formatRelative, formatUsdc, truncateMiddle } from "@/lib/format";
 import { log } from "@/lib/logger";
 import { campaignFacts, campaignPayouts } from "@/services/public-directory";
-import { mySubmission, type PublicCampaign } from "@/services/submission";
+import { mySubmission, payoutCount, type PublicCampaign } from "@/services/submission";
 import { xAccountFor } from "@/services/x-account";
 
 export const dynamic = "force-dynamic";
@@ -69,6 +69,8 @@ export default async function ContributorCampaignPage({
 
   const user = await currentUser();
   const mine = user ? await mySubmission(c.id, user.pubkey) : null;
+  // A winner campaign's pass without a place is not selected once every place is given.
+  const placesLeft = mine && c.prizes ? c.prizes.length - (await payoutCount(c.id)) : null;
   const stage = stageOf(c);
 
   // The X step belongs to the submit panel only: open campaign, nothing submitted yet.
@@ -108,7 +110,7 @@ export default async function ContributorCampaignPage({
           >
             <StickyTicket>
               <Ticket c={c} stage={stage} money={money}>
-                <SubmissionPanel c={c} stage={stage} signedIn={user !== null} pubkey={user?.pubkey ?? null} mine={mine} xConnected={xConnected} xAvailable={xAvailable} xNote={notice} />
+                <SubmissionPanel c={c} stage={stage} signedIn={user !== null} pubkey={user?.pubkey ?? null} mine={mine} xConnected={xConnected} xAvailable={xAvailable} xNote={notice} placesLeft={placesLeft} />
               </Ticket>
             </StickyTicket>
           </aside>
@@ -364,19 +366,32 @@ function Hero({
   );
 }
 
-/** A winner campaign's prizes by place, public before anyone posts. */
+/** A winner campaign's prizes by place, public before anyone posts. Equal prizes read as one "N × X" line. */
 function PrizeList({ prizes }: { prizes: readonly string[] }) {
+  const pill = "inline-flex items-baseline gap-2 rounded-full border border-white/15 px-4 py-2 text-sm";
+  const label = "font-mono text-[11px] uppercase tracking-[0.12em] text-white/55";
+  const first = prizes[0];
   return (
     <div className="mt-10">
       <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-white/55">Prizes by place</p>
-      <ol className="mt-3 flex flex-wrap gap-2">
-        {prizes.map((p, i) => (
-          <li key={i} className="inline-flex items-baseline gap-2 rounded-full border border-white/15 px-4 py-2 text-sm">
-            <span className="font-mono text-[11px] uppercase tracking-[0.12em] text-white/55">{ordinal(i + 1)}</span>
-            <span className="font-semibold">{amount(p)} USDC</span>
-          </li>
-        ))}
-      </ol>
+      {prizes.length > 1 && first !== undefined && allEqual(prizes) ? (
+        <p className="mt-3 flex">
+          <span className={pill}>
+            <span className={label}>{`${prizes.length} places`}</span>
+            <span className="font-semibold">{`${prizes.length} × ${amount(first)} USDC`}</span>
+          </span>
+        </p>
+      ) : (
+        <ol className="mt-3 flex flex-wrap gap-2">
+          {prizes.map((p, i) => (
+            <li key={i} className={pill}>
+              <span className={label}>{ordinal(i + 1)}</span>
+              <span className="font-semibold">{amount(p)} USDC</span>
+            </li>
+          ))}
+        </ol>
+      )}
+      <p className="mt-3 text-xs text-white/55">The funder may give fewer places; prizes not given go back to the funder.</p>
     </div>
   );
 }

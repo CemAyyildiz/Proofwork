@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Db } from "@/db/client";
 import { campaigns, decisions, escrowOps, payouts, submissions, type Campaign, type EscrowOp } from "@/db/schema";
 import { publicEnv } from "@/config/public-env";
+import { describePrizes, ordinal } from "@/domain/prizes";
 import { AppError } from "@/lib/errors";
 import { formatUsdc, truncateMiddle } from "@/lib/format";
 import { idempotencyKey } from "@/lib/ids";
@@ -80,7 +81,7 @@ export interface EvidenceDecision {
 }
 
 export interface CampaignEvidence {
-  campaign: Pick<Campaign, "slug" | "title" | "funderPubkey" | "escrowContractId" | "budget" | "rewardAmount" | "fundedAt" | "closedAt">;
+  campaign: Pick<Campaign, "slug" | "title" | "funderPubkey" | "escrowContractId" | "budget" | "rewardAmount" | "prizes" | "fundedAt" | "closedAt">;
   ops: Map<EscrowOp["kind"], EvidenceRow[]>;
   /** Ops that never confirmed: counted, not listed. */
   unconfirmed: { failedOrIntent: number; submitted: number };
@@ -149,7 +150,7 @@ export async function loadCampaignEvidence(conn: Db, slug: string): Promise<Camp
         const idx = milestoneOf(op);
         const pay = idx === null ? undefined : payByMilestone.get(idx);
         detail = pay
-          ? `${contributor(pay.s.shortId, pay.s.contributorPubkey)} · ${formatUsdc(pay.p.amount)} · milestone ${idx}`
+          ? `${contributor(pay.s.shortId, pay.s.contributorPubkey)} · ${pay.p.place === null ? "" : `${ordinal(pay.p.place)} place · `}${formatUsdc(pay.p.amount)} · milestone ${idx}`
           : idx === null
             ? ""
             : `milestone ${idx}`;
@@ -186,6 +187,7 @@ export async function loadCampaignEvidence(conn: Db, slug: string): Promise<Camp
       escrowContractId: c.escrowContractId,
       budget: c.budget,
       rewardAmount: c.rewardAmount,
+      prizes: c.prizes,
       fundedAt: c.fundedAt,
       closedAt: c.closedAt,
     },
@@ -236,7 +238,7 @@ export function renderCampaignEvidence(e: CampaignEvidence, opts: { siteUrl: str
   // In full: the wallet that funded the campaign is itself evidence, and it is the source account of the deploy and fund transactions. A session wallet's public key, so base32 only.
   out.push(`| Funder wallet | [\`${c.funderPubkey}\`](${publicEnv.explorerAccountUrl(c.funderPubkey)}) |`);
   out.push(`| Budget | ${formatUsdc(c.budget)} |`);
-  out.push(`| Reward per approved submission | ${formatUsdc(c.rewardAmount)} |`);
+  out.push(c.prizes ? `| Prizes by place | ${describePrizes(c.prizes, formatUsdc)} |` : `| Reward per approved submission | ${formatUsdc(c.rewardAmount)} |`);
   out.push(`| Funded | ${c.fundedAt ? iso(c.fundedAt) : "no"} |`);
   out.push(`| Closed | ${c.closedAt ? iso(c.closedAt) : "no"} |`);
   out.push("");

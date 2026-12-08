@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 import { ax, figure, figureAxes, stroopsOf } from "@/components/workspace/kit";
 import { LimitMeter } from "@/components/workspace/limit-meter";
-import { equalSplit, MAX_PRIZES, ordinal } from "@/domain/prizes";
+import { describePrizes, equalSplit, MAX_PRIZES, ordinal } from "@/domain/prizes";
 import { fromStroops, toStroops } from "@/escrow/amount";
 import { formatDateShort, formatUsdc } from "@/lib/format";
 
@@ -37,6 +37,25 @@ function prizeList(mode: PrizeMode, budget: string, count: number, custom: reado
   return mode === "equal" ? equalSplit(budget, count) : custom.slice(0, count).map((p) => p.trim());
 }
 
+/** The winners field as typed, as a count in 1..MAX_PRIZES; anything not a number falls back to `fallback`. */
+function clampWinners(text: string, fallback: number): number {
+  const n = Math.trunc(Number(text));
+  return text.trim() === "" || !Number.isFinite(n) ? fallback : Math.min(MAX_PRIZES, Math.max(1, n));
+}
+
+/**
+ * Why the prizes as set cannot be saved, or null. Mirrors the server's rules
+ * (domain/prizes.ts, createCampaignSchema), which stay the judge.
+ */
+function prizeProblem(mode: PrizeMode, budget: string, count: number, prizes: readonly string[]): string | null {
+  const budgetStroops = stroopsOf(budget);
+  if (budgetStroops === null) return "Set a budget.";
+  if (mode === "equal" && prizes.length === 0) return `The budget is too small to split between ${count} winners.`;
+  if (prizes.length < count || prizes.some((p) => stroopsOf(p) === null)) return "Give every place a positive USDC amount, at most 7 decimals.";
+  const sum = prizes.reduce((t, p) => t + (stroopsOf(p) ?? 0n), 0n);
+  return sum > budgetStroops ? "The prizes add up to more than the budget." : null;
+}
+
 const DAYS = [3, 7, 14, 30] as const;
 
 export function CampaignForm({
@@ -65,9 +84,18 @@ export function CampaignForm({
   const [days, setDays] = useState(7);
   const [draft, setDraft] = useState<Draft>({ title: "", budget: "" });
   const [winners, setWinners] = useState(3);
+  // The field's raw text, so a cleared field can be typed into; it is clamped into `winners` on blur and on submit.
+  const [winnersText, setWinnersText] = useState("3");
   const [mode, setMode] = useState<PrizeMode>("equal");
   const [custom, setCustom] = useState<string[]>([]);
   const prizes = prizeList(mode, draft.budget, winners, custom);
+  const problem = prizeProblem(mode, draft.budget, winners, prizes);
+
+  function commitWinners(n: number) {
+    setWinners(n);
+    setWinnersText(String(n));
+    setCustom((c) => Array.from({ length: n }, (_, i) => c[i] ?? ""));
+  }
   // `now` comes from the server render so this stays a pure function of props and state.
   const closesAt = formatDateShort(new Date(now + days * 86_400_000));
 
@@ -76,10 +104,12 @@ export function CampaignForm({
     setBusy(true);
     setError(null);
     const f = new FormData(e.currentTarget);
+    const count = clampWinners(winnersText, winners);
+    if (count !== winners) commitWinners(count);
     const body = {
       title: f.get("title"),
       brief: f.get("brief"),
-      prizes,
+      prizes: prizeList(mode, draft.budget, count, custom),
       budget: f.get("budget"),
       deadlineAt: new Date(Date.now() + days * 86_400_000).toISOString(),
       disputeResolverPubkey: f.get("disputeResolverPubkey"),
@@ -141,10 +171,14 @@ export function CampaignForm({
         <PrizeEditor
           budget={draft.budget}
           winners={winners}
-          setWinners={(n) => {
-            setWinners(n);
-            setCustom((c) => Array.from({ length: n }, (_, i) => c[i] ?? ""));
+          winnersText={winnersText}
+          onWinnersText={(text) => {
+            setWinnersText(text);
+            // A count in range takes effect as it is typed; anything else waits for blur.
+            const n = Number(text);
+            if (Number.isInteger(n) && n >= 1 && n <= MAX_PRIZES) commitWinners(n);
           }}
+          onWinnersBlur={() => commitWinners(clampWinners(winnersText, winners))}
           mode={mode}
           setMode={(m) => {
             // Setting each place starts from the equal split, so the funder edits amounts instead of typing them all.
@@ -213,15 +247,21 @@ export function CampaignForm({
           </p>
         ) : null}
         <div className="flex flex-wrap items-center gap-4 border-t border-white/[0.07] pt-6">
-          <Button type="submit" disabled={blocked !== null} busy={busy} busyLabel="Saving…">
+          <Button type="submit" disabled={blocked !== null || problem !== null} busy={busy} busyLabel="Saving…">
             Save campaign
           </Button>
-          <p className="text-[13px] text-white/60">Saving signs nothing. Deploy and fund come next, on the campaign page.</p>
+          {problem ? (
+            <p role="status" className="text-[13px] font-medium text-fail">
+              {problem}
+            </p>
+          ) : (
+            <p className="text-[13px] text-white/60">Saving signs nothing. Deploy and fund come next, on the campaign page.</p>
+          )}
         </div>
       </form>
 
       <div className="xl:sticky xl:top-10">
-        <Preview draft={draft} prizes={prizes} days={days} closesAt={closesAt} />
+        <Preview draft={draft} prizes={prizes} winners={winners} days={days} closesAt={closesAt} />
       </div>
     </div>
   );
@@ -290,7 +330,9 @@ function Limits({ limits, budgetLeft, blocked }: { limits: FunderLimitsView; bud
 function PrizeEditor({
   budget,
   winners,
-  setWinners,
+  winnersText,
+  onWinnersText,
+  onWinnersBlur,
   mode,
   setMode,
   custom,
@@ -299,7 +341,9 @@ function PrizeEditor({
 }: {
   budget: string;
   winners: number;
-  setWinners: (n: number) => void;
+  winnersText: string;
+  onWinnersText: (text: string) => void;
+  onWinnersBlur: () => void;
   mode: PrizeMode;
   setMode: (m: PrizeMode) => void;
   custom: string[];
@@ -324,8 +368,9 @@ function PrizeEditor({
             type="number"
             min={1}
             max={MAX_PRIZES}
-            value={winners}
-            onChange={(e) => setWinners(Math.min(MAX_PRIZES, Math.max(1, Math.trunc(Number(e.target.value) || 1))))}
+            value={winnersText}
+            onChange={(e) => onWinnersText(e.target.value)}
+            onBlur={onWinnersBlur}
             className={cx(field, "w-28 font-mono")}
           />
         </label>
@@ -353,7 +398,11 @@ function PrizeEditor({
       </div>
       {mode === "equal" ? (
         <p className="text-[13px] text-white/70">
-          {prizes[0] ? `Each of the ${winners} winners gets ${formatUsdc(prizes[0])}: the budget shared equally.` : "Set a budget to share it between the winners."}
+          {prizes[0]
+            ? `Each of the ${winners} winners gets ${formatUsdc(prizes[0])}: the budget shared equally.`
+            : budgetStroops !== null
+              ? `The budget is too small to split between ${winners} winners.`
+              : "Set a budget to share it between the winners."}
         </p>
       ) : (
         <ol className="grid gap-2 sm:grid-cols-3">
@@ -388,11 +437,12 @@ function PrizeEditor({
 }
 
 /** The bounty card contributors will see, drawn from what is typed so far: the prize pool huge, one slot per place. */
-function Preview({ draft, prizes, days, closesAt }: { draft: Draft; prizes: string[]; days: number; closesAt: string }) {
+function Preview({ draft, prizes, winners, days, closesAt }: { draft: Draft; prizes: string[]; winners: number; days: number; closesAt: string }) {
   // Positive decimals the preview can draw with, in stroops; validation proper is the server's.
   const amounts = prizes.map(stroopsOf);
   const pool = amounts.length > 0 && amounts.every((a) => a !== null) ? fromStroops(amounts.reduce<bigint>((t, a) => t + (a ?? 0n), 0n)) : null;
-  const slots = prizes.length;
+  // The places come from the winners count, so an empty prize list still draws them.
+  const slots = winners;
   const shown = Math.min(slots, 40);
   return (
     <section aria-label="Preview" className="space-y-3">
@@ -423,7 +473,7 @@ function Preview({ draft, prizes, days, closesAt }: { draft: Draft; prizes: stri
           </p>
           <p className="mt-2 text-sm font-semibold">{`USDC prize pool · ${slots} ${slots === 1 ? "winner" : "winners"}`}</p>
           {pool ? (
-            <p className="mt-2 text-xs text-black/65">{prizes.map((p, i) => `${ordinal(i + 1)} ${figure(p)}`).join(" · ")}</p>
+            <p className="mt-2 text-xs text-black/65">{describePrizes(prizes, figure)}</p>
           ) : null}
           <div className="mt-5 flex min-h-6 gap-[3px]" aria-hidden="true">
             {shown > 0

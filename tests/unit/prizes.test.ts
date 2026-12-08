@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { equalSplit, largestPrize, MAX_PRIZES, ordinal, prizeFor, prizeSum } from "@/domain/prizes";
+import { allEqual, describePrizes, equalSplit, largestPrize, MAX_PRIZES, ordinal, prizeFor, prizeSum } from "@/domain/prizes";
 
 describe("prizes", () => {
   it("adds up and picks the largest in stroops", () => {
@@ -28,5 +28,14 @@ describe("prizes", () => {
 
   it("names places in English", () => {
     expect([1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 49].map(ordinal)).toEqual(["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "23rd", "49th"]);
+  });
+
+  it("writes the list in one line, collapsing equal prizes", () => {
+    const usdc = (a: string) => `${a} USDC`;
+    expect(describePrizes(["50", "30", "20"], usdc)).toBe("1st 50 USDC · 2nd 30 USDC · 3rd 20 USDC");
+    expect(describePrizes(["10", "10.0", "10"], usdc)).toBe("3 × 10 USDC");
+    expect(describePrizes(["10"], usdc)).toBe("1st 10 USDC");
+    expect(allEqual(["5", "5.0000000"])).toBe(true);
+    expect(allEqual(["5", "4"])).toBe(false);
   });
 });

@@ -594,6 +594,15 @@ async function assertPayoutsSettled(c: Campaign, conn: Db): Promise<void> {
   if (open.length > 0) throw AppError.conflict(`${open.length} payout(s) still unreleased; release or resolve them first`);
 }
 
+/**
+ * A funded winner campaign's prize pool is public and fixed: it stays in
+ * escrow until the deadline, when the funder can give places. Per-post
+ * campaigns, and an escrow never funded, may close at any time, as before.
+ */
+function assertWinnerDeadline(c: Campaign): void {
+  if (c.prizes !== null && c.fundedAt !== null && !deadlinePassed(c, new Date())) throw AppError.conflict("a winner campaign closes after its deadline");
+}
+
 /** A close dispute that may have reached the chain. */
 async function priorClose(campaignId: string, conn: Db): Promise<boolean> {
   const rows = await conn
@@ -609,6 +618,7 @@ export async function prepareClose(campaignId: string, actor: { pubkey: string }
   const c = await campaignOwnedBy(campaignId, actor.pubkey, conn);
   if (!c.escrowContractId) throw AppError.conflict("campaign is not funded");
   if (c.closedAt) throw AppError.conflict("campaign already closed");
+  assertWinnerDeadline(c);
   const contractId = c.escrowContractId;
   const blocker = await closeBlocker(c, conn);
   // A close already on chain must still reconcile, even if review reopened
@@ -644,6 +654,7 @@ export async function confirmClose(
   if (!c.escrowContractId) throw AppError.conflict("campaign is not funded");
   const op = await findOp(input.opId, input.campaignId, conn);
   if (op.kind !== "dispute") throw AppError.validation(`operation is a ${op.kind}, not a dispute`);
+  assertWinnerDeadline(c);
   // An approve run or a submission may have started after the close was prepared.
   const blocker = await closeBlocker(c, conn);
   if (blocker) throw AppError.conflict(blocker);

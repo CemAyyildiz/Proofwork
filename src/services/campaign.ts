@@ -39,6 +39,8 @@ export const createCampaignSchema = z
     title: z.string().trim().min(3).max(100),
     brief: z.string().trim().min(20).max(4000),
     prizes: prizesSchema,
+    // Rejected, not dropped: a client still sending a per-post reward is told the mode is gone.
+    rewardAmount: z.never({ error: "per-post campaigns can no longer be created; set prizes by place instead" }).optional(),
     budget: amount,
     deadlineAt: z.coerce.date().refine((d) => d.getTime() > Date.now() + 60 * 60 * 1000, "deadline must be at least one hour away"),
     disputeResolverPubkey: z.string().refine((v) => StrKey.isValidEd25519PublicKey(v), "invalid public key"),

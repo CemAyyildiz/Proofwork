@@ -20,7 +20,7 @@ import { publicEnv } from "@/config/public-env";
 import type { Campaign, EscrowOp } from "@/db/schema";
 import { fromStroops, toStroops } from "@/escrow/amount";
 import { campaignStage, closeBlockers, countSubmissions, deadlinePassed, isReadyToPay, nextStep, winnerWindow, type NextStep, type SubmissionCounts } from "@/domain/campaign-status";
-import { ordinal, prizeSum } from "@/domain/prizes";
+import { describePrizes, prizeSum } from "@/domain/prizes";
 import { currentUser } from "@/lib/current-user";
 import { formatDateShort, formatRelative, formatUsdc } from "@/lib/format";
 import { canManageCampaign } from "@/services/access";
@@ -240,7 +240,7 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
             <Label>Details</Label>
             <dl className="mt-4 space-y-3.5 text-sm">
               {c.prizes ? (
-                <Fact label="Prizes">{c.prizes.map((p, i) => `${ordinal(i + 1)} ${formatUsdc(p)}`).join(" · ")}</Fact>
+                <Fact label="Prizes">{describePrizes(c.prizes, formatUsdc)}</Fact>
               ) : (
                 <Fact label="Reward">{formatUsdc(c.rewardAmount)} per pass</Fact>
               )}

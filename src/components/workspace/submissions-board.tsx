@@ -242,10 +242,12 @@ function cappedNote(resumed: number, free: number): string {
  * A winner campaign's payout chip: the place in front of the payout's state,
  * and for a pass without one, whether a place can still be given.
  */
-function winnerPill(r: BoardRow, closed: boolean, picking: boolean): { tone: PillTone; label: string } | null {
+function winnerPill(r: BoardRow, closed: boolean, picking: boolean, placesLeft: number): { tone: PillTone; label: string } | null {
   if (r.payoutStatus === null) {
     if (r.status !== "decided" || r.outcome !== "PASS") return null;
-    return { tone: "wait", label: closed ? "Not selected" : picking ? "Eligible · give a place" : "Eligible" };
+    if (closed) return { tone: "wait", label: "Not selected" };
+    if (!picking) return { tone: "wait", label: "Eligible" };
+    return { tone: "wait", label: placesLeft > 0 ? "Eligible · give a place" : "No places left" };
   }
   const pill = payoutPill(r);
   return pill && r.place !== null ? { ...pill, label: `${ordinal(r.place)} · ${pill.label}` } : pill;
@@ -321,6 +323,8 @@ export function SubmissionsBoard({
   const { eligible, releasable } = actionable(rows, closed, payLock !== null);
   // On a winner campaign a pass is given a place, not ticked; only approved payouts are ticked, to release.
   const selectable = new Set([...(winners ? [] : eligible), ...releasable].map((r) => r.submissionId));
+  // Places no payout holds yet; at 0 the passes without one can no longer win.
+  const placesLeft = winners ? winners.prizes.length - rows.filter((r) => r.payoutStatus !== null).length : 0;
   // A pass whose payout already started keeps the place it was given; approving again finishes it.
   const placeOf = (r: BoardRow): number | undefined => places.get(r.submissionId) ?? r.place ?? undefined;
   const placed = winners && winners.picking ? eligible.filter((r) => placeOf(r) !== undefined) : [];
@@ -417,7 +421,7 @@ export function SubmissionsBoard({
   }
 
   const picker = (r: BoardRow): ReactNode => {
-    if (!winners || !eligible.includes(r)) return null;
+    if (!winners || !eligible.includes(r) || (r.place === null && placesLeft <= 0)) return null;
     // A payout already started offers only its own place.
     const options = r.place !== null ? [r.place] : winners.prizes.map((_, i) => i + 1);
     return (
@@ -496,7 +500,7 @@ export function SubmissionsBoard({
                   selected={selected.has(r.submissionId)}
                   onToggle={toggle}
                   disabled={busy !== null}
-                  payout={winners ? winnerPill(r, closed, winners.picking) : payoutPill(r)}
+                  payout={winners ? winnerPill(r, closed, winners.picking, placesLeft) : payoutPill(r)}
                   picker={picker(r)}
                 />
               ))}
