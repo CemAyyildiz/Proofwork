@@ -55,6 +55,8 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ refresh: () => undefined, push: () => undefined }),
 }));
 vi.mock("@/wallet/kit", () => ({ signTransaction: async () => "" }));
+// X finds every post: these tests are not about the post re-check before a PASS or an approval.
+vi.mock("@/x", () => ({ getX: () => ({ postAuthor: async () => ({ found: true, authorId: "x" }) }) }));
 vi.mock("@/db/client", () => ({
   get db() {
     return world.conn;
@@ -1352,6 +1354,21 @@ describe("caps and readiness through the routes and pages", () => {
     expect(html).toContain("Tick the approved rows to release them.");
     expect(html).toContain('title="1 approved payout not yet released"');
     expect(disabled(html, "Close campaign")).toBe(true);
+  });
+
+  it("the funder's board names a missing post and a removed one, and links neither removed post", async () => {
+    const { id, slug } = await created("40");
+    await escrowStep(id, "deploy");
+    await escrowStep(id, "fund");
+    await passedSubmission(id);
+    await conn.insert(submissions).values({ id: "sub_2", shortId: "s2", campaignId: id, contributorPubkey: Keypair.random().publicKey(), workUrl: "https://x.com/a/status/2", status: "decided" });
+    await conn.update(submissions).set({ status: "rejected", postMissingAt: new Date(), postRemovedAt: new Date(), withdrawnAt: new Date() }).where(eq(submissions.id, "sub_1"));
+    await conn.update(submissions).set({ postMissingAt: new Date() }).where(eq(submissions.id, "sub_2"));
+    const html = await campaignPage(slug);
+    expect(html).toContain("Post removed from X");
+    expect(html).not.toContain('href="https://x.com/a/status/1"');
+    expect(html).toContain("Post not found on X");
+    expect(html).toContain('href="https://x.com/a/status/2"');
   });
 
   it("a funded campaign whose funder is over both caps and not ready still approves, releases and closes, and the wallet is never read", async () => {

@@ -31,6 +31,7 @@ const item = (id: string): ReviewItem => ({
   campaign: { id: "c1", slug: "c1", title: "Title", brief: "brief", deadlineAt: "2026-10-20T18:00:00.000Z" },
   priorDecision: null,
   sharedFundingCount: 0,
+  postMissingSince: null,
 });
 
 const key = (k: string, more: Partial<KeyInput> = {}): KeyInput => ({ key: k, repeat: false, metaKey: false, ctrlKey: false, altKey: false, target: { tagName: "BODY" }, ...more });
@@ -172,6 +173,7 @@ describe("commit result", () => {
   it("names Stellar only when the server or network failed", () => {
     expect(result(502, { message: "decision commit failed: tx_bad_seq" })).toEqual({ kind: "error", message: "Couldn't write to Stellar. Try again." });
     expect(result(0)).toEqual({ kind: "error", message: "Couldn't write to Stellar. Try again." });
+    expect(result(502, { error: "X", message: "couldn't check the post with X, try again" })).toEqual({ kind: "error", message: "Couldn't check the post with X. Try again." });
     expect(result(429, { message: "too many requests" })).toEqual({ kind: "error", message: "Too many decisions in a short time. Wait a minute." });
     expect(result(400, { message: "reason must be one of the failed signals: R03_TASK" })).toEqual({ kind: "error", message: "reason must be one of the failed signals: R03_TASK" });
   });
@@ -190,6 +192,15 @@ describe("commit result", () => {
       expect(result(409, { message })).toEqual({ kind: "left", scope: "item", notice: "Already decided by another reviewer. The submission left the queue." });
       expect(result(409, { message }, true)).toEqual({ kind: "left", scope: "item", notice: "Your earlier attempt may have been recorded. Check the review log." });
     }
+  });
+
+  it("a deleted post leaves the queue with a notice; a missing one stays with its message and the badge", () => {
+    expect(result(409, { message: "Post deleted on X" })).toEqual({ kind: "left", scope: "item", notice: "The post was removed from X. The submission left the queue." });
+    expect(result(409, { message: "Post not found on X. Try again after 10 minutes." })).toEqual({
+      kind: "error",
+      message: "Post not found on X. Try again after 10 minutes.",
+      postMissing: true,
+    });
   });
 
   it("a closed campaign takes all its items out; a missing submission leaves; any other 409 stays with its message", () => {

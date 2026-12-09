@@ -57,11 +57,24 @@ export function SubmissionPanel({
   /** Winner campaign: places no payout holds yet. Null on a per-post campaign. */
   placesLeft?: number | null;
 }) {
-  if (mine) {
+  // Only a withdrawn row (an in-flight post removed from X) gives the place back. A removed post
+  // that was paid or failed keeps its timeline, without the link.
+  const withdrawn = mine?.submission.withdrawnAt ? mine.submission : null;
+  if (mine && !withdrawn) {
     return (
       <>
         <PanelTitle>Your submission</PanelTitle>
         <Timeline mine={mine} campaign={c} placesLeft={placesLeft} />
+      </>
+    );
+  }
+  // A removed post frees the wallet's place: the notice, then the submit flow while the campaign is open.
+  const removed = withdrawn ? <RemovedNotice at={withdrawn.postRemovedAt ?? withdrawn.withdrawnAt ?? withdrawn.submittedAt} /> : null;
+  if (removed && stage !== "open") {
+    return (
+      <>
+        <PanelTitle>Your submission</PanelTitle>
+        {removed}
       </>
     );
   }
@@ -126,7 +139,8 @@ export function SubmissionPanel({
   }
   return (
     <>
-      <PanelTitle>Submit your post</PanelTitle>
+      {removed}
+      <PanelTitle>{removed ? "Submit a new post" : "Submit your post"}</PanelTitle>
       <StepList className="mt-5">
         <StepRow state="done" title="Wallet connected">
           <StepNote>
@@ -140,6 +154,15 @@ export function SubmissionPanel({
         <WalletOnboarding key={pubkey} campaignSlug={c.slug} address={pubkey} x={{ connected: xConnected, available: xAvailable }} />
       </StepList>
     </>
+  );
+}
+
+/** Why the wallet's submission is gone: its post was deleted on X. */
+function RemovedNotice({ at }: { at: Date }) {
+  return (
+    <p role="status" className="mb-6 mt-4 rounded-2xl bg-white/[0.06] p-4 text-sm leading-relaxed text-white/70">
+      Your post was removed from X on {formatDateShort(at)}. Its record stays, but it can no longer pass or win.
+    </p>
   );
 }
 
@@ -167,9 +190,13 @@ export function Timeline({
     <StepList className="mt-6">
       <StepRow state="done" title="Submitted">
         <StepNote>
-          <a href={s.workUrl} target="_blank" rel="noreferrer" title={s.workUrl} className="font-mono text-[12.5px] text-white/75 underline decoration-white/25 underline-offset-4 hover:text-white">
-            {truncateMiddle(shownUrl, 24, 6)} ↗
-          </a>
+          {s.postRemovedAt ? (
+            <span className="text-white/75">Your post was removed from X on {formatDateShort(s.postRemovedAt)}</span>
+          ) : (
+            <a href={s.workUrl} target="_blank" rel="noreferrer" title={s.workUrl} className="font-mono text-[12.5px] text-white/75 underline decoration-white/25 underline-offset-4 hover:text-white">
+              {truncateMiddle(shownUrl, 24, 6)} ↗
+            </a>
+          )}
           <span className="block">{formatDateShort(s.submittedAt)}</span>
         </StepNote>
       </StepRow>
@@ -199,7 +226,7 @@ export function Timeline({
             <Link href={`/verify/${d.id}`} className="mt-2.5 inline-flex rounded-sm text-[13.5px] font-semibold text-accent hover:underline">
               Verify decision on-chain →
             </Link>
-            {isLast && !pass && canAppeal ? <AppealButton submissionId={s.id} /> : null}
+            {isLast && !pass && canAppeal && !s.postRemovedAt ? <AppealButton submissionId={s.id} /> : null}
           </StepRow>
         );
       })}

@@ -5,8 +5,14 @@ import { campaigns, decisions, escrowOps, payouts, submissions } from "@/db/sche
 import { FakeEscrow } from "@/escrow/fake";
 import { confirmDeploy, confirmFund, prepareDeploy, prepareFund, submissionCountsFor } from "@/services/campaign";
 import { approveForPayout, approveWinners, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp, type Winner } from "@/services/payout";
+import { POST_RECHECK_MS } from "@/domain/post-state";
+import { FakeX } from "@/x/fake";
 import { makeTestDb } from "./db";
 import { LIMITS, openGate } from "./funder-wallet";
+import type { PostAuthorReader } from "@/services/submission";
+
+/** X finds every post: these tests are not about the post re-check. */
+const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x" });
 
 /**
  * Winner campaigns through the payout service: the funder gives places to
@@ -79,7 +85,7 @@ async function contest(count: number, open = false): Promise<{ contractId: strin
   return { contractId, ids };
 }
 
-const award = (winners: Winner[]) => approveWinners(CAMPAIGN, winners, { pubkey: FUNDER }, escrow, conn);
+const award = (winners: Winner[]) => approveWinners(CAMPAIGN, winners, { pubkey: FUNDER }, escrow, conn, livePost);
 const w = (n: number, place: number): Winner => ({ submissionId: `sub_${n}`, place });
 const payoutOf = async (submissionId: string) => (await conn.select().from(payouts).where(eq(payouts.submissionId, submissionId)))[0];
 const appends = async () => conn.select().from(escrowOps).where(eq(escrowOps.kind, "append_milestones"));
@@ -197,7 +203,7 @@ describe("approveWinners", () => {
 
   it("a winner campaign takes places, never a per-post approval, and a per-post campaign never takes places", async () => {
     await contest(1);
-    await expect(approveForPayout(CAMPAIGN, ["sub_1"], { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({ code: "VALIDATION" });
+    await expect(approveForPayout(CAMPAIGN, ["sub_1"], { pubkey: FUNDER }, escrow, conn, livePost)).rejects.toMatchObject({ code: "VALIDATION" });
     await conn.update(campaigns).set({ prizes: null }).where(eq(campaigns.id, CAMPAIGN));
     await expect(award([w(1, 1)])).rejects.toMatchObject({ code: "VALIDATION" });
     expect(await appends()).toHaveLength(0);
@@ -227,6 +233,34 @@ describe("approveWinners", () => {
 
   it("only the funder gives places", async () => {
     await contest(1);
-    await expect(approveWinners(CAMPAIGN, [w(1, 1)], { pubkey: "G_OTHER" }, escrow, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(approveWinners(CAMPAIGN, [w(1, 1)], { pubkey: "G_OTHER" }, escrow, conn, livePost)).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+});
+
+describe("approveWinners re-checks the posts", () => {
+  it("a winner X cannot find refuses every place before any chain write; 10 minutes later it is removed and withdrawn", async () => {
+    await contest(2);
+    const x = new FakeX();
+    x.addPost("1", "111");
+    const reader = (id: string) => x.postAuthor(id);
+    const write = vi.spyOn(escrow, "appendMilestones");
+    await expect(approveWinners(CAMPAIGN, [w(1, 1), w(2, 2)], { pubkey: FUNDER }, escrow, conn, reader)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "s2: Post not found on X. Try again after 10 minutes.",
+    });
+    expect(write).not.toHaveBeenCalled();
+    expect(await conn.select().from(payouts)).toEqual([]);
+
+    await conn.update(submissions).set({ postMissingAt: new Date(Date.now() - POST_RECHECK_MS - 1000) }).where(eq(submissions.id, "sub_2"));
+    await expect(approveWinners(CAMPAIGN, [w(1, 1), w(2, 2)], { pubkey: FUNDER }, escrow, conn, reader)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "s2: Post deleted on X",
+    });
+    expect(write).not.toHaveBeenCalled();
+    const s2 = (await conn.select().from(submissions).where(eq(submissions.id, "sub_2")))[0];
+    expect(s2).toMatchObject({ status: "rejected" });
+    expect(s2?.withdrawnAt).toBeInstanceOf(Date);
+    // The remaining winner is still given its place.
+    await expect(approveWinners(CAMPAIGN, [w(1, 1)], { pubkey: FUNDER }, escrow, conn, reader)).resolves.toMatchObject({ appended: 1 });
   });
 });

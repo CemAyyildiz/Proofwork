@@ -54,6 +54,8 @@ vi.mock("next/link", () => ({
   default: ({ href, children, ...rest }: { href: string; children: ReactNode }) => createElement("a", { href, ...rest }, children),
 }));
 vi.mock("@/wallet/kit", () => ({ login: async () => undefined, logout: async () => undefined, signTransaction: async () => "" }));
+// X finds every post: these tests are not about the post re-check before a PASS or an approval.
+vi.mock("@/x", () => ({ getX: () => ({ postAuthor: async () => ({ found: true, authorId: "x" }) }) }));
 vi.mock("@/db/client", () => ({
   get db() {
     return world.conn;

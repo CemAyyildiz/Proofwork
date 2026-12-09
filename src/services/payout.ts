@@ -10,6 +10,8 @@ import { AppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
 import { approveKeyParts, deliverKeyParts } from "./op-keys";
+import { checkSubmissionPost, postDeleted, postRefusal } from "./post-check";
+import { xPostAuthorReader, type PostAuthorReader } from "./submission";
 import { campaignOwnedBy, closeInFlight, findOp, prepareOp, recordServerOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
 
 /**
@@ -161,8 +163,9 @@ export async function approveForPayout(
   actor: { pubkey: string },
   escrow: EscrowPort,
   conn: Db = db,
+  postAuthor: PostAuthorReader = xPostAuthorReader,
 ): Promise<{ appended: number; txHash: string }> {
-  return approvePicks(campaignId, [...new Set(submissionIds)].map((submissionId) => ({ submissionId, place: null })), actor, escrow, conn);
+  return approvePicks(campaignId, [...new Set(submissionIds)].map((submissionId) => ({ submissionId, place: null })), actor, escrow, conn, postAuthor);
 }
 
 /**
@@ -178,11 +181,12 @@ export async function approveWinners(
   actor: { pubkey: string },
   escrow: EscrowPort,
   conn: Db = db,
+  postAuthor: PostAuthorReader = xPostAuthorReader,
 ): Promise<{ appended: number; txHash: string }> {
   if (new Set(winners.map((w) => w.submissionId)).size !== winners.length) throw AppError.validation("a submission is given more than one place");
   const twice = winners.find((w, i) => winners.findIndex((o) => o.place === w.place) !== i);
   if (twice) throw AppError.conflict(`place ${twice.place} is given twice`);
-  return approvePicks(campaignId, winners.map((w) => ({ submissionId: w.submissionId, place: w.place })), actor, escrow, conn);
+  return approvePicks(campaignId, winners.map((w) => ({ submissionId: w.submissionId, place: w.place })), actor, escrow, conn, postAuthor);
 }
 
 /**
@@ -212,6 +216,12 @@ function heldPlaces(rows: readonly FunderSubmissionRow[], milestones: readonly E
  * Chain state decides every skip, so a retry after any partial failure
  * finishes the work without a second chain effect. All steps are
  * platform-signed and move no money.
+ *
+ * After the first chain read and before any chain write, X is asked whether
+ * each newly chosen post still exists; one missing or removed post refuses the
+ * whole approval. A pick that already has a payout row or its milestone on
+ * chain is a resumed run: it is not re-checked, because refusing it would leave
+ * that milestone unreleasable and the campaign unclosable.
  */
 async function approvePicks(
   campaignId: string,
@@ -219,6 +229,7 @@ async function approvePicks(
   actor: { pubkey: string },
   escrow: EscrowPort,
   conn: Db,
+  postAuthor: PostAuthorReader,
 ): Promise<{ appended: number; txHash: string }> {
   await campaignForRewardAuthority(campaignId, actor.pubkey, conn);
   if (picks.length === 0) throw AppError.validation("no submissions selected");
@@ -261,6 +272,7 @@ async function approvePicks(
     const sealedBySubmission = new Map(sealed.map((round) => [round.submissionId, round]));
     for (const r of chosen) {
       if (r.payout?.status === "released") throw AppError.conflict(`${r.submission.shortId} is already paid`);
+      if (!r.payout && r.submission.postRemovedAt) throw postDeleted(r.submission.shortId);
       if (r.submission.status !== "decided" || r.latest?.outcome !== "PASS") {
         throw AppError.conflict(`${r.submission.shortId} has not passed the rubric`);
       }
@@ -275,6 +287,14 @@ async function approvePicks(
     // Chain first: only submissions without their own milestone need one.
     await renew();
     const state = await escrow.getEscrow(contractId);
+
+    // X before any chain write: a post deleted since its PASS cannot win or be paid. An X error refuses with nothing changed.
+    // A pick with a payout row or its milestone on chain is resumed as it is: refusing it would strand that milestone.
+    for (const r of chosen) {
+      if (r.payout || milestoneOf(state.milestones, r.submission)) continue;
+      const refused = postRefusal(await checkSubmissionPost(r.submission.id, postAuthor, conn), r.submission.shortId);
+      if (refused) throw refused;
+    }
     const missing = chosen.filter((r) => !milestoneOf(state.milestones, r.submission));
 
     if (winners) {

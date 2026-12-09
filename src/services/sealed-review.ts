@@ -25,6 +25,7 @@ import { parseSealedAssessment, type SealedAssessment } from "@/domain/sealed-re
 import { AppError, isUniqueViolation } from "@/lib/errors";
 import { newId, sha256Hex } from "@/lib/ids";
 import { decide, type DecideInput } from "./review";
+import { xPostAuthorReader, type PostAuthorReader } from "./submission";
 import type { DecisionLedger } from "@/ledger/decision-ledger";
 import type { EscrowPort } from "@/escrow/port";
 import { getEscrow } from "@/escrow";
@@ -507,6 +508,7 @@ export async function finalizeSealedReview(
   ledger: DecisionLedger,
   conn: Db = db,
   authority: SealedReviewAuthority = liveAuthority(),
+  postAuthor: PostAuthorReader = xPostAuthorReader,
 ): Promise<{ decisionId: string; txHash: string | null }> {
   const value = await context(input.sealedReviewId, conn, authority);
   if (actor.pubkey !== authority.adminPubkey) throw AppError.forbidden("only the configured founder wallet can record the final decision");
@@ -539,7 +541,7 @@ export async function finalizeSealedReview(
       secondsPerSignal: {},
       sharedFundingCount: null,
     };
-    const decision = await decide(decisionInput, actor, ledger, conn, { sealedReviewId: value.round.id });
+    const decision = await decide(decisionInput, actor, ledger, conn, { sealedReviewId: value.round.id }, postAuthor);
     await conn
       .update(sealedReviews)
       .set({ status: "finalized", finalDecisionId: decision.id, updatedAt: new Date() })

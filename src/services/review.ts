@@ -14,6 +14,8 @@ import { log } from "@/lib/logger";
 import { canManageCampaign } from "./access";
 import { requireRole, rolesFor } from "./auth";
 import { closeInFlight } from "./escrow-ops";
+import { checkSubmissionPost, postRefusal } from "./post-check";
+import { xPostAuthorReader, type PostAuthorReader } from "./submission";
 
 /**
  * Blind review queue. The reviewer sees the work URL, a short id and the
@@ -35,6 +37,8 @@ export interface QueueItem {
    * no address and no id of a linked submission ever reaches the reviewer.
    */
   sharedFundingCount: number | null;
+  /** First not-found answer from X still standing: the post is being re-checked. Null when X last found it. */
+  postMissingSince: Date | null;
 }
 
 /** What the link rule needs from a submission row. */
@@ -71,18 +75,19 @@ export function sharedFundingCounts(rows: readonly FundingLinkRow[], publicSourc
       continue;
     }
     const peers = checkedByCampaign.get(r.campaignId) ?? [];
-    counts.set(r.id, peers.filter((other) => other.id !== r.id && fundingLinked(r, other, publicSources)).length);
+    // A wallet's own earlier row (a post removed from X, then resubmitted) is not another account.
+    counts.set(r.id, peers.filter((other) => other.contributorPubkey !== r.contributorPubkey && fundingLinked(r, other, publicSources)).length);
   }
   return counts;
 }
 
-/** Link counts for every submission of the given campaigns, decided ones included. */
+/** Link counts for every submission of the given campaigns, decided ones included; withdrawn rows are left out. */
 async function campaignFundingCounts(campaignIds: string[], publicSources: ReadonlySet<string>, conn: Db): Promise<Map<string, number | null>> {
   if (campaignIds.length === 0) return new Map();
   const rows = await conn
     .select({ id: submissions.id, campaignId: submissions.campaignId, contributorPubkey: submissions.contributorPubkey, fundingSource: submissions.fundingSource })
     .from(submissions)
-    .where(inArray(submissions.campaignId, campaignIds));
+    .where(and(inArray(submissions.campaignId, campaignIds), isNull(submissions.withdrawnAt)));
   return sharedFundingCounts(rows, publicSources);
 }
 
@@ -91,7 +96,14 @@ export async function reviewQueue(conn: Db = db, publicSources: ReadonlySet<stri
     .select({ s: submissions, c: campaigns })
     .from(submissions)
     .innerJoin(campaigns, eq(campaigns.id, submissions.campaignId))
-    .where(and(inArray(submissions.status, ["pending", "appealed"]), isNull(campaigns.closedAt), eq(campaigns.founderSealedReview, false)))
+    .where(
+      and(
+        inArray(submissions.status, ["pending", "appealed"]),
+        isNull(submissions.postRemovedAt),
+        isNull(campaigns.closedAt),
+        eq(campaigns.founderSealedReview, false),
+      ),
+    )
     .orderBy(asc(submissions.status), sql`md5(${submissions.id})`); // stable but not chronological: order reveals nothing
 
   const appealed = rows.filter((r) => r.s.status === "appealed").map((r) => r.s.id);
@@ -112,6 +124,7 @@ export async function reviewQueue(conn: Db = db, publicSources: ReadonlySet<stri
     campaign: { id: r.c.id, slug: r.c.slug, title: r.c.title, brief: r.c.brief, deadlineAt: r.c.deadlineAt },
     priorDecision: priorBySub.get(r.s.id) ?? null,
     sharedFundingCount: shared.get(r.s.id) ?? null,
+    postMissingSince: r.s.postMissingAt,
   }));
 }
 
@@ -174,6 +187,11 @@ export const ENVELOPE_EXPIRY_MARGIN_MS = 60_000;
  * here, so the log states what the reviewer saw. It is not part of the record
  * that is hashed and committed, and nothing here derives a signal, outcome or
  * reason from it.
+ *
+ * Before a PASS, X is asked whether the post still exists
+ * (`checkSubmissionPost`); a post that is missing or removed refuses the PASS.
+ * The check is skipped while an intent is held, so a commit that may already
+ * be on chain is always resumed.
  */
 export async function decide(
   input: DecideInput,
@@ -181,6 +199,7 @@ export async function decide(
   ledger: DecisionLedger,
   conn: Db = db,
   authority: DecideAuthority = {},
+  postAuthor: PostAuthorReader = xPostAuthorReader,
 ): Promise<Decision> {
   const reason = validateReason(input.signals, input.reasonCode);
   if (!reason.ok) throw AppError.validation(reason.message);
@@ -242,6 +261,15 @@ export async function decide(
   const isAppeal = row.s.status === "appealed";
   if (isAppeal && !prior) throw AppError.conflict("appealed submission has no prior decision");
   if (!isAppeal && prior) throw AppError.conflict("submission already decided");
+
+  // A PASS can lead to a payout, so X is asked again whether the post still
+  // exists. A FAIL needs no X call. An X error refuses the PASS and changes nothing.
+  // A held intent is a commit that may already be on chain: resuming it is never blocked.
+  const held = (await conn.select({ id: decisionIntents.submissionId }).from(decisionIntents).where(eq(decisionIntents.submissionId, row.s.id)).limit(1))[0];
+  if (outcome === "PASS" && !held) {
+    const refused = postRefusal(await checkSubmissionPost(row.s.id, postAuthor, conn));
+    if (refused) throw refused;
+  }
 
   const fresh: DecisionRecord = {
     v: 2,
@@ -309,7 +337,8 @@ export async function decide(
       await tx
         .update(submissions)
         .set({ status: record.outcome === "PASS" ? "decided" : "rejected" })
-        .where(eq(submissions.id, row.s.id));
+        // A row withdrawn by a post removal stays out; the decision itself is stored as it landed.
+        .where(and(eq(submissions.id, row.s.id), isNull(submissions.withdrawnAt)));
       return stored;
     });
   } catch (e) {
@@ -443,6 +472,7 @@ export async function requestAppeal(submissionId: string, actor: { pubkey: strin
   if (row.closedAt) throw AppError.conflict("campaign is closed");
   // The close's confirm would re-reject the appeal without a re-review.
   if (await closeInFlight(s.campaignId, conn)) throw AppError.conflict("campaign is closing");
+  if (s.postRemovedAt) throw AppError.conflict("post was removed from X");
   if (s.status !== "rejected") throw AppError.conflict("only a rejected submission can be appealed");
   const count = (await conn.select({ n: sql<number>`count(*)::int` }).from(decisions).where(eq(decisions.submissionId, s.id)))[0]?.n ?? 0;
   if (count === 0) throw AppError.conflict("no decision to appeal");
@@ -455,6 +485,7 @@ export async function requestAppeal(submissionId: string, actor: { pubkey: strin
       and(
         eq(submissions.id, s.id),
         eq(submissions.status, "rejected"),
+        isNull(submissions.postRemovedAt),
         notExists(conn.select({ id: campaigns.id }).from(campaigns).where(and(eq(campaigns.id, submissions.campaignId), isNotNull(campaigns.closedAt)))),
       ),
     )

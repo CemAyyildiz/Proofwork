@@ -20,6 +20,10 @@ import { log } from "@/lib/logger";
 import { decide, decideSchema, getDecision, REVIEW_LOG_COLUMNS, reviewLog, reviewQueue, sharedFundingCounts, type FundingLinkRow } from "@/services/review";
 import { createSubmission } from "@/services/submission";
 import { makeTestDb } from "./db";
+import type { PostAuthorReader } from "@/services/submission";
+
+/** X finds every post: these tests are not about the post re-check. */
+const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x" });
 
 const { ReviewCard } = await import("@/components/review-card");
 const { emptyDraft } = await import("@/components/review-state");
@@ -138,7 +142,7 @@ async function shown(publicSources: ReadonlySet<string> = PUBLIC): Promise<Map<s
 async function pass(submissionId: string, opts: { ledger?: DecisionLedger; shown?: number | null; publicSources?: ReadonlySet<string> } = {}) {
   const sharedFundingCount = "shown" in opts ? opts.shown : (await shown(opts.publicSources)).get(submissionId);
   const body = { submissionId, signals: ALL_PASS, reasonCode: "R00_PASS", note: "Looks fine", secondsTotal: 30, secondsPerSignal: {}, sharedFundingCount };
-  return decide(decideSchema.parse(body), REVIEWER, opts.ledger ?? new FakeLedger(), conn);
+  return decide(decideSchema.parse(body), REVIEWER, opts.ledger ?? new FakeLedger(), conn, {}, livePost);
 }
 
 async function storedCount(decisionId: string): Promise<number | null | undefined> {
@@ -289,7 +293,7 @@ describe("review queue and decision", () => {
     const queue = await reviewQueue(conn, PUBLIC);
     expect(queue.map((q) => q.sharedFundingCount)).toEqual([2, 2, 2]);
     for (const q of queue) {
-      expect(Object.keys(q).sort()).toEqual(["campaign", "priorDecision", "sharedFundingCount", "shortId", "status", "submissionId", "submittedAt", "workUrl"]);
+      expect(Object.keys(q).sort()).toEqual(["campaign", "postMissingSince", "priorDecision", "sharedFundingCount", "shortId", "status", "submissionId", "submittedAt", "workUrl"]);
     }
     expect(JSON.stringify(queue)).not.toMatch(G_ADDRESS);
   });
@@ -453,7 +457,7 @@ describe("Month 1 rows after the migration", () => {
 });
 
 describe("review card", () => {
-  const card = (sharedFundingCount: number | null, now = Date.parse("2026-10-14T10:00:00.000Z")): string =>
+  const card = (sharedFundingCount: number | null, now = Date.parse("2026-10-14T10:00:00.000Z"), postMissingSince: string | null = null): string =>
     renderToStaticMarkup(
       createElement(ReviewCard, {
         item: {
@@ -465,6 +469,7 @@ describe("review card", () => {
           campaign: { id: "cmp_1", slug: "camp-1", title: "Campaign", brief: "A brief long enough to pass validation.", deadlineAt: "2026-10-20T18:00:00.000Z" },
           priorDecision: null,
           sharedFundingCount,
+          postMissingSince,
         },
         draft: emptyDraft(),
         now,
@@ -478,6 +483,11 @@ describe("review card", () => {
   const radios = (html: string): string[] => html.match(/<input[^>]*type="radio"[^>]*>/g) ?? [];
   const checkedValues = (html: string): string[] => radios(html).filter((r) => /\bchecked=""/.test(r)).map((r) => /value="(\w+)"/.exec(r)?.[1] ?? "");
   const text = (html: string): string => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+
+  it("a post X did not find carries the missing badge; a found one none", () => {
+    expect(text(card(0, undefined, "2026-10-14T09:55:00.000Z"))).toContain("Post not found on X");
+    expect(text(card(0))).not.toContain("Post not found on X");
+  });
 
   it("a linked card warns with the count and no wallet address", () => {
     const html = card(1);

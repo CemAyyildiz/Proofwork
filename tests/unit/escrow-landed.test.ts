@@ -8,6 +8,10 @@ import { STALE_SUBMITTED_MS } from "@/services/escrow-ops";
 import { approveForPayout, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp } from "@/services/payout";
 import { makeTestDb } from "./db";
 import { LIMITS, openGate } from "./funder-wallet";
+import type { PostAuthorReader } from "@/services/submission";
+
+/** X finds every post: these tests are not about the post re-check. */
+const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x" });
 
 /**
  * A wallet op is confirmed only under the hash of its own transaction, once
@@ -183,7 +187,7 @@ describe("an effect on chain is not a landed transaction", () => {
       decisionHash: "h",
       ledgerKey: "pw:s1",
     });
-    await approveForPayout(CAMPAIGN, ["sub_1"], { pubkey: FUNDER }, escrow, conn);
+    await approveForPayout(CAMPAIGN, ["sub_1"], { pubkey: FUNDER }, escrow, conn, livePost);
 
     const landed = vi.spyOn(escrow, "txSucceeded").mockResolvedValue(false);
     const [r] = await prepareReleaseOp(CAMPAIGN, ["sub_1"], { pubkey: FUNDER }, escrow, conn);

@@ -44,6 +44,8 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
   const [notice, setNotice] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<{ id: string; message: string } | null>(null);
+  // Items X did not find at their last PASS, since when (ISO): the card shows the missing badge.
+  const [missing, setMissing] = useState<ReadonlyMap<string, string>>(new Map());
   // Items whose last attempt got no response: it may have been recorded.
   const [uncertain, setUncertain] = useState<ReadonlySet<string>>(new Set());
   const clocks = useRef(new Map<string, ReviewClock>());
@@ -148,6 +150,7 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
       setNotice(result.notice);
     } else {
       setError({ id, message: result.message });
+      if (result.postMissing) setMissing((m) => (m.has(id) ? m : new Map(m).set(id, new Date().toISOString())));
     }
     setBusyId(null);
   }
@@ -197,7 +200,7 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
           <div ref={focusTarget} tabIndex={-1} aria-label={`Submission ${current.shortId}`} className="outline-none">
             <ReviewCard
               key={current.submissionId}
-              item={current}
+              item={current.postMissingSince || !missing.has(current.submissionId) ? current : { ...current, postMissingSince: missing.get(current.submissionId) ?? null }}
               draft={draftFor(drafts, current.submissionId)}
               now={now}
               busy={busyId === current.submissionId}

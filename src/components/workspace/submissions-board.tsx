@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createContext, useContext, useId, useState, type ReactNode } from "react";
+import { X_CHECK_FAILED } from "@/components/review-state";
 import { describeRelease, releaseSelected, type PreparedRelease, type ReleasedPayout, type ReleaseResult } from "@/components/release-flow";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
@@ -37,6 +38,10 @@ export interface BoardRow {
   milestoneIndex: number | null;
   /** The place this submission's payout won, on a winner campaign. */
   place: number | null;
+  /** The post was deleted on X: the row stays, the link to it does not. */
+  postRemoved: boolean;
+  /** X did not find the post at its last check; one more not-found 10 minutes later removes it. */
+  postMissing: boolean;
 }
 
 /**
@@ -271,6 +276,7 @@ function payoutPill(r: BoardRow): { tone: PillTone; label: string } | null {
 }
 
 function reviewPill(r: BoardRow): { tone: PillTone; label: string } {
+  if (r.postRemoved) return { tone: "fail", label: "Post removed from X" };
   if (r.status === "pending") return { tone: "wait", label: "In review" };
   if (r.status === "appealed") return { tone: "wait", label: "Re-review" };
   // Rejected by the close without a decision: no reviewer ever scored it.
@@ -378,7 +384,7 @@ export function SubmissionsBoard({
       setNotice({ tone: "pass", text: `${plural(ids.length, winners ? "prize" : "payout", winners ? "prizes" : "payouts")} approved on chain; no money moved. Release to pay.` });
       setTab("signature");
     } catch (e) {
-      setNotice({ tone: "fail", text: e instanceof Error ? e.message : "approve failed" });
+      setNotice({ tone: "fail", text: approveError(e instanceof Error ? e.message : "approve failed") });
     } finally {
       setBusy(null);
       router.refresh();
@@ -613,6 +619,14 @@ const TONE_CHIP: Record<PillTone, string> = {
   chain: "text-accent bg-accent-soft border-accent-line",
 };
 
+/** An approval refusal as a sentence, worded like the reviewer's card for an X failure. */
+function approveError(message: string): string {
+  if (message === "couldn't check the post with X, try again") return X_CHECK_FAILED;
+  // A refusal that names a submission starts with its short id, which stays as written.
+  if (/^[a-z2-9]{8}[: ]/.test(message)) return message;
+  return message.charAt(0).toUpperCase() + message.slice(1);
+}
+
 /** The review outcome, and when a decision is on record, the link to verify it, as one chip. */
 function ReviewChip({ r }: { r: BoardRow }) {
   const review = reviewPill(r);
@@ -721,10 +735,14 @@ function Row({
           {/* When it came in leads, on one line; the id (the link to the post) and the wallet sit under it. */}
           <p className="whitespace-nowrap text-[13px] font-medium leading-snug text-text">{r.submitted}</p>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 md:flex-nowrap">
-            <a href={r.workUrl} target="_blank" rel="noreferrer" className="inline-flex min-h-6 items-center gap-1 font-mono text-[12px] text-white/60 hover:text-text">
-              {r.shortId} <span aria-hidden="true">↗</span>
-              <span className="sr-only">(opens the post on X)</span>
-            </a>
+            {r.postRemoved ? (
+              <span className="inline-flex min-h-6 items-center font-mono text-[12px] text-white/60">{r.shortId}</span>
+            ) : (
+              <a href={r.workUrl} target="_blank" rel="noreferrer" className="inline-flex min-h-6 items-center gap-1 font-mono text-[12px] text-white/60 hover:text-text">
+                {r.shortId} <span aria-hidden="true">↗</span>
+                <span className="sr-only">(opens the post on X)</span>
+              </a>
+            )}
             <HashChip value={r.contributor} head={4} tail={4} href={publicEnv.explorerAccountUrl(r.contributor)} />
           </div>
         </td>
@@ -733,6 +751,7 @@ function Row({
           {/* The outcome links to its proof; the reviewer's reason opens beside it. */}
           <div className="flex items-center gap-1.5 max-md:contents">
             <ReviewChip r={r} />
+            {r.postMissing && !r.postRemoved ? <Pill tone="fail">Post not found on X</Pill> : null}
             {why ? (
               <button
                 type="button"

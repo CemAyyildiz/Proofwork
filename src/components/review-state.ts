@@ -11,6 +11,8 @@ export interface ReviewItem {
   priorDecision: { outcome: string; reasonCode: string; note: string } | null;
   /** Other submissions in the campaign linked by funding source; null = not checked. */
   sharedFundingCount: number | null;
+  /** X did not find the post at its last check, since this time (ISO); it is re-checked before a PASS. Null = found. */
+  postMissingSince: string | null;
 }
 
 /** What a recorded decision leaves behind. `txHash` null: stored without an on-chain reference to show. */
@@ -209,10 +211,13 @@ export type CommitResult =
   | { kind: "recorded"; receipt: Receipt }
   /** The item is no longer this reviewer's to decide. `campaign`: every open item of its campaign leaves with it. */
   | { kind: "left"; scope: "item" | "campaign"; notice: string }
-  /** Nothing was recorded; the card stays open with its answers. */
-  | { kind: "error"; message: string };
+  /** Nothing was recorded; the card stays open with its answers. `postMissing`: X did not find the post, so the card shows the missing badge. */
+  | { kind: "error"; message: string; postMissing?: true };
 
 const STELLAR_FAILED = "Couldn't write to Stellar. Try again.";
+
+/** What a reviewer or funder reads when X did not answer a post re-check. */
+export const X_CHECK_FAILED = "Couldn't check the post with X. Try again.";
 
 /** The 409s that mean someone (or an earlier attempt) already decided the item: `decide` refuses it as no longer reviewable. */
 function alreadyDecided(message: string | null): boolean {
@@ -243,6 +248,8 @@ export function commitResult(res: CommitResponse, item: ReviewItem, reasonCode: 
       },
     };
   }
+  // X did not answer the post re-check before a PASS: nothing was written, and Stellar was never asked.
+  if (!ok && body["error"] === "X") return { kind: "error", message: X_CHECK_FAILED };
   if (ok || res.status === 0 || res.status >= 500) return { kind: "error", message: STELLAR_FAILED };
   if (res.status === 409 && message === "campaign is closed") {
     return { kind: "left", scope: "campaign", notice: "This campaign is closed. Its submissions left the queue." };
@@ -255,6 +262,10 @@ export function commitResult(res: CommitResponse, item: ReviewItem, reasonCode: 
     };
   }
   if (res.status === 404) return { kind: "left", scope: "item", notice: "This submission no longer exists." };
+  if (res.status === 409 && message === "Post deleted on X") {
+    return { kind: "left", scope: "item", notice: "The post was removed from X. The submission left the queue." };
+  }
+  if (res.status === 409 && message?.startsWith("Post not found on X")) return { kind: "error", message, postMissing: true };
   if (res.status === 401 || res.status === 403) {
     return { kind: "error", message: "Your session ended or lost the reviewer role. Sign in again; your answers are kept." };
   }

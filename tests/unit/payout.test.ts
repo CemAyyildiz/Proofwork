@@ -6,8 +6,14 @@ import { FakeEscrow } from "@/escrow/fake";
 import { confirmDeploy, confirmFund, prepareDeploy, prepareFund, submissionCountsFor } from "@/services/campaign";
 import { approveForPayout, campaignForEscrow, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp, recordRemainder } from "@/services/payout";
 import { STALE_SUBMITTED_MS } from "@/services/escrow-ops";
+import { POST_RECHECK_MS } from "@/domain/post-state";
+import { FakeX } from "@/x/fake";
 import { makeTestDb } from "./db";
 import { LIMITS, openGate } from "./funder-wallet";
+import type { PostAuthorReader } from "@/services/submission";
+
+/** X finds every post: these tests are not about the post re-check. */
+const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x" });
 
 const FUNDER = "G_FUNDER";
 const actor = { pubkey: FUNDER, platformAdmin: "G_ADMIN", platformOps: "G_OPS" };
@@ -74,7 +80,7 @@ async function passed(count: number): Promise<{ contractId: string; ids: string[
   return { contractId, ids };
 }
 
-const approve = (ids: string[]) => approveForPayout(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn);
+const approve = (ids: string[]) => approveForPayout(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn, livePost);
 
 async function payoutOf(submissionId: string) {
   return (await conn.select().from(payouts).where(eq(payouts.submissionId, submissionId)))[0];
@@ -435,9 +441,9 @@ describe("founder-sealed payout authority", () => {
     const state = await escrow.getEscrow(contractId);
     expect(state.roles).toMatchObject({ funder: FUNDER, releaseSigner: SEALED_ADMIN, approver: "G_OPS" });
 
-    await expect(approveForPayout(CAMPAIGN, [submissionId], { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
-    await expect(approveForPayout(CAMPAIGN, [submissionId], { pubkey: "G_UNRELATED" }, escrow, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
-    await expect(approveForPayout(CAMPAIGN, [submissionId], { pubkey: SEALED_ADMIN }, escrow, conn)).resolves.toMatchObject({ appended: 1 });
+    await expect(approveForPayout(CAMPAIGN, [submissionId], { pubkey: FUNDER }, escrow, conn, livePost)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(approveForPayout(CAMPAIGN, [submissionId], { pubkey: "G_UNRELATED" }, escrow, conn, livePost)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(approveForPayout(CAMPAIGN, [submissionId], { pubkey: SEALED_ADMIN }, escrow, conn, livePost)).resolves.toMatchObject({ appended: 1 });
 
     await expect(prepareReleaseOp(CAMPAIGN, [submissionId], { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
     await expect(prepareReleaseOp(CAMPAIGN, [submissionId], { pubkey: "G_UNRELATED" }, escrow, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
@@ -460,10 +466,90 @@ describe("founder-sealed payout authority", () => {
   it("requires the sealed round to be receipt-verified and linked to the latest PASS decision", async () => {
     const { submissionId } = await founderSealedPassed();
     await conn.update(sealedReviews).set({ receiptVerified: false }).where(eq(sealedReviews.id, "sealed_1"));
-    await expect(approveForPayout(CAMPAIGN, [submissionId], { pubkey: SEALED_ADMIN }, escrow, conn)).rejects.toMatchObject({
+    await expect(approveForPayout(CAMPAIGN, [submissionId], { pubkey: SEALED_ADMIN }, escrow, conn, livePost)).rejects.toMatchObject({
       code: "CONFLICT",
       message: expect.stringContaining("no verified founder final decision"),
     });
+  });
+});
+
+describe("approval re-checks each chosen post before any chain call", () => {
+  /** X as the approval sees it: every passed post `sub_N` is post `N`, until removed. */
+  let x: FakeX;
+  const reader: PostAuthorReader = (id) => x.postAuthor(id);
+  const approveChecked = (ids: string[]) => approveForPayout(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn, reader);
+
+  async function setup(count: number) {
+    const out = await passed(count);
+    x = new FakeX();
+    for (let n = 1; n <= count; n++) x.addPost(String(n), "111");
+    return out;
+  }
+
+  it("all posts live: the approval runs and each check is recorded", async () => {
+    const { ids } = await setup(2);
+    await expect(approveChecked(ids)).resolves.toMatchObject({ appended: 2 });
+    expect(x.lookedUp.sort()).toEqual(["1", "2"]);
+    const rows = await conn.select().from(submissions);
+    expect(rows.every((r) => r.postCheckedAt !== null && r.postMissingAt === null)).toBe(true);
+  });
+
+  it("one post not found: the whole approval is refused, naming it, with no chain write", async () => {
+    const { ids } = await setup(2);
+    x.removePost("2");
+    const write = vi.spyOn(escrow, "appendMilestones");
+    await expect(approveChecked(ids)).rejects.toMatchObject({ code: "CONFLICT", message: "s2: Post not found on X. Try again after 10 minutes." });
+    expect(write).not.toHaveBeenCalled();
+    expect(await opsOf("append_milestones")).toEqual([]);
+    expect(await conn.select().from(payouts)).toEqual([]);
+    expect((await conn.select().from(submissions).where(eq(submissions.id, "sub_2")))[0]?.postMissingAt).toBeInstanceOf(Date);
+    expect(await lease()).toEqual({ token: null, until: null });
+  });
+
+  it("not found again 10 minutes later: removed, rejected and refused", async () => {
+    const { ids } = await setup(1);
+    x.removePost("1");
+    await conn.update(submissions).set({ postMissingAt: new Date(Date.now() - POST_RECHECK_MS - 1000) }).where(eq(submissions.id, "sub_1"));
+    await expect(approveChecked(ids)).rejects.toMatchObject({ code: "CONFLICT", message: "s1: Post deleted on X" });
+    const s = (await conn.select().from(submissions).where(eq(submissions.id, "sub_1")))[0];
+    expect(s?.postRemovedAt).toBeInstanceOf(Date);
+    expect(s?.withdrawnAt).toEqual(s?.postRemovedAt);
+    expect(s?.status).toBe("rejected");
+    // Asked again, the removal is named without another X call.
+    const asked = x.lookedUp.length;
+    await expect(approveChecked(ids)).rejects.toMatchObject({ message: "s1: Post deleted on X" });
+    expect(x.lookedUp).toHaveLength(asked);
+  });
+
+  it("X down: refused before any chain write, nothing changed", async () => {
+    const { ids } = await setup(1);
+    x.failPosts();
+    const write = vi.spyOn(escrow, "appendMilestones");
+    await expect(approveChecked(ids)).rejects.toMatchObject({ code: "X", message: "couldn't check the post with X, try again" });
+    expect(write).not.toHaveBeenCalled();
+    expect((await conn.select().from(submissions).where(eq(submissions.id, "sub_1")))[0]).toMatchObject({ postCheckedAt: null, postMissingAt: null, status: "decided" });
+  });
+
+  it("a pick resumed with its payout already recorded is not re-checked, so its milestone is never stranded", async () => {
+    const { ids } = await setup(1);
+    await approveChecked(ids);
+    await conn.update(payouts).set({ status: "delivered" }).where(eq(payouts.submissionId, "sub_1"));
+    x.failPosts();
+    const asked = x.lookedUp.length;
+    await expect(approveChecked(ids)).resolves.toMatchObject({ appended: 0 });
+    expect(x.lookedUp).toHaveLength(asked);
+  });
+
+  it("a pick whose milestone is on chain without a payout row is not re-checked either", async () => {
+    const { ids } = await setup(1);
+    await approveChecked(ids);
+    // As after a run that appended, then lost its payout write.
+    await conn.delete(payouts);
+    x.failPosts();
+    const asked = x.lookedUp.length;
+    await expect(approveChecked(ids)).resolves.toMatchObject({ appended: 0 });
+    expect(x.lookedUp).toHaveLength(asked);
+    expect((await payoutOf("sub_1"))?.status).toBe("approved");
   });
 });
 

@@ -12,6 +12,10 @@ import {
 } from "@/ledger/decision-ledger";
 import { decide, DECISION_IN_FLIGHT_MS, decideSchema, ENVELOPE_EXPIRY_MARGIN_MS } from "@/services/review";
 import { makeTestDb } from "./db";
+import type { PostAuthorReader } from "@/services/submission";
+
+/** X finds every post: these tests are not about the post re-check. */
+const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x" });
 
 vi.mock("server-only", () => ({}));
 
@@ -74,7 +78,7 @@ let ledger: FakeLedger;
 
 const body = (signals = ALL_PASS, reasonCode = "R00_PASS") =>
   decideSchema.parse({ submissionId: "sub_1", signals, reasonCode, note: "Looks fine", secondsTotal: 30 });
-const pass = (who = ALICE) => decide(body(), who, ledger, conn);
+const pass = (who = ALICE) => decide(body(), who, ledger, conn, {}, livePost);
 const intents = () => conn.select().from(decisionIntents);
 const status = async () => (await conn.select().from(submissions).where(eq(submissions.id, "sub_1")))[0]?.status;
 /** Makes the held intent look abandoned, as after a crash two minutes ago. */
@@ -188,7 +192,7 @@ describe("resuming an intent whose answer was lost", () => {
     ledger.mode = "land-then-pending";
     await expect(pass(ALICE)).rejects.toBeInstanceOf(DecisionPendingError);
     await ageIntent();
-    const d = await decide(body(SPAM, "R06_SPAM"), BOB, ledger, conn);
+    const d = await decide(body(SPAM, "R06_SPAM"), BOB, ledger, conn, {}, livePost);
     expect(d).toMatchObject({ txHash: "tx_1", reviewerPubkey: ALICE.pubkey, outcome: "PASS" });
     expect(ledger.signed).toHaveLength(1);
     expect(ledger.sent).toEqual(["tx_1"]);
@@ -212,7 +216,7 @@ describe("resuming an intent whose answer was lost", () => {
     await expect(pass(ALICE)).rejects.toBeInstanceOf(DecisionPendingError);
     await ageIntent();
     ledger.ttlMs = 60_000;
-    const d = await decide(body(SPAM, "R06_SPAM"), BOB, ledger, conn);
+    const d = await decide(body(SPAM, "R06_SPAM"), BOB, ledger, conn, {}, livePost);
     expect(d.txHash).toBe("tx_2");
     expect(ledger.signed).toHaveLength(2);
     // Same canonical record both times: the ledger key never carries two different records.
@@ -238,7 +242,7 @@ describe("resuming an intent whose answer was lost", () => {
     for (let i = 0; i < 3; i++) {
       await ageIntent();
       ledger.mode = "pending";
-      await expect(decide(body(SPAM, "R06_SPAM"), BOB, ledger, conn)).rejects.toBeInstanceOf(DecisionPendingError);
+      await expect(decide(body(SPAM, "R06_SPAM"), BOB, ledger, conn, {}, livePost)).rejects.toBeInstanceOf(DecisionPendingError);
       expect((await intents())[0]?.canonicalJson).toBe(held);
     }
     await ageIntent();
@@ -269,7 +273,7 @@ describe("resuming an intent whose answer was lost", () => {
       createdAt: new Date(Date.now() - DECISION_IN_FLIGHT_MS - 1000),
     });
     // Bob now fails it. What is recorded is still Alice's pass, under her key and her timestamp.
-    const d = await decide(body(SPAM, "R06_SPAM"), BOB, ledger, conn);
+    const d = await decide(body(SPAM, "R06_SPAM"), BOB, ledger, conn, {}, livePost);
     expect(d).toMatchObject({ reviewerPubkey: ALICE.pubkey, outcome: "PASS", note: "Alice's note", decisionHash: decisionHash(lost).toString("hex") });
     expect(d.ledgerKey).toBe(ledgerKey("abc123", false));
     expect(d.decidedAt.toISOString()).toBe(lost.decidedAt);

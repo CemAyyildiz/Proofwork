@@ -57,6 +57,8 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
     releaseTxHash: r.payout?.releaseTxHash ?? null,
     milestoneIndex: r.payout?.milestoneIndex ?? null,
     place: r.payout?.place ?? null,
+    postRemoved: r.submission.postRemovedAt !== null,
+    postMissing: r.submission.postMissingAt !== null,
   }));
   const counts = countSubmissions(
     subs.map((r) => ({ status: r.submission.status, payoutStatus: r.payout?.status ?? null, payoutAmount: r.payout?.amount ?? null })),

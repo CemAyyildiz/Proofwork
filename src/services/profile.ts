@@ -1,5 +1,5 @@
 import "server-only";
-import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db, type Db } from "@/db/client";
 import { campaigns, payouts, profiles, submissions, xAccounts } from "@/db/schema";
@@ -141,7 +141,8 @@ export async function publicProfile(pubkey: string, conn: Db = db): Promise<Publ
     .limit(1);
   if (!row?.displayName) return null;
   // A PASS leaves a submission `decided`; its release makes it `paid`.
-  const isApproved = and(eq(submissions.contributorPubkey, pubkey), inArray(submissions.status, ["decided", "paid"]));
+  // A post removed from X leaves the public list and its count; its payout still counts as paid.
+  const isApproved = and(eq(submissions.contributorPubkey, pubkey), inArray(submissions.status, ["decided", "paid"]), isNull(submissions.postRemovedAt));
   const approved = await conn
     .select({ workUrl: submissions.workUrl, campaignTitle: campaigns.title, campaignSlug: campaigns.slug, submittedAt: submissions.submittedAt })
     .from(submissions)

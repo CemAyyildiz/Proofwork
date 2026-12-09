@@ -108,15 +108,17 @@ function toPublic(c: Campaign, now = new Date()): PublicCampaign {
 }
 
 /**
- * Why a submission cannot be stored: this wallet already submitted to the
- * campaign, or the post is already in the app. Null when neither holds.
+ * Why a submission cannot be stored: this wallet already holds its place in
+ * the campaign, or the post is already in the app. Null when neither holds.
+ * Only a withdrawn row (an in-flight post removed from X) gives the place
+ * back; a paid or failed row keeps it. The removed post stays taken.
  */
 async function alreadySubmitted(campaignId: string, pubkey: string, postId: string, conn: Db): Promise<AppError | null> {
   const own = (
     await conn
       .select({ id: submissions.id })
       .from(submissions)
-      .where(and(eq(submissions.campaignId, campaignId), eq(submissions.contributorPubkey, pubkey)))
+      .where(and(eq(submissions.campaignId, campaignId), eq(submissions.contributorPubkey, pubkey), isNull(submissions.withdrawnAt)))
       .limit(1)
   )[0];
   if (own) return AppError.conflict("you already submitted to this campaign");
@@ -243,12 +245,14 @@ export async function payoutCount(campaignId: string, conn: Db = db): Promise<nu
   return rows.length;
 }
 
+/** The wallet's newest submission to the campaign: after a removed post, the one it submitted next, if any. */
 export async function mySubmission(campaignId: string, pubkey: string, conn: Db = db): Promise<MySubmission | null> {
   const s = (
     await conn
       .select()
       .from(submissions)
       .where(and(eq(submissions.campaignId, campaignId), eq(submissions.contributorPubkey, pubkey)))
+      .orderBy(desc(submissions.submittedAt), desc(submissions.id))
       .limit(1)
   )[0];
   if (!s) return null;

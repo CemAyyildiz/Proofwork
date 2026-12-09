@@ -344,6 +344,19 @@ describe("publicProfile", () => {
     expect(html).toContain("259.22");
   });
 
+  it("leaves a post removed from X out of the approved list and its count; its payout stays counted", async () => {
+    await saveProfile({ displayName: "Ada" }, { pubkey: ME }, conn);
+    await submission("s1", ME, "paid");
+    await submission("s2", ME, "decided");
+    await conn.insert(payouts).values({ id: "p1", submissionId: "s1", amount: "5", status: "released", releaseTxHash: "a".repeat(64), releasedAt: new Date() });
+    await conn.update(submissions).set({ postRemovedAt: new Date() }).where(eq(submissions.id, "s1"));
+    const p = await publicProfile(ME, conn);
+    expect(p?.submissions.map((s) => s.workUrl)).toEqual(["https://x.com/ada/status/2"]);
+    expect(p).toMatchObject({ approvedCount: 1, payoutCount: 1 });
+    const html = renderToStaticMarkup((await PublicProfilePage({ params: Promise.resolve({ pubkey: ME }) })) as ReactElement);
+    expect(html).not.toContain("https://x.com/ada/status/1");
+  });
+
   it("has no X link when no account is connected", async () => {
     await saveProfile({ displayName: "Ada" }, { pubkey: ME }, conn);
     expect((await publicProfile(ME, conn))?.xUrl).toBeNull();

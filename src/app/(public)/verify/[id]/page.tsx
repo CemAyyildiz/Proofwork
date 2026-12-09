@@ -166,9 +166,14 @@ export default async function VerifyPage({ params }: { params: Promise<{ id: str
                 <HashChip value={d.reviewerPubkey} head={4} tail={4} href={publicEnv.explorerAccountUrl(d.reviewerPubkey)} className="whitespace-nowrap" />
               </Kv>
               <Kv label="The post">
-                <a href={s.workUrl} target="_blank" rel="noreferrer" className="rounded-sm font-semibold underline decoration-black/30 underline-offset-4 hover:decoration-black">
-                  View the post on X ↗
-                </a>
+                {/* X policy: a post deleted on X leaves our pages, so no link to it is rendered. */}
+                {s.postRemovedAt ? (
+                  <span className="font-semibold">Post removed from X</span>
+                ) : (
+                  <a href={s.workUrl} target="_blank" rel="noreferrer" className="rounded-sm font-semibold underline decoration-black/30 underline-offset-4 hover:decoration-black">
+                    View the post on X ↗
+                  </a>
+                )}
               </Kv>
             </dl>
 

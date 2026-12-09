@@ -144,10 +144,26 @@ export const submissions = pgTable(
     fundingSource: text("funding_source"),
     status: submissionStatus("status").notNull().default("pending"),
     submittedAt: createdAt(),
+    /** Last time X found the post at a decision point. Null = not re-checked since submission. */
+    postCheckedAt: timestamp("post_checked_at", { withTimezone: true }),
+    /** First not-found answer from X still unanswered by a found one. Null = not suspect. */
+    postMissingAt: timestamp("post_missing_at", { withTimezone: true }),
+    /**
+     * A second not-found at least 10 minutes after the first (domain/post-state.ts).
+     * Final: the row is kept and its link leaves public pages. Null = live.
+     */
+    postRemovedAt: timestamp("post_removed_at", { withTimezone: true }),
+    /**
+     * Set with the removal when it took an in-flight row out (in review or
+     * passed, no payout, no FAIL as latest decision). The only thing that
+     * frees the wallet's place in the campaign. Null = the row holds it.
+     */
+    withdrawnAt: timestamp("withdrawn_at", { withTimezone: true }),
   },
   (t) => [
     index("submission_campaign_idx").on(t.campaignId),
-    uniqueIndex("submission_campaign_contributor_idx").on(t.campaignId, t.contributorPubkey),
+    // A withdrawn row frees its contributor's place; a paid or failed one never does.
+    uniqueIndex("submission_campaign_contributor_idx").on(t.campaignId, t.contributorPubkey).where(sql`${t.withdrawnAt} is null`),
     uniqueIndex("submission_work_url_idx").on(t.workUrl),
     uniqueIndex("submission_post_id_idx").on(t.postId),
   ],

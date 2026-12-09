@@ -23,6 +23,8 @@ vi.mock("next/headers", () => ({
     get: (name: string) => (world.jar.has(name) ? { name, value: world.jar.get(name) } : undefined),
   }),
 }));
+// X finds every post: these tests are not about the post re-check before a PASS or an approval.
+vi.mock("@/x", () => ({ getX: () => ({ postAuthor: async () => ({ found: true, authorId: "x" }) }) }));
 vi.mock("@/db/client", () => ({
   get db() {
     return world.conn;

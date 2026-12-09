@@ -31,6 +31,11 @@ export class FakeX implements XPort {
     this.posts.set(postId, authorId);
   }
 
+  /** The post is deleted on X: the next lookups answer not found. */
+  removePost(postId: string): void {
+    this.posts.delete(postId);
+  }
+
   /** X stops answering post lookups: the next `postAuthor` calls throw. */
   failPosts(): void {
     this.postsDown = true;

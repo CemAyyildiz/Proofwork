@@ -27,6 +27,10 @@ import {
   type SealedReviewAuthority,
 } from "@/services/sealed-review";
 import { makeTestDb } from "./db";
+import type { PostAuthorReader } from "@/services/submission";
+
+/** X finds every post: these tests are not about the post re-check. */
+const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x" });
 
 const NETWORK = "Test SDF Network ; September 2015";
 const CONTRACT = resolveSubRosaDeployment("testnet").contractId;
@@ -275,7 +279,7 @@ describe("sealed dual review", () => {
   it("will not record a final decision before canonical receipt verification", async () => {
     const { round } = await registered();
     const ledger = new FakeDecisionLedger();
-    await expect(finalizeSealedReview({ action: "finalize", sealedReviewId: round.id, selectedReviewer: R1 }, { pubkey: R1 }, ledger, conn, authority)).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(finalizeSealedReview({ action: "finalize", sealedReviewId: round.id, selectedReviewer: R1 }, { pubkey: R1 }, ledger, conn, authority, livePost)).rejects.toMatchObject({ code: "CONFLICT" });
     expect(ledger.commits).toHaveLength(0);
     expect(await conn.select().from(decisions)).toHaveLength(0);
   });
@@ -302,9 +306,9 @@ describe("sealed dual review", () => {
     expect(assignments.map((assignment) => assignment.revealedReview && (assignment.revealedReview as { reviewer: string }).reviewer).sort()).toEqual([R1, FUNDER].sort());
 
     const ledger = new FakeDecisionLedger();
-    await expect(finalizeSealedReview({ action: "finalize", sealedReviewId: round.id, selectedReviewer: FUNDER }, { pubkey: FUNDER }, ledger, conn, authority)).rejects.toMatchObject({ code: "FORBIDDEN" });
-    await expect(finalizeSealedReview({ action: "finalize", sealedReviewId: round.id, selectedReviewer: FUNDER }, { pubkey: R3 }, ledger, conn, authority)).rejects.toMatchObject({ code: "FORBIDDEN" });
-    const final = await finalizeSealedReview({ action: "finalize", sealedReviewId: round.id, selectedReviewer: FUNDER }, { pubkey: R1 }, ledger, conn, authority);
+    await expect(finalizeSealedReview({ action: "finalize", sealedReviewId: round.id, selectedReviewer: FUNDER }, { pubkey: FUNDER }, ledger, conn, authority, livePost)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(finalizeSealedReview({ action: "finalize", sealedReviewId: round.id, selectedReviewer: FUNDER }, { pubkey: R3 }, ledger, conn, authority, livePost)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    const final = await finalizeSealedReview({ action: "finalize", sealedReviewId: round.id, selectedReviewer: FUNDER }, { pubkey: R1 }, ledger, conn, authority, livePost);
     expect(ledger.commits).toHaveLength(1);
     expect((await conn.select().from(decisions))[0]).toMatchObject({ id: final.decisionId, reviewerPubkey: R1, note: "Campaign creator independently agrees." });
     expect((await conn.select().from(sealedReviews).where(eq(sealedReviews.id, round.id)))[0]).toMatchObject({ status: "finalized", finalDecisionId: final.decisionId });

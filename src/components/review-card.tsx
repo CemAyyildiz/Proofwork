@@ -192,6 +192,12 @@ function SubmissionPanel({ item, now }: { item: ReviewItem; now: Date }) {
             Awaiting review
           </span>
         )}
+        {item.postMissingSince ? (
+          <span role="note" className="inline-flex h-[26px] items-center gap-1.5 rounded-full border border-[#b42318] px-3 font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-[#b42318]">
+            <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
+            Post not found on X
+          </span>
+        ) : null}
       </div>
       <h2 className="mt-4 font-display text-[clamp(1.8rem,3vw,2.6rem)] leading-[0.92] [overflow-wrap:anywhere]" style={{ fontVariationSettings: ax(85, 840) }}>
         {item.campaign.title}

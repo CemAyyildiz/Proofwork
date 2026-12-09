@@ -53,6 +53,7 @@ export default async function ReviewPage() {
             campaign: { ...q.campaign, deadlineAt: q.campaign.deadlineAt.toISOString() },
             priorDecision: q.priorDecision ? { outcome: q.priorDecision.outcome, reasonCode: q.priorDecision.reasonCode, note: q.priorDecision.note } : null,
             sharedFundingCount: q.sharedFundingCount,
+            postMissingSince: q.postMissingSince?.toISOString() ?? null,
           }))}
         />
       ) : (
