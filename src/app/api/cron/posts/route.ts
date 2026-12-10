@@ -7,6 +7,7 @@ import { AppError } from "@/lib/errors";
 import { clientIp, errorResponse } from "@/lib/http";
 import { log } from "@/lib/logger";
 import { enforce, limiters } from "@/lib/ratelimit";
+import { pruneNonces } from "@/services/auth";
 import { recordJobRun } from "@/services/job-run";
 import { sweepPosts, xPostsStatusReader } from "@/services/post-check";
 
@@ -44,6 +45,13 @@ export async function POST(req: Request): Promise<Response> {
     if (!header.success || !sameSecret(header.data.slice("Bearer ".length), secret)) throw AppError.unauthenticated();
     await enforce(limiters.cron, "post-sweep");
     const { checked, live, missing, hidden, removed, failed } = await sweepPosts(xPostsStatusReader, db, new Date());
+    // Housekeeping on the same schedule: unused sign-in challenges long expired. Bounded, and never the job's failure.
+    try {
+      const pruned = await pruneNonces(db, new Date());
+      if (pruned > 0) log.info("expired sign-in challenges pruned", { pruned });
+    } catch (e) {
+      log.warn("nonce prune failed", { err: e instanceof Error ? e.message : String(e) });
+    }
     const status = checked === 0 && failed > 0 ? 502 : 200;
     // Heartbeat for /api/health: only a run that reached X (or had nothing due) counts as finished.
     // The sweep's work is already written, so a failed heartbeat is logged, not answered as a failure.

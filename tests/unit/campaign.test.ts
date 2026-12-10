@@ -1195,20 +1195,25 @@ describe("caps and readiness through the routes and pages", () => {
     expect((await campaignRow(deployedOnly.id)).closedAt).toBeNull();
   });
 
-  it("a funded winner campaign offers Close only after its deadline; with no submissions it is then enabled", async () => {
+  it("a funded winner campaign with submissions offers Close only after its deadline; with none it may close early", async () => {
     const { id, slug } = await created("50");
     await escrowStep(id, "deploy");
     await escrowStep(id, "fund");
+    // Nobody has submitted: the funder may take the budget back before the deadline.
+    const empty = await campaignPage(slug);
+    expect(empty).toContain("No submissions yet.");
+    expect(disabled(empty, "Close campaign")).toBe(false);
+
+    await conn.insert(submissions).values({ id: "sub_r", shortId: "sr", campaignId: id, contributorPubkey: Keypair.random().publicKey(), workUrl: "https://x.com/a/status/9", status: "rejected" });
     const early = await campaignPage(slug);
     expect(disabled(early, "Close campaign")).toBe(true);
-    expect(early).toContain("a winner campaign closes after its deadline, once you can give its places");
+    expect(early).toContain("a winner campaign with submissions closes after its deadline, once you can give its places");
     const refused = await payoutsCall(id, { action: "prepare", kind: "close" });
     expect(refused.status).toBe(409);
-    expect(await refused.json()).toMatchObject({ message: "a winner campaign closes after its deadline" });
+    expect(await refused.json()).toMatchObject({ message: "a winner campaign with submissions closes after its deadline" });
 
     await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 60_000) }).where(eq(campaigns.id, id));
     const html = await campaignPage(slug);
-    expect(html).toContain("No submissions yet.");
     expect(html).toContain("Close campaign");
     expect(disabled(html, "Close campaign")).toBe(false);
 
@@ -1312,12 +1317,15 @@ describe("caps and readiness through the routes and pages", () => {
     expect(await balanceLine(slug, contractId)).toContain("Balance <strong>30 USDC</strong>");
 
     const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-    vi.spyOn(escrow, "getEscrow").mockRejectedValueOnce(new Error("TW answered 503"));
+    // The balance is a ledger read, never a Trustless Work one.
+    const twRead = vi.spyOn(escrow, "getEscrow");
+    vi.spyOn(escrow, "readOnChain").mockRejectedValueOnce(new Error("RPC answered 503"));
     const failed = await balanceLine(slug, contractId);
+    expect(twRead).not.toHaveBeenCalled();
     expect(failed).toContain("Balance unavailable, check on-chain");
     expect(failed).toContain(`https://stellar.expert/explorer/testnet/contract/${contractId}`);
     expect(failed).not.toContain("<strong>");
-    expect(balanceWarning(stderr)).toMatchObject({ level: "warn", slug, err: "TW answered 503" });
+    expect(balanceWarning(stderr)).toMatchObject({ level: "warn", slug, err: "RPC answered 503" });
   });
 
   it("a balance read that never answers shows no figure once the cap passes, and is logged as timed out", async () => {
@@ -1326,7 +1334,7 @@ describe("caps and readiness through the routes and pages", () => {
     await escrowStep(id, "fund");
     const contractId = await contractOf(id);
     const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-    vi.spyOn(escrow, "getEscrow").mockReturnValueOnce(new Promise(() => undefined));
+    vi.spyOn(escrow, "readOnChain").mockReturnValueOnce(new Promise(() => undefined));
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const pending = EscrowBalance({ slug, contractId });
@@ -1338,7 +1346,7 @@ describe("caps and readiness through the routes and pages", () => {
       vi.useRealTimers();
     }
     expect(BALANCE_TIMEOUT_MS).toBe(10_000);
-    expect(balanceWarning(stderr)).toMatchObject({ level: "warn", slug, err: "balance read timed out" });
+    expect(balanceWarning(stderr)).toMatchObject({ level: "warn", slug, err: "balance read timed out after 10000 ms" });
   });
 
   it("a winner campaign's passes get a place picker, locked until the deadline, and no tick-all button", async () => {

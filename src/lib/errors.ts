@@ -10,6 +10,8 @@ export type ErrorCode =
   | "CONFLICT"
   | "EXPIRED"
   | "RATE_LIMITED"
+  /** A backend this request depends on is down (the rate limiter): nothing was done, retry shortly. */
+  | "UNAVAILABLE"
   | "ESCROW"
   | "LEDGER"
   | "X"
@@ -69,6 +71,8 @@ export function httpStatus(code: ErrorCode): number {
       return 409;
     case "RATE_LIMITED":
       return 429;
+    case "UNAVAILABLE":
+      return 503;
     case "ESCROW":
     case "LEDGER":
     case "X":

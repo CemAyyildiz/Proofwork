@@ -7,6 +7,8 @@ import { enforce, limiters } from "@/lib/ratelimit";
 import { confirmRemainderReturn, prepareRemainderReturn } from "@/services/remainder-op";
 
 export const runtime = "nodejs";
+/** The most Vercel Hobby allows; see MONEY_ROUTE_MAX_DURATION_S in src/lib/duration.ts. */
+export const maxDuration = 300;
 
 const idSchema = z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/);
 

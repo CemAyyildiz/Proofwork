@@ -19,11 +19,11 @@ import { db } from "@/db/client";
 import { allEqual, ordinal, prizeSum } from "@/domain/prizes";
 import { PASS_THRESHOLD } from "@/domain/rubric";
 import { xOutcomeSchema } from "@/domain/x-connect";
-import { getEscrow } from "@/escrow";
 import { fromStroops, toStroops } from "@/escrow/amount";
 import { currentUser } from "@/lib/current-user";
 import { formatDateShort, formatRelative, formatUsdc, truncateMiddle } from "@/lib/format";
 import { log } from "@/lib/logger";
+import { cachedEscrowBalance, within } from "@/services/escrow-balance";
 import { campaignFacts, campaignPayouts } from "@/services/public-directory";
 import { blockState } from "@/services/moderation";
 import { mySubmission, payoutCount, type PublicCampaign } from "@/services/submission";
@@ -470,7 +470,11 @@ function Ticket({ c, stage, money, children }: { c: PublicCampaign; stage: Stage
   );
 }
 
-/** Streams in after the page: the balance is a live Trustless Work read, capped so it can't hang. */
+/**
+ * Streams in after the page: the balance read from the ledger, at most
+ * ESCROW_BALANCE_TTL_S old (shared by every view of this escrow), capped so
+ * it can't hang.
+ */
 async function LiveEscrowCard({
   slug,
   contractId,
@@ -485,9 +489,7 @@ async function LiveEscrowCard({
 }) {
   let balance: string | null = null;
   try {
-    const read = getEscrow().getEscrow(contractId);
-    const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("balance read timed out")), BALANCE_TIMEOUT_MS));
-    balance = (await Promise.race([read, timeout])).balance;
+    balance = await within(cachedEscrowBalance(contractId), BALANCE_TIMEOUT_MS);
   } catch (e) {
     log.warn("escrow balance read failed", { slug, err: e instanceof Error ? e.message : String(e) });
   }

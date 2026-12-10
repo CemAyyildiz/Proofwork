@@ -1,12 +1,13 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import { isAllowedHost } from "@/config/env";
 import { publicEnv } from "@/config/public-env";
 import { db, type Db } from "@/db/client";
 import { accounts, authNonces, profiles, roleGrants } from "@/db/schema";
 import { challengeMessage, pubkeySchema, verifySignedMessage } from "@/domain/wallet-auth";
 import { AppError } from "@/lib/errors";
+import { log } from "@/lib/logger";
 import { revokeSessionsIn, sessionRevoked } from "./sessions";
 
 /**
@@ -39,12 +40,38 @@ function assertLoginHost(host: string): void {
   if (!isAllowedHost(host)) throw AppError.validation("sign-in is not available on this host");
 }
 
+/** An unused challenge is deleted once it has been expired this long. */
+export const NONCE_PRUNE_AFTER_MS = 24 * 60 * 60 * 1000;
+/** Most rows one prune deletes, so it stays one short statement however far behind it is. */
+export const NONCE_PRUNE_BATCH = 500;
+
+/**
+ * Deletes up to `limit` challenges that were never used and expired more than
+ * NONCE_PRUNE_AFTER_MS ago. Used ones are kept: sign-in metrics and the
+ * account backfill read them. Returns how many rows went.
+ */
+export async function pruneNonces(conn: Db = db, now: Date = new Date(), limit = NONCE_PRUNE_BATCH): Promise<number> {
+  const stale = conn
+    .select({ nonce: authNonces.nonce })
+    .from(authNonces)
+    .where(and(isNull(authNonces.usedAt), lt(authNonces.expiresAt, new Date(now.getTime() - NONCE_PRUNE_AFTER_MS))))
+    .limit(limit);
+  const gone = await conn.delete(authNonces).where(inArray(authNonces.nonce, stale)).returning({ nonce: authNonces.nonce });
+  return gone.length;
+}
+
 export async function issueChallenge(pubkey: string, host: string, conn: Db = db): Promise<{ nonce: string; message: string }> {
   assertLoginHost(host);
   const pk = pubkeySchema.parse(pubkey);
   const nonce = randomBytes(24).toString("base64url");
   const expiresAt = new Date(Date.now() + NONCE_TTL_MS);
   await conn.insert(authNonces).values({ nonce, pubkey: pk, expiresAt });
+  // Opportunistic and bounded; a failed prune never fails the sign-in.
+  try {
+    await pruneNonces(conn);
+  } catch (e) {
+    log.warn("nonce prune failed", { err: e instanceof Error ? e.message : String(e) });
+  }
   return { nonce, message: messageFor({ nonce, pubkey: pk, expiresAt }, host) };
 }
 

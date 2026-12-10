@@ -4,7 +4,7 @@ import type { Db } from "@/db/client";
 import { campaigns, decisions, escrowOps, payouts, sealedReviews, submissions } from "@/db/schema";
 import { FakeEscrow } from "@/escrow/fake";
 import { confirmDeploy, confirmFund, prepareDeploy, prepareFund, submissionCountsFor } from "@/services/campaign";
-import { approveForPayout, campaignForEscrow, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp, recordRemainder } from "@/services/payout";
+import { approveForPayout, campaignForEscrow, MAX_PICKS_PER_APPROVE, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp, recordRemainder } from "@/services/payout";
 import { STALE_SUBMITTED_MS } from "@/services/escrow-ops";
 import { POST_RECHECK_MS } from "@/domain/post-state";
 import { FakeX } from "@/x/fake";
@@ -135,7 +135,7 @@ describe("approveForPayout", () => {
     expect((await opsOf("append_milestones"))[0]?.status).toBe("confirmed");
 
     const res = await approve(ids);
-    expect(res).toEqual({ appended: 0, txHash: "" });
+    expect(res).toEqual({ appended: 0, txHash: "", remaining: [] });
     expect(append).toHaveBeenCalledTimes(1);
     expect((await read(contractId)).milestones).toHaveLength(3);
     expect(await payoutOf("sub_1")).toMatchObject({ milestoneIndex: 1, status: "approved" });
@@ -149,7 +149,7 @@ describe("approveForPayout", () => {
     expect(await payoutOf("sub_1")).toMatchObject({ milestoneIndex: 1, status: "milestone_added" });
 
     const append = vi.spyOn(escrow, "appendMilestones");
-    await expect(approve(ids)).resolves.toEqual({ appended: 0, txHash: "" });
+    await expect(approve(ids)).resolves.toEqual({ appended: 0, txHash: "", remaining: [] });
     expect(append).not.toHaveBeenCalled();
     expect(deliver).toHaveBeenCalledTimes(2);
     expect(await payoutOf("sub_1")).toMatchObject({ milestoneIndex: 1, status: "approved" });
@@ -172,7 +172,7 @@ describe("approveForPayout", () => {
     const { ids } = await passed(1);
     await approve(ids);
     const calls = [vi.spyOn(escrow, "appendMilestones"), vi.spyOn(escrow, "markDelivered"), vi.spyOn(escrow, "approveMilestones")];
-    await expect(approve(ids)).resolves.toEqual({ appended: 0, txHash: "" });
+    await expect(approve(ids)).resolves.toEqual({ appended: 0, txHash: "", remaining: [] });
     for (const c of calls) expect(c).not.toHaveBeenCalled();
     expect(await payoutOf("sub_1")).toMatchObject({ milestoneIndex: 1, status: "approved" });
   });
@@ -311,7 +311,7 @@ describe("approveForPayout", () => {
     expect(await payoutOf("sub_2")).toMatchObject({ milestoneIndex: 2, status: "milestone_added" });
     expect(await payoutOf("sub_3")).toMatchObject({ status: "approved" });
 
-    await expect(approve(ids)).resolves.toEqual({ appended: 0, txHash: "" });
+    await expect(approve(ids)).resolves.toEqual({ appended: 0, txHash: "", remaining: [] });
     expect(await payoutOf("sub_2")).toMatchObject({ milestoneIndex: 2, status: "approved" });
     expect(approveMs.mock.calls.map((c) => c[1])).toEqual([[1], [3], [2]]);
   });
@@ -327,6 +327,46 @@ describe("approveForPayout", () => {
     else vi.spyOn(escrow, method).mockResolvedValueOnce([noop]);
     await expect(approve(ids)).rejects.toMatchObject({ code: "ESCROW" });
     expect((await opsOf(kind))[0]?.status).toBe("failed");
+  });
+});
+
+describe("approve time budget and pick cap", () => {
+  it("refuses more than MAX_PICKS_PER_APPROVE picks with a clear message, before any chain call or lease", async () => {
+    const { ids } = await passed(MAX_PICKS_PER_APPROVE);
+    const extra = [...ids, "sub_99"];
+    const append = vi.spyOn(escrow, "appendMilestones");
+    await expect(approve(extra)).rejects.toMatchObject({ code: "VALIDATION", message: "approve at most 10 submissions per request; send the rest in another request" });
+    expect(append).not.toHaveBeenCalled();
+    expect((await lease()).token).toBeNull();
+    expect(MAX_PICKS_PER_APPROVE).toBe(10);
+  });
+
+  it("once the budget is spent no new pick starts: the run returns the rest, the lease is released, and the next call finishes them", async () => {
+    const { ids } = await passed(3);
+    // The clock passes the budget once the first pick has been approved on chain.
+    const approveMs = vi.spyOn(escrow, "approveMilestones");
+    const clock = () => (approveMs.mock.calls.length > 0 ? 1_000 : 0);
+    const res = await approveForPayout(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn, livePost, { budgetMs: 500, clock });
+    expect(res).toMatchObject({ appended: 3, remaining: ["sub_2", "sub_3"] });
+    expect(await payoutOf("sub_1")).toMatchObject({ status: "approved" });
+    expect(await payoutOf("sub_2")).toMatchObject({ status: "milestone_added" });
+    expect(await payoutOf("sub_3")).toMatchObject({ status: "milestone_added" });
+    expect(await lease()).toEqual({ token: null, until: null });
+
+    const append = vi.spyOn(escrow, "appendMilestones");
+    await expect(approve(res.remaining)).resolves.toEqual({ appended: 0, txHash: "", remaining: [] });
+    expect(append).not.toHaveBeenCalled();
+    expect(await payoutOf("sub_2")).toMatchObject({ status: "approved" });
+    expect(await payoutOf("sub_3")).toMatchObject({ status: "approved" });
+  });
+
+  it("a run that throws after the budget is spent still releases its lease", async () => {
+    const { ids } = await passed(2);
+    vi.spyOn(escrow, "markDelivered").mockRejectedValueOnce(new Error("TW answered 500"));
+    let now = 0;
+    const clock = () => (now += 400);
+    await expect(approveForPayout(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn, livePost, { budgetMs: 500, clock })).rejects.toThrow("TW answered 500");
+    expect(await lease()).toEqual({ token: null, until: null });
   });
 });
 

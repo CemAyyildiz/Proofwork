@@ -8,6 +8,8 @@ import { enforce, limiters } from "@/lib/ratelimit";
 import { abandonCampaign, confirmDeploy, confirmFund, fundSubmitted, horizonFunderAccountReader, prepareDeploy, prepareFund } from "@/services/campaign";
 
 export const runtime = "nodejs";
+/** The most Vercel Hobby allows; see MONEY_ROUTE_MAX_DURATION_S in src/lib/duration.ts. */
+export const maxDuration = 300;
 
 /**
  * Funder-side escrow operations. `prepare` returns an unsigned XDR for the

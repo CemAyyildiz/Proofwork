@@ -1,24 +1,23 @@
 import { publicEnv } from "@/config/public-env";
-import { getEscrow } from "@/escrow";
 import { formatUsdc } from "@/lib/format";
 import { log } from "@/lib/logger";
+import { ledgerBalance, within } from "@/services/escrow-balance";
 
-/** Longest the funder page waits on the live escrow balance; Trustless Work reads have taken up to 15 s. */
+/** Longest the funder page waits on the live escrow balance. */
 export const BALANCE_TIMEOUT_MS = 10_000;
 
-/** The escrow balance read from chain, or null when the read fails or is too slow: never a database figure. */
+/**
+ * The escrow balance read from the ledger, uncached (the funder checks it
+ * right after moving money), or null when the read fails or is too slow:
+ * never a database figure. No Trustless Work request: the page does not
+ * wait in the money operations' queue.
+ */
 async function liveBalance(slug: string, contractId: string): Promise<string | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("balance read timed out")), BALANCE_TIMEOUT_MS);
-    });
-    return (await Promise.race([getEscrow().getEscrow(contractId), timeout])).balance;
+    return await within(ledgerBalance(contractId), BALANCE_TIMEOUT_MS);
   } catch (e) {
     log.warn("escrow balance read failed", { slug, err: e instanceof Error ? e.message : String(e) });
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }
 

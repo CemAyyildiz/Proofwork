@@ -8,6 +8,7 @@ import { addAmounts, isTwAmount, toStroops } from "@/escrow/amount";
 import type { EscrowMilestone, EscrowPort } from "@/escrow/port";
 import { AppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
+import { APPROVE_TIME_BUDGET_MS } from "@/lib/duration";
 import { log } from "@/lib/logger";
 import { blockedContributor, blockState, walletBlocked } from "./moderation";
 import { approveKeyParts, deliverKeyParts } from "./op-keys";
@@ -155,6 +156,27 @@ function placeOf(m: EscrowMilestone): { shortId: string; place: number } | null 
 }
 
 /**
+ * Most picks one approve request takes. Each pick is two platform-signed
+ * chain steps; ten fit in a money route's time budget with room to spare.
+ * The funder's page sends a larger selection in chunks of this size.
+ */
+export const MAX_PICKS_PER_APPROVE = 10;
+
+/** What an approve request did. `remaining` are picks it did not start before its time budget ran out: send them again. */
+export interface ApproveResult {
+  appended: number;
+  txHash: string;
+  remaining: string[];
+}
+
+/** The approve run's time budget, injectable so tests need not wait. */
+export interface ApproveRunOptions {
+  /** Past this many ms since the run started, no new pick is started. Default APPROVE_TIME_BUDGET_MS. */
+  budgetMs?: number;
+  clock?: () => number;
+}
+
+/**
  * Funder's final approval for a set of rubric-passed submissions on a legacy
  * per-post campaign: each is paid the campaign's reward. See `approvePicks`.
  */
@@ -165,8 +187,9 @@ export async function approveForPayout(
   escrow: EscrowPort,
   conn: Db = db,
   postAuthor: PostAuthorReader = xPostAuthorReader,
-): Promise<{ appended: number; txHash: string }> {
-  return approvePicks(campaignId, [...new Set(submissionIds)].map((submissionId) => ({ submissionId, place: null })), actor, escrow, conn, postAuthor);
+  run: ApproveRunOptions = {},
+): Promise<ApproveResult> {
+  return approvePicks(campaignId, [...new Set(submissionIds)].map((submissionId) => ({ submissionId, place: null })), actor, escrow, conn, postAuthor, run);
 }
 
 /**
@@ -183,11 +206,12 @@ export async function approveWinners(
   escrow: EscrowPort,
   conn: Db = db,
   postAuthor: PostAuthorReader = xPostAuthorReader,
-): Promise<{ appended: number; txHash: string }> {
+  run: ApproveRunOptions = {},
+): Promise<ApproveResult> {
   if (new Set(winners.map((w) => w.submissionId)).size !== winners.length) throw AppError.validation("a submission is given more than one place");
   const twice = winners.find((w, i) => winners.findIndex((o) => o.place === w.place) !== i);
   if (twice) throw AppError.conflict(`place ${twice.place} is given twice`);
-  return approvePicks(campaignId, winners.map((w) => ({ submissionId: w.submissionId, place: w.place })), actor, escrow, conn, postAuthor);
+  return approvePicks(campaignId, winners.map((w) => ({ submissionId: w.submissionId, place: w.place })), actor, escrow, conn, postAuthor, run);
 }
 
 /**
@@ -226,6 +250,11 @@ function heldPlaces(rows: readonly FunderSubmissionRow[], milestones: readonly E
  * refused when the funder or its contributor is blocked. A refused new pick
  * leaves every new pick out of the run: the resumed picks still finish, and
  * the refusal is thrown after them.
+ *
+ * At most MAX_PICKS_PER_APPROVE picks per call. Once the time budget is spent
+ * no further pick is started: the run returns, its lease released, with the
+ * picks it did not start as `remaining`. Their milestones are already on
+ * chain and their payouts recorded, so the next call resumes them.
  */
 async function approvePicks(
   campaignId: string,
@@ -234,7 +263,12 @@ async function approvePicks(
   escrow: EscrowPort,
   conn: Db,
   postAuthor: PostAuthorReader,
-): Promise<{ appended: number; txHash: string }> {
+  { budgetMs = APPROVE_TIME_BUDGET_MS, clock = Date.now }: ApproveRunOptions,
+): Promise<ApproveResult> {
+  const startedAt = clock();
+  if (picks.length > MAX_PICKS_PER_APPROVE) {
+    throw AppError.validation(`approve at most ${MAX_PICKS_PER_APPROVE} submissions per request; send the rest in another request`);
+  }
   await campaignForRewardAuthority(campaignId, actor.pubkey, conn);
   if (picks.length === 0) throw AppError.validation("no submissions selected");
   const unique = picks.map((p) => p.submissionId);
@@ -402,9 +436,15 @@ async function approvePicks(
 
     // Deliver and approve per submission, so one failure does not hold back the rest.
     const failures: Array<{ shortId: string; error: unknown }> = [];
+    const remaining: string[] = [];
     try {
       for (const { row, milestone: m, payoutId } of plan) {
         const s = row.submission;
+        // Out of time: start no new pick. What is left is resumed by the next request.
+        if (remaining.length > 0 || clock() - startedAt > budgetMs) {
+          remaining.push(s.id);
+          continue;
+        }
         await renew();
         try {
           if (!m.approved && m.evidence !== s.workUrl) {
@@ -460,10 +500,11 @@ async function approvePicks(
     }
     const first = failures[0];
     if (first) throw first.error;
-    log.info("payouts approved", { campaignId, count: run.length, appended: missing.length, appendTx: txHash });
+    if (remaining.length > 0) log.warn("approve run stopped at its time budget", { campaignId, done: run.length - remaining.length, remaining: remaining.length });
+    log.info("payouts approved", { campaignId, count: run.length - remaining.length, appended: missing.length, appendTx: txHash });
     // The resumed picks are finished; the new ones were left out for this.
     if (refusal) throw refusal;
-    return { appended: missing.length, txHash };
+    return { appended: missing.length, txHash, remaining };
   });
 }
 
@@ -664,11 +705,17 @@ async function assertPayoutsSettled(c: Campaign, conn: Db): Promise<void> {
 
 /**
  * A funded winner campaign's prize pool is public and fixed: it stays in
- * escrow until the deadline, when the funder can give places. Per-post
- * campaigns, and an escrow never funded, may close at any time, as before.
+ * escrow until the deadline, when the funder can give places. Until someone
+ * has submitted, nobody is owed a chance at it, so a winner campaign with no
+ * submission at all may close early and its budget come back as usual.
+ * Per-post campaigns, and an escrow never funded, may close at any time.
+ * A submission arriving while the close is prepared is refused
+ * (`closeInFlight`), and the confirm checks again.
  */
-function assertWinnerDeadline(c: Campaign): void {
-  if (c.prizes !== null && c.fundedAt !== null && !deadlinePassed(c, new Date())) throw AppError.conflict("a winner campaign closes after its deadline");
+async function assertWinnerDeadline(c: Campaign, conn: Db): Promise<void> {
+  if (c.prizes === null || c.fundedAt === null || deadlinePassed(c, new Date())) return;
+  const any = await conn.select({ id: submissions.id }).from(submissions).where(eq(submissions.campaignId, c.id)).limit(1);
+  if (any.length > 0) throw AppError.conflict("a winner campaign with submissions closes after its deadline");
 }
 
 /** A close dispute that may have reached the chain. */
@@ -686,7 +733,7 @@ export async function prepareClose(campaignId: string, actor: { pubkey: string }
   const c = await campaignOwnedBy(campaignId, actor.pubkey, conn);
   if (!c.escrowContractId) throw AppError.conflict("campaign is not funded");
   if (c.closedAt) throw AppError.conflict("campaign already closed");
-  assertWinnerDeadline(c);
+  await assertWinnerDeadline(c, conn);
   const contractId = c.escrowContractId;
   const blocker = await closeBlocker(c, conn);
   // A close already on chain must still reconcile, even if review reopened
@@ -722,7 +769,7 @@ export async function confirmClose(
   if (!c.escrowContractId) throw AppError.conflict("campaign is not funded");
   const op = await findOp(input.opId, input.campaignId, conn);
   if (op.kind !== "dispute") throw AppError.validation(`operation is a ${op.kind}, not a dispute`);
-  assertWinnerDeadline(c);
+  await assertWinnerDeadline(c, conn);
   // An approve run or a submission may have started after the close was prepared.
   const blocker = await closeBlocker(c, conn);
   if (blocker) throw AppError.conflict(blocker);

@@ -2,6 +2,8 @@ import "server-only";
 import { Asset, Keypair } from "@stellar/stellar-sdk";
 import { env } from "@/config/env";
 import { NETWORKS } from "@/config/network";
+import { db } from "@/db/client";
+import { advisoryLock, DECISION_LEDGER_LOCK } from "@/db/advisory-lock";
 import { HorizonDecisionLedger } from "@/ledger/decision-ledger";
 import { sorobanEscrowReader } from "./chain-read";
 import { horizonTxLanded } from "./horizon";
@@ -27,7 +29,13 @@ function wire(): Wiring {
   const platformAdmin = Keypair.fromSecret(env.PLATFORM_ADMIN_SECRET);
   const platformOps = Keypair.fromSecret(env.PLATFORM_OPS_SECRET);
   const networkPassphrase = NETWORKS[env.STELLAR_NETWORK].passphrase;
-  const ledger = new HorizonDecisionLedger({ horizonUrl: env.HORIZON_URL, ledgerSecret: env.DECISION_LEDGER_SECRET, networkPassphrase });
+  // Every instance signs from the one ledger account: the advisory lock keeps their sequence numbers apart.
+  const ledger = new HorizonDecisionLedger({
+    horizonUrl: env.HORIZON_URL,
+    ledgerSecret: env.DECISION_LEDGER_SECRET,
+    networkPassphrase,
+    lock: advisoryLock(db, DECISION_LEDGER_LOCK),
+  });
   const trustlessWork = new TrustlessWorkClient(env.TW_BASE_URL, env.TW_API_KEY);
   return {
     escrow: new TrustlessWorkAdapter({

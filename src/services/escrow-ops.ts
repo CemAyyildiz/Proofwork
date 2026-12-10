@@ -1,5 +1,6 @@
 import "server-only";
 import { and, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
+import { withAdvisoryLock } from "@/db/advisory-lock";
 import { db, type Db } from "@/db/client";
 import { campaigns, escrowOps, type Campaign, type EscrowOp } from "@/db/schema";
 import type { CampaignRoles, EscrowPort, Submitted } from "@/escrow/port";
@@ -254,8 +255,18 @@ function twFailure(e: unknown): { status?: unknown; body?: string } {
   };
 }
 
+/**
+ * A check that must hold when the op is claimed for sending, run with the
+ * claim under the advisory lock `lock`: no other claim under that lock can
+ * pass its check between this one's check and its claim.
+ */
+export interface ClaimGuard {
+  lock: string;
+  check: (tx: Db) => Promise<void>;
+}
+
 export async function submitOp(
-  input: { opId: string; campaignId: string; signedXdr: string; expectedKind: OpKind; verify: Verify },
+  input: { opId: string; campaignId: string; signedXdr: string; expectedKind: OpKind; verify: Verify; claimGuard?: ClaimGuard },
   escrow: EscrowPort,
   conn: Db = db,
 ): Promise<SubmitResult> {
@@ -275,11 +286,19 @@ export async function submitOp(
   if (isExpired(input.signedXdr)) throw AppError.expired();
 
   // Claim the row first so two concurrent submits cannot both reach the network.
-  const claimed = await conn
-    .update(escrowOps)
-    .set({ status: "submitted" })
-    .where(and(eq(escrowOps.id, op.id), eq(escrowOps.status, "intent")))
-    .returning({ id: escrowOps.id });
+  const claim = (c: Db) =>
+    c
+      .update(escrowOps)
+      .set({ status: "submitted" })
+      .where(and(eq(escrowOps.id, op.id), eq(escrowOps.status, "intent")))
+      .returning({ id: escrowOps.id });
+  const guard = input.claimGuard;
+  const claimed = guard
+    ? await withAdvisoryLock(conn, guard.lock, async (tx) => {
+        await guard.check(tx);
+        return claim(tx);
+      })
+    : await claim(conn);
   if (claimed.length !== 1) throw AppError.conflict("operation already in progress");
 
   const ctx = { opId: op.id, kind: op.kind };

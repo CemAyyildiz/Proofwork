@@ -1,8 +1,9 @@
 import "server-only";
 import { StrKey } from "@stellar/stellar-sdk";
-import { and, desc, eq, inArray, isNotNull, isNull, notExists } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNotNull, isNull, notExists, or } from "drizzle-orm";
 import { z } from "zod";
 import { env, type FunderLimits } from "@/config/env";
+import { funderCapsLock, withAdvisoryLock } from "@/db/advisory-lock";
 import { db, type Db } from "@/db/client";
 import { campaigns, escrowOps, type Campaign, type EscrowOp } from "@/db/schema";
 import type { SubmissionCounts } from "@/domain/campaign-status";
@@ -21,6 +22,9 @@ import { countSubmissionsByCampaign } from "./submission-counts";
 import { publicEnv } from "@/config/public-env";
 
 const CLOSE_MILESTONE_AMOUNT = "0.0000001";
+
+/** Furthest a deadline may be set from creation: a prize pool is locked in escrow until it passes. */
+export const MAX_DEADLINE_DAYS = 90;
 
 const amount = z.string().trim().refine((v) => {
   try {
@@ -44,7 +48,10 @@ export const createCampaignSchema = z
     // Rejected, not dropped: a client still sending a per-post reward is told the mode is gone.
     rewardAmount: z.never({ error: "per-post campaigns can no longer be created; set prizes by place instead" }).optional(),
     budget: amount,
-    deadlineAt: z.coerce.date().refine((d) => d.getTime() > Date.now() + 60 * 60 * 1000, "deadline must be at least one hour away"),
+    deadlineAt: z.coerce
+      .date()
+      .refine((d) => d.getTime() > Date.now() + 60 * 60 * 1000, "deadline must be at least one hour away")
+      .refine((d) => d.getTime() <= Date.now() + MAX_DEADLINE_DAYS * 86_400_000, `deadline must be at most ${MAX_DEADLINE_DAYS} days away`),
     disputeResolverPubkey: z.string().refine((v) => StrKey.isValidEd25519PublicKey(v), "invalid public key"),
     founderSealedReview: z.boolean().default(false),
   })
@@ -73,7 +80,7 @@ export function slugify(title: string): string {
   return `${base || "campaign"}-${newId("").slice(1, 7).toLowerCase()}`;
 }
 
-/** What a funder has open: campaigns whose escrow is deployed and that are not closed. */
+/** What a funder has open: campaigns whose escrow is deployed, or whose deploy is on its way to the chain, and that are not closed. */
 export interface FunderUsage {
   openCampaigns: number;
   /** Sum of their budgets, a USDC decimal string. */
@@ -81,15 +88,21 @@ export interface FunderUsage {
 }
 
 /**
- * A campaign counts from the moment its escrow is deployed until it is
- * closed. A draft without an escrow counts for nothing, so an abandoned draft
- * never blocks its funder.
+ * A campaign counts from the moment its deploy is sent (its op past `intent`)
+ * until it is closed. A draft without an escrow counts for nothing, so an
+ * abandoned draft never blocks its funder. Counting a deploy in flight is
+ * what lets two concurrent confirms see each other (`confirmDeploy`); one
+ * that failed stops counting.
  */
 export async function funderUsage(pubkey: string, conn: Db = db): Promise<FunderUsage> {
+  const deploying = conn
+    .select({ id: escrowOps.id })
+    .from(escrowOps)
+    .where(and(eq(escrowOps.campaignId, campaigns.id), eq(escrowOps.kind, "deploy"), inArray(escrowOps.status, ["submitted", "confirmed"])));
   const open = await conn
     .select({ budget: campaigns.budget })
     .from(campaigns)
-    .where(and(eq(campaigns.funderPubkey, pubkey), isNotNull(campaigns.escrowContractId), isNull(campaigns.closedAt)));
+    .where(and(eq(campaigns.funderPubkey, pubkey), isNull(campaigns.closedAt), or(isNotNull(campaigns.escrowContractId), exists(deploying))));
   return { openCampaigns: open.length, openBudget: fromStroops(open.reduce((sum, c) => sum + toStroops(c.budget), 0n)) };
 }
 
@@ -155,25 +168,30 @@ export async function createCampaign(
     throw AppError.validation("dispute resolver must be a neutral key, not the funder or a platform key");
   }
   // A new campaign is not created while a limit is reached. It starts to count only at deploy, where the caps are checked again.
-  await assertWithinLimits(actor.pubkey, input.budget, limits, conn);
-  const [row] = await conn
-    .insert(campaigns)
-    .values({
-      id: newId("cmp"),
-      slug: slugify(input.title),
-      title: input.title,
-      brief: input.brief,
-      rewardAmount: largestPrize(input.prizes),
-      prizes: input.prizes,
-      budget: input.budget,
-      deadlineAt: input.deadlineAt,
-      funderPubkey: actor.pubkey,
-      releaseSignerPubkey: input.founderSealedReview ? founder : null,
-      founderSealedReview: input.founderSealedReview,
-      disputeResolverPubkey: input.disputeResolverPubkey,
-    })
-    .returning();
-  return row as Campaign;
+  // Under the funder's caps lock, like every other check of these caps.
+  const row = await withAdvisoryLock(conn, funderCapsLock(actor.pubkey), async (tx) => {
+    await assertWithinLimits(actor.pubkey, input.budget, limits, tx);
+    const [inserted] = await tx
+      .insert(campaigns)
+      .values({
+        id: newId("cmp"),
+        slug: slugify(input.title),
+        title: input.title,
+        brief: input.brief,
+        rewardAmount: largestPrize(input.prizes),
+        prizes: input.prizes,
+        budget: input.budget,
+        deadlineAt: input.deadlineAt,
+        funderPubkey: actor.pubkey,
+        releaseSignerPubkey: input.founderSealedReview ? founder : null,
+        founderSealedReview: input.founderSealedReview,
+        disputeResolverPubkey: input.disputeResolverPubkey,
+      })
+      .returning();
+    return inserted;
+  });
+  if (!row) throw new AppError("INTERNAL", "campaign insert returned no row");
+  return row;
 }
 
 export async function listCampaignsForFunder(pubkey: string, conn: Db = db): Promise<Campaign[]> {
@@ -387,11 +405,12 @@ export async function confirmDeploy(
   const op = await findOp(input.opId, input.campaignId, conn);
   // A blocked funder sends nothing new; a deploy already sent is still read back.
   if (op.status === "intent") await assertNotBlocked(actor.pubkey, conn);
-  if (op.status === "intent" && !c.escrowContractId) {
-    assertBeforeDeadline(c);
-    await assertWithinLimits(actor.pubkey, c.budget, limits, conn);
-  }
-  const res = await submitOp({ ...input, expectedKind: "deploy", verify: deployVisible(escrow, c.slug) }, escrow, conn);
+  const fresh = op.status === "intent" && !c.escrowContractId;
+  if (fresh) assertBeforeDeadline(c);
+  // The caps check and the claim that sends the deploy run under the funder's caps lock: two
+  // concurrent confirms take turns, and the second counts the first's deploy as in flight.
+  const claimGuard = { lock: funderCapsLock(actor.pubkey), check: (tx: Db) => assertWithinLimits(actor.pubkey, c.budget, limits, tx) };
+  const res = await submitOp({ ...input, expectedKind: "deploy", verify: deployVisible(escrow, c.slug), ...(fresh ? { claimGuard } : {}) }, escrow, conn);
   const contractId = preparedContractId(res.op);
   if (!contractId) throw new AppError("ESCROW", "deploy confirmed but no contract id was recorded", { txHash: res.txHash });
   await deployConfirmed(input.campaignId, conn)(res.op);

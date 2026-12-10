@@ -10,6 +10,8 @@ import { MAX_PRIZES } from "@/domain/prizes";
 import { approveForPayout, approveWinners, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp } from "@/services/payout";
 
 export const runtime = "nodejs";
+/** The most Vercel Hobby allows; see MONEY_ROUTE_MAX_DURATION_S in src/lib/duration.ts. */
+export const maxDuration = 300;
 
 const submissionIds = z
   .array(z.string().min(1).max(64))

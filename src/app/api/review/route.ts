@@ -7,6 +7,8 @@ import { holdsRoleAnywhere } from "@/services/auth";
 import { decide, decideSchema } from "@/services/review";
 
 export const runtime = "nodejs";
+/** The most Vercel Hobby allows; see MONEY_ROUTE_MAX_DURATION_S in src/lib/duration.ts. */
+export const maxDuration = 300;
 
 export const POST = jsonRoute(decideSchema, async (input) => {
   const user = await requireUser();

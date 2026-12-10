@@ -25,7 +25,7 @@ const ALICE = { pubkey: "G_ALICE" };
 const BOB = { pubkey: "G_BOB" };
 
 /** What the next submit does: land, be refused for good, lose its answer, or lose its answer after landing. */
-type SubmitMode = "land" | "reject" | "pending" | "land-then-pending" | "land-then-reject";
+type SubmitMode = "land" | "reject" | "pending" | "land-then-pending" | "land-then-reject" | "bad-seq";
 
 /**
  * A network in memory. Every signature gets a new hash, like a new sequence
@@ -40,12 +40,25 @@ class FakeLedger implements DecisionLedger {
   gate: Promise<void> | null = null;
   mode: SubmitMode = "land";
   ttlMs = 60_000;
+  /** Every sign and submit, tagged with whether it ran inside `serialize`. */
+  readonly calls: Array<{ call: "sign" | "submit"; locked: boolean }> = [];
+  private locked = false;
+
+  async serialize<T>(fn: () => Promise<T>): Promise<T> {
+    this.locked = true;
+    try {
+      return await fn();
+    } finally {
+      this.locked = false;
+    }
+  }
 
   get records(): DecisionRecord[] {
     return [...this.landed.values()];
   }
 
   async sign(record: DecisionRecord): Promise<SignedDecision> {
+    this.calls.push({ call: "sign", locked: this.locked });
     this.signed.push(record);
     const txHash = `tx_${this.signed.length}`;
     this.envelopes.set(txHash, record);
@@ -53,6 +66,7 @@ class FakeLedger implements DecisionLedger {
   }
 
   async submit(s: SignedDecision): Promise<void> {
+    this.calls.push({ call: "submit", locked: this.locked });
     if (this.gate) await this.gate;
     this.sent.push(s.txHash);
     const mode = this.mode;
@@ -60,6 +74,7 @@ class FakeLedger implements DecisionLedger {
     const record = this.envelopes.get(s.txHash);
     if (!record) throw new DecisionRejectedError("unknown envelope");
     if (mode === "reject") throw new DecisionRejectedError('{"transaction":"tx_bad_auth"}');
+    if (mode === "bad-seq") throw new DecisionRejectedError('{"transaction":"tx_bad_seq"}', undefined, { badSeq: true });
     if (mode === "pending") throw new DecisionPendingError(new Error("504 timeout"));
     this.landed.set(s.txHash, record);
     if (mode === "land-then-pending") throw new DecisionPendingError(new Error("504 timeout"));
@@ -184,6 +199,101 @@ describe("one decision per submission reaches the chain", () => {
     expect(d.txHash).toBe("tx_1");
     expect(await intents()).toEqual([]);
     expect(ledger.records).toHaveLength(1);
+  });
+});
+
+describe("the ledger account's sequence", () => {
+  it("signs and submits inside the ledger's lock", async () => {
+    await pass();
+    expect(ledger.calls).toEqual([
+      { call: "sign", locked: true },
+      { call: "submit", locked: true },
+    ]);
+  });
+
+  it("tx_bad_seq for a transaction not on chain: signs once more from a fresh load, stores that envelope, and records it", async () => {
+    ledger.mode = "bad-seq";
+    const d = await pass();
+    expect(d.txHash).toBe("tx_2");
+    expect(ledger.sent).toEqual(["tx_1", "tx_2"]);
+    expect(canonicalJson(ledger.signed[1] as DecisionRecord)).toBe(canonicalJson(ledger.signed[0] as DecisionRecord));
+    expect(await intents()).toEqual([]);
+    expect(await status()).toBe("decided");
+  });
+
+  it("a second tx_bad_seq frees the submission: only one retry", async () => {
+    ledger.mode = "bad-seq";
+    const submit = ledger.submit.bind(ledger);
+    vi.spyOn(ledger, "submit").mockImplementation(async (s) => {
+      ledger.mode = "bad-seq";
+      return submit(s);
+    });
+    await expect(pass()).rejects.toMatchObject({ badSeq: true });
+    expect(ledger.sent).toEqual(["tx_1", "tx_2"]);
+    expect(await intents()).toEqual([]);
+    expect(await status()).toBe("pending");
+  });
+});
+
+describe("a stale intent of a reviewer who lost the role", () => {
+  const revokeAlice = () => conn.delete(roleGrants).where(eq(roleGrants.pubkey, ALICE.pubkey));
+
+  it("without an envelope: discarded, and the caller's own decision is recorded", async () => {
+    // Leaves an intent with no envelope, as a request that died before signing would.
+    await conn.insert(decisionIntents).values({
+      submissionId: "sub_1",
+      reviewerPubkey: ALICE.pubkey,
+      canonicalJson: canonicalJson({ v: 2, rubric: "v2", submission: "abc123", campaign: "camp-1", reviewer: ALICE.pubkey, outcome: "PASS", reason: "R00_PASS", signals: ALL_PASS, appealOf: null, decidedAt: new Date().toISOString() }),
+      input: { note: "", appealOf: null, secondsTotal: 5, secondsPerSignal: {}, sharedFundingCount: null },
+      createdAt: new Date(Date.now() - DECISION_IN_FLIGHT_MS - 1000),
+    });
+    await revokeAlice();
+    const d = await decide(body(SPAM, "R06_SPAM"), BOB, ledger, conn, {}, livePost);
+    expect(d).toMatchObject({ reviewerPubkey: BOB.pubkey, outcome: "FAIL" });
+    expect(ledger.records.map((r) => r.reviewer)).toEqual([BOB.pubkey]);
+    expect(await intents()).toEqual([]);
+  });
+
+  it("with an envelope that expired unseen: discarded, and the caller decides afresh", async () => {
+    ledger.mode = "pending";
+    ledger.ttlMs = -ENVELOPE_EXPIRY_MARGIN_MS - 1000;
+    await expect(pass(ALICE)).rejects.toBeInstanceOf(DecisionPendingError);
+    await ageIntent();
+    await revokeAlice();
+    ledger.ttlMs = 60_000;
+    const d = await decide(body(SPAM, "R06_SPAM"), BOB, ledger, conn, {}, livePost);
+    expect(d).toMatchObject({ reviewerPubkey: BOB.pubkey, outcome: "FAIL", txHash: "tx_2" });
+    expect(ledger.records.map((r) => r.reviewer)).toEqual([BOB.pubkey]);
+  });
+
+  it("whose transaction already landed: recorded as it landed, never a second record", async () => {
+    ledger.mode = "land-then-pending";
+    await expect(pass(ALICE)).rejects.toBeInstanceOf(DecisionPendingError);
+    await ageIntent();
+    await revokeAlice();
+    const d = await decide(body(SPAM, "R06_SPAM"), BOB, ledger, conn, {}, livePost);
+    expect(d).toMatchObject({ reviewerPubkey: ALICE.pubkey, txHash: "tx_1" });
+    expect(ledger.signed).toHaveLength(1);
+  });
+
+  it("whose envelope may still land: refused until it has expired, and kept", async () => {
+    ledger.mode = "pending";
+    await expect(pass(ALICE)).rejects.toBeInstanceOf(DecisionPendingError);
+    await ageIntent();
+    await revokeAlice();
+    await expect(decide(body(SPAM, "R06_SPAM"), BOB, ledger, conn, {}, livePost)).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(await intents()).toHaveLength(1);
+    expect(ledger.signed).toHaveLength(1);
+  });
+
+  it("a reviewer who still holds the role keeps the old behaviour: the intent is resumed", async () => {
+    ledger.mode = "pending";
+    ledger.ttlMs = -ENVELOPE_EXPIRY_MARGIN_MS - 1000;
+    await expect(pass(ALICE)).rejects.toBeInstanceOf(DecisionPendingError);
+    await ageIntent();
+    ledger.ttlMs = 60_000;
+    const d = await decide(body(SPAM, "R06_SPAM"), BOB, ledger, conn, {}, livePost);
+    expect(d).toMatchObject({ reviewerPubkey: ALICE.pubkey, outcome: "PASS" });
   });
 });
 

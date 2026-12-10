@@ -76,6 +76,9 @@ const blockRoute = await import("@/app/api/admin/block/route");
 /** Lands every record it is given. */
 class FakeLedger implements DecisionLedger {
   readonly signed: DecisionRecord[] = [];
+  async serialize<T>(fn: () => Promise<T>): Promise<T> {
+    return fn();
+  }
   async sign(record: DecisionRecord): Promise<SignedDecision> {
     this.signed.push(record);
     return { txHash: `tx_${this.signed.length}`, envelopeXdr: "env", expiresAt: new Date(Date.now() + 60_000) };

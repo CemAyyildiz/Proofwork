@@ -186,7 +186,7 @@ export function nextStep(stage: CampaignStage, c: Pick<Campaign, "deadlineAt">, 
  * to pay do not block; their money comes back with the remainder.
  */
 export type CloseBlocker =
-  /** A winner campaign before its deadline: its prize pool stays until places can be given. */
+  /** A winner campaign with submissions, before its deadline: its prize pool stays until places can be given. */
   | { kind: "deadline" }
   | { kind: "lease" }
   | { kind: "review"; count: number }
@@ -203,7 +203,8 @@ export function closeBlockers(
 ): CloseBlocker[] {
   if (!CLOSABLE.has(stage)) return [];
   const out: CloseBlocker[] = [];
-  if ((c.prizes ?? null) !== null && c.deadlineAt !== undefined && !deadlinePassed({ deadlineAt: c.deadlineAt }, now)) out.push({ kind: "deadline" });
+  // With no submission yet, a winner campaign may close before its deadline: nobody is owed a chance at the pool.
+  if ((c.prizes ?? null) !== null && c.deadlineAt !== undefined && counts.total > 0 && !deadlinePassed({ deadlineAt: c.deadlineAt }, now)) out.push({ kind: "deadline" });
   if (c.payoutLockUntil !== null && c.payoutLockUntil.getTime() > now.getTime()) out.push({ kind: "lease" });
   if (counts.inReview > 0) out.push({ kind: "review", count: counts.inReview });
   if (counts.unfinished > 0) out.push({ kind: "unfinished", count: counts.unfinished });

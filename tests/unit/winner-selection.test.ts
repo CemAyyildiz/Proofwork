@@ -162,7 +162,7 @@ describe("approveWinners", () => {
     await award([w(1, 1)]);
     await expect(award([w(1, 2)])).rejects.toMatchObject({ code: "CONFLICT", message: "s1 already holds place 1" });
     // Approving again at its own place resumes, with no second append.
-    await expect(award([w(1, 1)])).resolves.toEqual({ appended: 0, txHash: "" });
+    await expect(award([w(1, 1)])).resolves.toEqual({ appended: 0, txHash: "", remaining: [] });
   });
 
   it.each([0, 4])("refuses place %i on a 3-prize campaign as a validation error", async (place) => {
@@ -209,11 +209,29 @@ describe("approveWinners", () => {
     expect(await appends()).toHaveLength(0);
   });
 
+  it("a funded winner campaign nobody submitted to closes before its deadline; one submission arriving meanwhile stops the confirm", async () => {
+    const contractId = await funded();
+    const op = await prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn);
+    await conn.insert(submissions).values({ id: "sub_late", shortId: "late", campaignId: CAMPAIGN, contributorPubkey: "G_LATE", workUrl: "https://x.com/a/status/7", status: "rejected" });
+    await expect(confirmClose({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "a winner campaign with submissions closes after its deadline",
+    });
+    expect((await escrow.getEscrow(contractId)).milestones[0]?.disputed).toBe(false);
+
+    await conn.delete(submissions).where(eq(submissions.id, "sub_late"));
+    await expect(confirmClose({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).resolves.toMatchObject({ txHash: expect.any(String) });
+    expect((await escrow.getEscrow(contractId)).milestones[0]?.disputed).toBe(true);
+    const row = (await conn.select().from(campaigns).where(eq(campaigns.id, CAMPAIGN)))[0];
+    expect(row?.closedAt).toBeInstanceOf(Date);
+    expect(row && row.deadlineAt.getTime() > Date.now()).toBe(true);
+  });
+
   it("a winner campaign cannot close before its deadline, at prepare or at submit; a per-post one still can", async () => {
     const { contractId } = await contest(2, true);
     await expect(prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({
       code: "CONFLICT",
-      message: "a winner campaign closes after its deadline",
+      message: "a winner campaign with submissions closes after its deadline",
     });
     // A close prepared after the deadline is not sent if the deadline is somehow ahead again.
     await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 60_000) }).where(eq(campaigns.id, CAMPAIGN));
@@ -221,7 +239,7 @@ describe("approveWinners", () => {
     await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() + 86_400_000) }).where(eq(campaigns.id, CAMPAIGN));
     await expect(confirmClose({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({
       code: "CONFLICT",
-      message: "a winner campaign closes after its deadline",
+      message: "a winner campaign with submissions closes after its deadline",
     });
     expect((await escrow.getEscrow(contractId)).milestones[0]?.disputed).toBe(false);
 

@@ -3,9 +3,11 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { decisionHash, ledgerValue, type DecisionRecord } from "@/ledger/canonical";
 import {
   DECISION_FEE_STROOPS,
+  DECISION_MIN_FREE_STROOPS,
   DECISION_TX_TIMEOUT_S,
   DecisionPendingError,
   DecisionRejectedError,
+  freeXlmStroops,
   HorizonDecisionLedger,
 } from "@/ledger/decision-ledger";
 
@@ -32,11 +34,17 @@ class StubHorizon {
   lookup: (hash: string) => Promise<{ successful: boolean }> = async () => {
     throw new NotFoundError("Not Found", { status: 404 });
   };
-  private seq = 100n;
+  seq = 100n;
+  /** What Horizon reports for the account besides its sequence. */
+  xlm = "100.0000000";
+  subentries = 0;
 
   async loadAccount(id: string): Promise<Account> {
     if (this.loadAccountError) throw this.loadAccountError;
-    return new Account(id, String(this.seq));
+    return Object.assign(new Account(id, String(this.seq)), {
+      subentry_count: this.subentries,
+      balances: [{ asset_type: "native", balance: this.xlm, selling_liabilities: "0.0000000" }],
+    });
   }
 
   async submitTransaction(tx: Transaction): Promise<{ hash: string }> {
@@ -82,13 +90,16 @@ describe("the decision transaction", () => {
     expect(tx.toEnvelope().toXDR("base64")).toBe(signed.envelopeXdr);
     expect(tx.memo.type).toBe("hash");
     expect(Buffer.from(tx.memo.value as Buffer).equals(decisionHash(record))).toBe(true);
-    expect(tx.operations).toHaveLength(1);
-    const op = tx.operations[0];
+    // Set, then removed in the same transaction: the record stays in the transaction, no entry stays on the account.
+    expect(tx.operations).toHaveLength(2);
+    const [op, removal] = tx.operations;
     expect(op).toMatchObject({ type: "manageData", name: "pw:abc123" });
     const value = op?.type === "manageData" ? op.value : undefined;
     expect(value?.toString("utf8")).toBe(ledgerValue(record).toString("utf8"));
     expect(value?.toString("utf8")).toMatch(/^v2\|PASS\|R00_PASS\|[0-9a-f]{16}$/);
-    expect(tx.fee).toBe(DECISION_FEE_STROOPS);
+    expect(removal).toMatchObject({ type: "manageData", name: "pw:abc123" });
+    expect(removal?.type === "manageData" ? removal.value : "kept").toBeUndefined();
+    expect(tx.fee).toBe(String(Number(DECISION_FEE_STROOPS) * 2));
     expect(tx.source).toBe(ledger.publicKey);
     const maxTime = Number(tx.timeBounds?.maxTime);
     expect(maxTime).toBeGreaterThanOrEqual(before + DECISION_TX_TIMEOUT_S);
@@ -100,6 +111,7 @@ describe("the decision transaction", () => {
     const signed = await ledger.sign({ ...record, appealOf: "ab".repeat(32), outcome: "FAIL", reason: "R06_SPAM", signals: { ...ALL_PASS, not_spam: false, task_done: false, content_original: false } });
     const tx = TransactionBuilder.fromXDR(signed.envelopeXdr, Networks.TESTNET) as Transaction;
     expect(tx.operations[0]).toMatchObject({ type: "manageData", name: "pw:abc123:a1" });
+    expect(tx.operations[1]).toMatchObject({ type: "manageData", name: "pw:abc123:a1" });
   });
 
   it("signing sends nothing, and the same envelope is what gets sent", async () => {
@@ -108,6 +120,68 @@ describe("the decision transaction", () => {
     await ledger.submit(signed);
     await ledger.submit(signed);
     expect(horizon.submitted.map((t) => t.hash().toString("hex"))).toEqual([signed.txHash, signed.txHash]);
+  });
+});
+
+describe("the ledger account's free XLM", () => {
+  it("is the balance less (2 + subentries + sponsoring − sponsored) reserves and selling liabilities", () => {
+    const balances = [{ asset_type: "native", balance: "10.0000000", selling_liabilities: "1.0000000" }];
+    expect(freeXlmStroops({ subentry_count: 3, num_sponsoring: 1, num_sponsored: 2, balances })).toBe(10n * 10_000_000n - 10_000_000n - 4n * 5_000_000n);
+    expect(freeXlmStroops({ balances })).toBeNull();
+  });
+
+  it("below one reserve plus the fee, the decision is refused before anything is signed or sent", async () => {
+    // 2 base reserves locked by an account with no subentries; 0.5 XLM free is short by the fee.
+    horizon.xlm = "1.5000000";
+    await expect(ledger.sign(record)).rejects.toMatchObject({ code: "LEDGER", message: expect.stringContaining("top it up") });
+    expect(horizon.submitted).toEqual([]);
+    horizon.xlm = "1.5200000";
+    await expect(ledger.sign(record)).resolves.toMatchObject({ txHash: expect.any(String) });
+    expect(DECISION_MIN_FREE_STROOPS).toBe(5_020_000n);
+  });
+
+  it("an account already at many old entries pays their reserves first", async () => {
+    horizon.xlm = "100.0000000";
+    horizon.subentries = 197; // 199 reserves = 99.5 XLM locked, 0.5 XLM free: short by the fee
+    await expect(ledger.sign(record)).rejects.toMatchObject({ code: "LEDGER" });
+  });
+});
+
+describe("serializing sign and submit", () => {
+  it("runs the work inside the lock it was given, one call at a time", async () => {
+    const order: string[] = [];
+    const locked = new HorizonDecisionLedger({
+      horizonUrl: "https://horizon.invalid",
+      ledgerSecret: secret,
+      networkPassphrase: Networks.TESTNET,
+      server: horizon as unknown as Horizon.Server,
+      lock: async (fn) => {
+        order.push("lock");
+        try {
+          return await fn();
+        } finally {
+          order.push("unlock");
+        }
+      },
+    });
+    await locked.commit(record);
+    expect(order).toEqual(["lock", "unlock"]);
+    expect(horizon.submitted).toHaveLength(1);
+  });
+
+  it("without a lock given, two commits in this process never overlap", async () => {
+    let inside = 0;
+    let most = 0;
+    const submit = horizon.submitTransaction.bind(horizon);
+    horizon.submitTransaction = async (tx: Transaction) => {
+      inside++;
+      most = Math.max(most, inside);
+      await new Promise((r) => setTimeout(r, 5));
+      inside--;
+      return submit(tx);
+    };
+    await Promise.all([ledger.commit(record), ledger.commit({ ...record, submission: "def456" })]);
+    expect(most).toBe(1);
   });
 });
 
@@ -133,6 +207,14 @@ describe("classifying a failed submission", () => {
     const signed = await ledger.sign(record);
     horizon.submitError = error;
     await expect(ledger.submit(signed)).rejects.toBeInstanceOf(DecisionRejectedError);
+  });
+
+  it("marks tx_bad_seq, and only it, as a sequence refusal", async () => {
+    const signed = await ledger.sign(record);
+    horizon.submitError = httpError(400, rejectedBody("tx_bad_seq"));
+    await expect(ledger.submit(signed)).rejects.toMatchObject({ badSeq: true });
+    horizon.submitError = httpError(400, rejectedBody("tx_bad_auth"));
+    await expect(ledger.submit(signed)).rejects.toMatchObject({ badSeq: false });
   });
 
   it.each([

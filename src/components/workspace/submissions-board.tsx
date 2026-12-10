@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createContext, useContext, useId, useState, type ReactNode } from "react";
+import { APPROVE_CHUNK, approveInChunks, ApproveStopped, type ApproveChunkResult } from "@/components/approve-flow";
 import { X_CHECK_FAILED } from "@/components/review-state";
 import { describeRelease, releaseSelected, type PreparedRelease, type ReleasedPayout, type ReleaseResult } from "@/components/release-flow";
 import { Button } from "@/components/ui/button";
@@ -376,22 +377,27 @@ export function SubmissionsBoard({
   }
 
   // The approved rows stay selected and the board moves to the signature filter, so the next click releases them.
+  // The server takes APPROVE_CHUNK picks per request and may stop early on its time budget; the rest go in the next request.
   async function approve() {
-    const ids = toApprove.map((r) => r.submissionId);
+    const picks = toApprove.map((r) => ({ submissionId: r.submissionId, place: placeOf(r) }));
     reset();
     setBusy("approve");
     try {
-      if (winners) {
-        await payoutsCall(campaignId, { action: "approve", winners: toApprove.map((r) => ({ submissionId: r.submissionId, place: placeOf(r) })) });
-        setPlaces(new Map());
-      } else {
-        await payoutsCall(campaignId, { action: "approve", submissionIds: ids });
-      }
-      setNotice({ tone: "pass", text: `${plural(ids.length, winners ? "prize" : "payout", winners ? "prizes" : "payouts")} approved on chain; no money moved. Release to pay.` });
+      await approveInChunks({
+        picks,
+        idOf: (p) => p.submissionId,
+        send: (chunk) =>
+          payoutsCall<ApproveChunkResult>(campaignId, winners ? { action: "approve", winners: chunk } : { action: "approve", submissionIds: chunk.map((p) => p.submissionId) }),
+        onProgress: (done, total) => setProgress(total > APPROVE_CHUNK ? `Adding milestones · ${done} of ${total}…` : null),
+      });
+      if (winners) setPlaces(new Map());
+      setNotice({ tone: "pass", text: `${plural(picks.length, winners ? "prize" : "payout", winners ? "prizes" : "payouts")} approved on chain; no money moved. Release to pay.` });
       setTab("signature");
     } catch (e) {
-      setNotice({ tone: "fail", text: approveError(e instanceof Error ? e.message : "approve failed") });
+      const done = e instanceof ApproveStopped && e.done > 0 ? `${e.done} of ${e.total} approved. ` : "";
+      setNotice({ tone: "fail", text: `${done}${approveError(e instanceof Error ? e.message : "approve failed")}` });
     } finally {
+      setProgress(null);
       setBusy(null);
       router.refresh();
     }
@@ -548,7 +554,7 @@ export function SubmissionsBoard({
               className="flex-1 sm:flex-none"
               disabled={busy !== null || toApprove.length === 0 || overBy > 0}
               busy={busy === "approve"}
-              busyLabel="Adding milestones…"
+              busyLabel={progress ?? "Adding milestones…"}
               onClick={() => void approve()}
             >
               {winners ? `Approve ${plural(toApprove.length, "winner", "winners")}` : `Approve ${toApprove.length} for payout`}

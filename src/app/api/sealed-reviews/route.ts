@@ -17,6 +17,8 @@ import {
 } from "@/services/sealed-review";
 
 export const runtime = "nodejs";
+/** The most Vercel Hobby allows; see MONEY_ROUTE_MAX_DURATION_S in src/lib/duration.ts. */
+export const maxDuration = 300;
 
 function enabled(): void {
   if (!sealedDualReviewEnabled()) throw AppError.notFound("sealed dual review");

@@ -305,6 +305,9 @@ export async function decide(
   if (isAppeal && !prior) throw AppError.conflict("appealed submission has no prior decision");
   if (!isAppeal && prior) throw AppError.conflict("submission already decided");
 
+  // An abandoned intent of a reviewer who lost the role is not finished in their name.
+  await dropRevokedIntent(row.s.id, row.c, actor.pubkey, ledger, conn);
+
   // A PASS can lead to a payout, so X is asked again whether the post still
   // exists. A FAIL needs no X call. An X error refuses the PASS and changes nothing.
   // A held intent is a commit that may already be on chain: resuming it is never blocked.
@@ -433,40 +436,106 @@ async function commitIntent(intent: DecisionIntent, record: DecisionRecord, ledg
     }
   }
 
-  if (!signed) {
-    try {
-      signed = await ledger.sign(record);
-    } catch (e) {
-      // Nothing was sent: free the submission for another attempt.
-      await free("signing failed");
-      throw e;
+  // Sign and send under the ledger account's lock, so no other decision takes the same sequence number.
+  return ledger.serialize(async () => {
+    let current = signed;
+    for (let attempt = 0; ; attempt++) {
+      if (!current) current = await signAndStore(intent, record, ledger, conn, free);
+      try {
+        await ledger.submit(current);
+        return current.txHash;
+      } catch (e) {
+        if (!(e instanceof DecisionRejectedError)) {
+          // Lost answer: the envelope may still be applied. Keep the intent; a later call looks the hash up.
+          throw e instanceof DecisionPendingError ? e : new DecisionPendingError(e);
+        }
+        // A resent envelope that already landed is refused (tx_bad_seq): check the hash before freeing anything.
+        let landed;
+        try {
+          landed = await ledger.status(current.txHash);
+        } catch (lookup) {
+          throw lookup instanceof DecisionPendingError ? lookup : new DecisionPendingError(lookup);
+        }
+        if (landed === "success") return current.txHash;
+        // Not on chain and refused for its sequence number: once, sign again from a fresh account load.
+        if (e.badSeq && attempt === 0) {
+          log.warn("decision refused as tx_bad_seq; signing again with a fresh sequence", { submissionId: intent.submissionId, txHash: current.txHash });
+          current = null;
+          continue;
+        }
+        await free("network rejected the transaction");
+        throw e;
+      }
     }
-    const stored = await conn
-      .update(decisionIntents)
-      .set({ txHash: signed.txHash, envelopeXdr: signed.envelopeXdr, envelopeExpiresAt: signed.expiresAt })
-      .where(heldBy(intent))
-      .returning({ submissionId: decisionIntents.submissionId });
-    if (stored.length !== 1) throw AppError.conflict("another request took this decision over; reload to see it");
-  }
+  });
+}
 
+/**
+ * Signs the record and stores the envelope and its hash on the intent before
+ * anything is sent. A signing failure frees the intent: nothing went out.
+ */
+async function signAndStore(
+  intent: DecisionIntent,
+  record: DecisionRecord,
+  ledger: DecisionLedger,
+  conn: Db,
+  free: (why: string) => Promise<unknown>,
+): Promise<SignedDecision> {
+  let signed: SignedDecision;
   try {
-    await ledger.submit(signed);
-    return signed.txHash;
+    signed = await ledger.sign(record);
   } catch (e) {
-    if (!(e instanceof DecisionRejectedError)) {
-      // Lost answer: the envelope may still be applied. Keep the intent; a later call looks the hash up.
-      throw e instanceof DecisionPendingError ? e : new DecisionPendingError(e);
-    }
-    // A resent envelope that already landed is refused (tx_bad_seq): check the hash before freeing anything.
-    let landed;
-    try {
-      landed = await ledger.status(signed.txHash);
-    } catch (lookup) {
-      throw lookup instanceof DecisionPendingError ? lookup : new DecisionPendingError(lookup);
-    }
-    if (landed === "success") return signed.txHash;
-    await free("network rejected the transaction");
+    // Nothing was sent: free the submission for another attempt.
+    await free("signing failed");
     throw e;
+  }
+  const stored = await conn
+    .update(decisionIntents)
+    .set({ txHash: signed.txHash, envelopeXdr: signed.envelopeXdr, envelopeExpiresAt: signed.expiresAt })
+    .where(heldBy(intent))
+    .returning({ submissionId: decisionIntents.submissionId });
+  if (stored.length !== 1) throw AppError.conflict("another request took this decision over; reload to see it");
+  return signed;
+}
+
+/**
+ * Whether `pubkey` may still record a decision on this campaign: the reviewer
+ * role for it (or globally) on an ordinary campaign, the release signer on a
+ * founder-sealed one.
+ */
+async function mayStillDecide(pubkey: string, c: typeof campaigns.$inferSelect, conn: Db): Promise<boolean> {
+  if (c.founderSealedReview) return c.releaseSignerPubkey !== null && pubkey === c.releaseSignerPubkey;
+  return (await rolesFor(pubkey, c.id, conn)).has("reviewer");
+}
+
+/**
+ * An intent left behind (older than DECISION_IN_FLIGHT_MS) by another
+ * reviewer who no longer holds the role for this campaign is not resumed in
+ * their name: it is removed, and the caller decides afresh with its own
+ * input. Only when nothing of it can be on chain:
+ *   - no envelope stored, or its transaction failed on chain, or it expired
+ *     unseen: removed;
+ *   - its transaction landed: kept, and resumed as usual: the chain already
+ *     holds that decision, signed while the reviewer held the role;
+ *   - still possibly in flight: refused, try again once it has expired.
+ * The removal is fenced on the intent's `createdAt`, so an intent another
+ * request took over meanwhile is left to it.
+ */
+async function dropRevokedIntent(submissionId: string, c: typeof campaigns.$inferSelect, actorPubkey: string, ledger: DecisionLedger, conn: Db): Promise<void> {
+  const intent = (await conn.select().from(decisionIntents).where(eq(decisionIntents.submissionId, submissionId)).limit(1))[0];
+  if (!intent || intent.reviewerPubkey === actorPubkey) return;
+  if (Date.now() - intent.createdAt.getTime() <= DECISION_IN_FLIGHT_MS) return;
+  if (await mayStillDecide(intent.reviewerPubkey, c, conn)) return;
+
+  if (intent.txHash) {
+    const landed = await ledger.status(intent.txHash);
+    if (landed === "success") return;
+    const expired = intent.envelopeExpiresAt !== null && Date.now() > intent.envelopeExpiresAt.getTime() + ENVELOPE_EXPIRY_MARGIN_MS;
+    if (landed === "not_found" && !expired) throw AppError.conflict("a decision for this submission is being recorded; try again in a moment");
+  }
+  const removed = await conn.delete(decisionIntents).where(heldBy(intent)).returning({ submissionId: decisionIntents.submissionId });
+  if (removed.length === 1) {
+    log.warn("discarded an abandoned decision of a reviewer who lost the role", { submissionId, reviewer: intent.reviewerPubkey, txHash: intent.txHash });
   }
 }
 

@@ -9,6 +9,8 @@ import {
   type Transaction,
 } from "@stellar/stellar-sdk";
 import { z } from "zod";
+import { oneAtATime, type Serialize } from "@/db/advisory-lock";
+import { fromStroops, toStroops } from "@/escrow/amount";
 import { AppError } from "@/lib/errors";
 import { log } from "@/lib/logger";
 import { canonicalJson, decisionHash, ledgerKey, ledgerValue, type DecisionRecord } from "./canonical";
@@ -17,10 +19,20 @@ import { canonicalJson, decisionHash, ledgerKey, ledgerValue, type DecisionRecor
  * Writes one classic Stellar transaction per decision from the decision
  * ledger account (AD-5):
  *   - manage_data  key = pw:<shortId>[:a1]   value = "v2|PASS|R00_PASS|<hash8>" (v1 for records scored under rubric v1)
+ *   - manage_data  the same key, no value: the entry is removed again
  *   - memo_hash    = sha256(canonical decision JSON)
  *
  * The transaction hash is the decision's on-chain reference. The memo lets
- * anyone verify the stored record was not altered after the fact.
+ * anyone verify the stored record was not altered after the fact; /verify
+ * checks the memo, and the key and value stay readable in the transaction's
+ * operations. Removing the entry in the same transaction keeps the account
+ * from gaining a subentry per decision: each one locks a base reserve, and an
+ * account holds at most 1000. Records written before this, whose entry stays
+ * on the account, verify exactly as before, by their memo.
+ *
+ * Two decisions must not be signed from the same sequence number, so sign and
+ * submit run inside `serialize`: across server instances, the Postgres
+ * advisory lock `decision-ledger` (`advisoryLock`, wired in src/escrow/index.ts).
  *
  * Signing and submitting are separate steps so the caller can store the
  * signed envelope and its hash before anything reaches the network. A
@@ -43,7 +55,12 @@ export interface SignedDecision {
 export type DecisionTxStatus = "success" | "failed" | "not_found";
 
 export interface DecisionLedger {
-  /** Builds and signs the record's transaction. Nothing is sent. */
+  /**
+   * Runs `fn` holding the ledger account's lock: no other decision is signed
+   * or sent meanwhile, so `fn` can sign and submit without a sequence race.
+   */
+  serialize<T>(fn: () => Promise<T>): Promise<T>;
+  /** Builds and signs the record's transaction. Nothing is sent. Refuses (LEDGER) when the account cannot pay for it. */
   sign(record: DecisionRecord): Promise<SignedDecision>;
   /**
    * Sends a signed envelope. Resolves once it is in a ledger. Throws
@@ -57,8 +74,11 @@ export interface DecisionLedger {
 
 /** The network refused the transaction; it is not on chain and will not be. */
 export class DecisionRejectedError extends AppError {
-  constructor(detail: string, cause?: unknown) {
+  /** Refused as tx_bad_seq: its sequence number was used by another transaction; a fresh account load fixes that. */
+  readonly badSeq: boolean;
+  constructor(detail: string, cause?: unknown, opts: { badSeq?: boolean } = {}) {
     super("LEDGER", `decision commit rejected: ${detail}`, undefined, { cause });
+    this.badSeq = opts.badSeq ?? false;
   }
 }
 
@@ -74,15 +94,53 @@ export class DecisionPendingError extends AppError {
 }
 
 /**
- * Maximum fee bid per decision transaction, in stroops (0.001 XLM). A
- * classic fee is a ceiling, not a price: outside surge pricing the network
- * charges its minimum (100 stroops per operation) whatever the bid. A fixed
- * bid of 100x the minimum keeps decisions landing through moderate surges
- * without an extra fee lookup per decision, and bounds the worst case at
- * 0.001 XLM. A bid of BASE_FEE would be dropped in any surge, leaving the
- * decision waiting on a retry.
+ * Maximum fee bid per operation of a decision transaction, in stroops (0.001
+ * XLM; the transaction has two). A classic fee is a ceiling, not a price:
+ * outside surge pricing the network charges its minimum (100 stroops per
+ * operation) whatever the bid. A fixed bid of 100x the minimum keeps
+ * decisions landing through moderate surges without an extra fee lookup per
+ * decision, and bounds the worst case at 0.002 XLM. A bid of BASE_FEE would
+ * be dropped in any surge, leaving the decision waiting on a retry.
  */
 export const DECISION_FEE_STROOPS = "10000";
+
+/** Operations in a decision transaction: set the entry, remove it. */
+const DECISION_OPS = 2;
+
+/** One base reserve (0.5 XLM), in stroops. */
+const BASE_RESERVE_STROOPS = 5_000_000n;
+
+/**
+ * Free XLM a decision needs on the ledger account, in stroops: the reserve its
+ * data entry holds while the transaction applies, and the largest fee it can
+ * be charged. Below this the network would refuse it (op_low_reserve,
+ * tx_insufficient_balance), so `sign` refuses first with a LEDGER error.
+ */
+export const DECISION_MIN_FREE_STROOPS = BASE_RESERVE_STROOPS + BigInt(DECISION_FEE_STROOPS) * BigInt(DECISION_OPS);
+
+const horizonAmount = z.string().regex(/^\d+(\.\d{1,7})?$/);
+const ledgerAccountSchema = z.object({
+  subentry_count: z.number().int().nonnegative(),
+  num_sponsoring: z.number().int().nonnegative().optional(),
+  num_sponsored: z.number().int().nonnegative().optional(),
+  balances: z.array(z.object({ asset_type: z.string(), balance: horizonAmount, selling_liabilities: horizonAmount.optional() })),
+});
+
+/**
+ * XLM the account can spend, in stroops: its balance less the minimum balance
+ * ((2 + subentries + sponsoring − sponsored) base reserves) and what open
+ * offers hold. Null when the Horizon body is not an account it can read.
+ */
+export function freeXlmStroops(account: unknown): bigint | null {
+  const parsed = ledgerAccountSchema.safeParse(account);
+  if (!parsed.success) return null;
+  const a = parsed.data;
+  const native = a.balances.find((b) => b.asset_type === "native");
+  if (!native) return null;
+  const entries = 2n + BigInt(a.subentry_count) + BigInt(a.num_sponsoring ?? 0) - BigInt(a.num_sponsored ?? 0);
+  return toStroops(native.balance) - toStroops(native.selling_liabilities ?? "0") - entries * BASE_RESERVE_STROOPS;
+}
+
 
 /** Seconds a signed decision transaction stays valid. */
 export const DECISION_TX_TIMEOUT_S = 60;
@@ -91,11 +149,24 @@ export class HorizonDecisionLedger implements DecisionLedger {
   private readonly server: Horizon.Server;
   private readonly signer: Keypair;
   private readonly passphrase: string;
+  private readonly lock: Serialize;
 
-  constructor(opts: { horizonUrl: string; ledgerSecret: string; networkPassphrase: string; server?: Horizon.Server }) {
+  constructor(opts: {
+    horizonUrl: string;
+    ledgerSecret: string;
+    networkPassphrase: string;
+    server?: Horizon.Server;
+    /** Held around each sign and submit; the app passes the Postgres advisory lock. Default: one at a time in this process. */
+    lock?: Serialize;
+  }) {
     this.server = opts.server ?? new Horizon.Server(opts.horizonUrl);
     this.signer = Keypair.fromSecret(opts.ledgerSecret);
     this.passphrase = opts.networkPassphrase;
+    this.lock = opts.lock ?? oneAtATime();
+  }
+
+  serialize<T>(fn: () => Promise<T>): Promise<T> {
+    return this.lock(fn);
   }
 
   get publicKey(): string {
@@ -113,9 +184,21 @@ export class HorizonDecisionLedger implements DecisionLedger {
       }
       throw new AppError("LEDGER", `could not load the decision ledger account: ${horizonDetail(cause)}`, { account: this.publicKey }, { cause });
     }
+    const free = freeXlmStroops(account);
+    if (free === null) throw new AppError("LEDGER", "could not read the decision ledger account's XLM balance", { account: this.publicKey });
+    if (free < DECISION_MIN_FREE_STROOPS) {
+      log.error("decision ledger account low on XLM", { account: this.publicKey, freeXlm: fromStroops(free > 0n ? free : 0n) });
+      throw new AppError(
+        "LEDGER",
+        `the decision ledger account has ${fromStroops(free > 0n ? free : 0n)} XLM free, less than the ${fromStroops(DECISION_MIN_FREE_STROOPS)} XLM a decision needs; the operator must top it up`,
+        { account: this.publicKey },
+      );
+    }
 
+    // Set, then remove: the record lives in the transaction, not as a lasting entry on the account.
     const tx = new TransactionBuilder(account, { fee: DECISION_FEE_STROOPS, networkPassphrase: this.passphrase })
       .addOperation(Operation.manageData({ name: key, value: ledgerValue(record) }))
+      .addOperation(Operation.manageData({ name: key, value: null }))
       .addMemo(Memo.hash(decisionHash(record)))
       .setTimeout(DECISION_TX_TIMEOUT_S)
       .build();
@@ -129,7 +212,7 @@ export class HorizonDecisionLedger implements DecisionLedger {
       await this.server.submitTransaction(tx, { skipMemoRequiredCheck: true });
       log.info("decision committed", { txHash: signed.txHash });
     } catch (cause) {
-      if (isDefinitiveRejection(cause)) throw new DecisionRejectedError(horizonDetail(cause), cause);
+      if (isDefinitiveRejection(cause)) throw new DecisionRejectedError(horizonDetail(cause), cause, { badSeq: transactionCode(cause) === "tx_bad_seq" });
       log.warn("decision submission outcome unknown", { txHash: signed.txHash, err: horizonDetail(cause) });
       throw new DecisionPendingError(cause);
     }
@@ -147,8 +230,11 @@ export class HorizonDecisionLedger implements DecisionLedger {
 
   /** Signs and submits in one step. For scripts only: the app stores the envelope in between (services/review.ts). */
   async commit(record: DecisionRecord): Promise<{ txHash: string; ledgerKey: string; decisionHash: string; canonicalJson: string }> {
-    const signed = await this.sign(record);
-    await this.submit(signed);
+    const signed = await this.serialize(async () => {
+      const s = await this.sign(record);
+      await this.submit(s);
+      return s;
+    });
     return {
       txHash: signed.txHash,
       ledgerKey: ledgerKey(record.submission, record.appealOf !== null),
@@ -177,7 +263,7 @@ const rejectionBody = z.object({
   extras: z.object({ result_codes: z.object({ transaction: z.string() }).loose() }),
 });
 
-function resultCodes(e: unknown): unknown {
+function resultCodes(e: unknown): { transaction: string } | null {
   if (typeof e !== "object" || e === null || !("response" in e)) return null;
   const res: unknown = e.response;
   const nested: unknown = typeof res === "object" && res !== null && "data" in res ? res.data : undefined;
@@ -186,6 +272,11 @@ function resultCodes(e: unknown): unknown {
     if (parsed.success) return parsed.data.extras.result_codes;
   }
   return null;
+}
+
+/** The transaction result code of a refusal (`tx_bad_seq`, ...), or null. */
+function transactionCode(e: unknown): string | null {
+  return resultCodes(e)?.transaction ?? null;
 }
 
 /**
@@ -214,6 +305,11 @@ function horizonDetail(e: unknown): string {
 export class FakeDecisionLedger implements DecisionLedger {
   readonly commits: Array<{ txHash: string; record: DecisionRecord }> = [];
   private readonly signed = new Map<string, DecisionRecord>();
+  private readonly lock = oneAtATime();
+
+  serialize<T>(fn: () => Promise<T>): Promise<T> {
+    return this.lock(fn);
+  }
 
   async sign(record: DecisionRecord): Promise<SignedDecision> {
     const txHash = `fake_${decisionHash(record).toString("hex").slice(0, 16)}`;
