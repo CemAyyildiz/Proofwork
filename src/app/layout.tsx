@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Anybody, Geist, Geist_Mono, Instrument_Serif } from "next/font/google";
+import { headers } from "next/headers";
 import Script from "next/script";
 import "./globals.css";
 
@@ -26,13 +27,16 @@ export const metadata: Metadata = {
   twitter: { card: "summary_large_image", site: "@proofworkapp" },
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  // The per-request CSP nonce from src/proxy.ts. Reading a header also renders every page
+  // per request: a page built ahead of time would carry no nonce and its scripts would not run.
+  const nonce = (await headers()).get("x-nonce") ?? undefined;
   return (
     <html lang="en" className={`${geist.variable} ${geistMono.variable} ${instrument.variable} ${anybody.variable}`}>
       <body className="min-h-screen bg-canvas font-sans text-text antialiased">
         {children}
         {/* Vercel Web Analytics, served same-origin by Vercel; cookieless page views only. Absent outside Vercel. */}
-        {process.env.VERCEL ? <Script src="/_vercel/insights/script.js" strategy="afterInteractive" /> : null}
+        {process.env.VERCEL ? <Script src="/_vercel/insights/script.js" strategy="afterInteractive" nonce={nonce} /> : null}
       </body>
     </html>
   );
