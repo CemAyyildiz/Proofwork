@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
-import { campaigns, decisions, funderRequests, payouts, submissions } from "@/db/schema";
+import { accounts, campaigns, decisions, funderRequests, payouts, submissions, xAccounts } from "@/db/schema";
 import { campaignFacts, campaignPayouts, latestDecisionId, publicDirectory, publicTotals, recentPayouts } from "@/services/public-directory";
 import { makeTestDb } from "./db";
 
@@ -121,7 +121,34 @@ describe("publicTotals", () => {
     await addPayout("p2", s2, "approved", null, "100");
     await addPayout("p3", s3, "failed", null, "100");
 
-    expect(await publicTotals(conn)).toEqual({ paidAmount: "7.5000000", payouts: 1, decisions: 2, campaigns: 1 });
+    expect(await publicTotals(conn)).toEqual({ paidAmount: "7.5000000", payouts: 1, decisions: 2, campaigns: 1, registered: 0, xVerified: 0, paidContributors: 1 });
+  });
+
+  it("counts accounts, X links and paid contributors, and no wallet address leaves", async () => {
+    expect(await publicTotals(conn)).toMatchObject({ registered: 0, xVerified: 0, paidContributors: 0 });
+    const at = new Date();
+    await conn.insert(accounts).values(["G_A1", "G_A2", "G_A3"].map((pubkey) => ({ pubkey, firstSeenAt: at, lastSeenAt: at })));
+    await conn.insert(xAccounts).values([{ pubkey: "G_A1", xUserId: "1" }, { pubkey: "G_A2", xUserId: "2" }]);
+    await addCampaign("c_a", FUNDER);
+    await addCampaign("c_b", FUNDER);
+    await addCampaign("c_test", FUNDER, { unlistedAt: at });
+    // One contributor paid twice, once per campaign: counted once.
+    await conn.insert(submissions).values([
+      { id: "s_a", shortId: "sa", campaignId: "c_a", contributorPubkey: "G_PAID", workUrl: "https://x.com/u/status/101", status: "paid" },
+      { id: "s_b", shortId: "sb", campaignId: "c_b", contributorPubkey: "G_PAID", workUrl: "https://x.com/u/status/102", status: "paid" },
+      { id: "s_test", shortId: "st", campaignId: "c_test", contributorPubkey: "G_TEST_ONLY", workUrl: "https://x.com/u/status/103", status: "paid" },
+      { id: "s_nohash", shortId: "sn", campaignId: "c_a", contributorPubkey: "G_NO_HASH", workUrl: "https://x.com/u/status/104", status: "paid" },
+      { id: "s_approved", shortId: "sp", campaignId: "c_a", contributorPubkey: "G_APPROVED", workUrl: "https://x.com/u/status/105", status: "decided" },
+    ]);
+    await addPayout("p_a", "s_a", "released", HASH);
+    await addPayout("p_b", "s_b", "released", HASH);
+    await addPayout("p_test", "s_test", "released", HASH);
+    await addPayout("p_nohash", "s_nohash", "released", null);
+    await addPayout("p_approved", "s_approved", "approved", null);
+
+    const totals = await publicTotals(conn);
+    expect(totals).toMatchObject({ registered: 3, xVerified: 2, paidContributors: 1 });
+    expect(JSON.stringify(totals)).not.toMatch(/G_/);
   });
 });
 
@@ -140,7 +167,7 @@ describe("an unlisted campaign", () => {
 
     expect((await publicDirectory(conn)).map((r) => r.id)).toEqual(["c_live"]);
     expect((await recentPayouts(10, conn)).map((p) => p.campaignSlug)).toEqual(["slug-c_live"]);
-    expect(await publicTotals(conn)).toEqual({ paidAmount: "10.0000000", payouts: 1, decisions: 1, campaigns: 1 });
+    expect(await publicTotals(conn)).toEqual({ paidAmount: "10.0000000", payouts: 1, decisions: 1, campaigns: 1, registered: 0, xVerified: 0, paidContributors: 1 });
     expect(await latestDecisionId(conn)).toBe("d_live");
   });
 });

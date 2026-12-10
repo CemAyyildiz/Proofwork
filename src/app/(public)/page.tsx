@@ -35,7 +35,17 @@ export default async function HomePage() {
   const data: HomeData = {
     network: publicEnv.networkName,
     latestDecision: decision ? `/verify/${encodeURIComponent(decision)}` : null,
-    totals: totals ? { paid: amount(totals.paidAmount), payouts: totals.payouts, decisions: totals.decisions, campaigns: totals.campaigns } : null,
+    totals: totals
+      ? {
+          paid: amount(totals.paidAmount),
+          payouts: totals.payouts,
+          decisions: totals.decisions,
+          campaigns: totals.campaigns,
+          registered: totals.registered,
+          xVerified: totals.xVerified,
+          paidContributors: totals.paidContributors,
+        }
+      : null,
     payouts: paid.map((p) => ({
       amount: amount(p.amount),
       campaign: p.campaignTitle,

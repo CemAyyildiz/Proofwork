@@ -84,8 +84,8 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
                 ))}
               </h1>
             </div>
-            <dl className="grid min-w-[16rem] grid-cols-2 gap-x-8 gap-y-5 pb-3">
-              <div className="col-span-2 flex flex-col-reverse">
+            <dl className="grid min-w-[16rem] grid-cols-2 gap-x-8 gap-y-5 pb-3 sm:grid-cols-3">
+              <div className="col-span-2 flex flex-col-reverse sm:col-span-3">
                 <dt className="mt-2 font-mono text-[11px] uppercase tracking-[0.18em] text-white/55">USDC released</dt>
                 <dd className={`text-[clamp(3.5rem,7vw,5.5rem)] leading-[0.82] text-accent ${FONT}`} style={{ fontVariationSettings: axes(62, 900) }}>
                   <RollingTotal value={amount(totals.paidAmount)} />
@@ -93,6 +93,9 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
               </div>
               <Stat label="Payouts" value={totals.payouts} />
               <Stat label="Decisions on-chain" value={totals.decisions} />
+              <Stat label="Contributors paid" value={totals.paidContributors} />
+              <Stat label="Wallets registered" value={totals.registered} />
+              <Stat label="X accounts verified" value={totals.xVerified} />
             </dl>
           </div>
           {notice ? (

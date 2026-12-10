@@ -30,7 +30,7 @@ export interface HomeData {
   /** The proof page of the newest decision on this network, or null before the first one. */
   latestDecision: string | null;
   /** Null when the totals could not be read: the ledger is left out rather than showing zeros. */
-  totals: { paid: string; payouts: number; decisions: number; campaigns: number } | null;
+  totals: { paid: string; payouts: number; decisions: number; campaigns: number; registered: number; xVerified: number; paidContributors: number } | null;
   payouts: HomePayout[];
   bounties: BountyCardData[];
   /** The hero and closing action, by role: campaigns for a funder, the queue for a reviewer, the bounty list otherwise. */
@@ -579,12 +579,15 @@ function Ledger({ data, totals }: { data: HomeData; totals: NonNullable<HomeData
             USDC
           </span>
         </p>
-        <dl className="mt-8 grid max-w-3xl grid-cols-3 gap-4 border-t-2 border-black pt-5">
+        <dl className="mt-8 grid max-w-3xl grid-cols-2 gap-x-4 gap-y-6 border-t-2 border-black pt-5 sm:grid-cols-3">
           {(
             [
               [totals.payouts, "payouts released"],
               [totals.decisions, "decisions on chain"],
               [totals.campaigns, "bounties funded"],
+              [totals.registered, "wallets registered"],
+              [totals.xVerified, "X accounts verified"],
+              [totals.paidContributors, "contributors paid"],
             ] as const
           ).map(([n, l]) => (
             <div key={l} className="flex flex-col-reverse">

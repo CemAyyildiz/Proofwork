@@ -1,7 +1,7 @@
 import "server-only";
 import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { db, type Db } from "@/db/client";
-import { campaigns, decisions, funderRequests, payouts, submissions } from "@/db/schema";
+import { accounts, campaigns, decisions, funderRequests, payouts, submissions, xAccounts } from "@/db/schema";
 import { listPublicCampaigns, type PublicCampaign } from "./submission";
 import { countSubmissionsByCampaign } from "./submission-counts";
 
@@ -84,12 +84,26 @@ export interface PublicTotals {
   /** Decisions that are on chain. */
   decisions: number;
   campaigns: number;
+  /** Accounts: wallets that have completed a sign-in on this deployment. */
+  registered: number;
+  /** Wallets with a connected X account. */
+  xVerified: number;
+  /** Distinct contributors with a payout released on chain from a listed campaign. */
+  paidContributors: number;
 }
 
-/** Public figures leave out unlisted campaigns (test runs); the operator's metrics still count them. */
+/**
+ * Public figures leave out unlisted campaigns (test runs); the operator's
+ * metrics still count them. Accounts and X links are counted whole, per
+ * deployment. Counts only: no wallet address leaves here.
+ */
 export async function publicTotals(conn: Db = db): Promise<PublicTotals> {
   const [paid] = await conn
-    .select({ amount: sql<string>`coalesce(sum(${payouts.amount}), 0)::text`, n: sql<number>`count(*)::int` })
+    .select({
+      amount: sql<string>`coalesce(sum(${payouts.amount}), 0)::text`,
+      n: sql<number>`count(*)::int`,
+      contributors: sql<number>`count(distinct ${submissions.contributorPubkey}) filter (where ${payouts.releaseTxHash} is not null)::int`,
+    })
     .from(payouts)
     .innerJoin(submissions, eq(submissions.id, payouts.submissionId))
     .innerJoin(campaigns, eq(campaigns.id, submissions.campaignId))
@@ -104,7 +118,17 @@ export async function publicTotals(conn: Db = db): Promise<PublicTotals> {
     .select({ n: sql<number>`count(*)::int` })
     .from(campaigns)
     .where(and(isNotNull(campaigns.fundedAt), isNull(campaigns.unlistedAt)));
-  return { paidAmount: paid?.amount ?? "0", payouts: paid?.n ?? 0, decisions: decided?.n ?? 0, campaigns: funded?.n ?? 0 };
+  const [registered] = await conn.select({ n: sql<number>`count(*)::int` }).from(accounts);
+  const [linked] = await conn.select({ n: sql<number>`count(*)::int` }).from(xAccounts);
+  return {
+    paidAmount: paid?.amount ?? "0",
+    payouts: paid?.n ?? 0,
+    decisions: decided?.n ?? 0,
+    campaigns: funded?.n ?? 0,
+    registered: registered?.n ?? 0,
+    xVerified: linked?.n ?? 0,
+    paidContributors: paid?.contributors ?? 0,
+  };
 }
 
 /** The newest decision already written to Stellar, for the landing's "check it" link; null before the first one. */
