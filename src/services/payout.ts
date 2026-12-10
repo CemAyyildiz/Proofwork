@@ -1,12 +1,13 @@
 import "server-only";
 import { and, asc, desc, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { campaignIntakeLock } from "@/db/advisory-lock";
 import { db, type Db } from "@/db/client";
 import { campaigns, decisions, escrowOps, payouts, sealedReviews, submissions, type Campaign, type Decision, type EscrowOp, type Payout, type Submission } from "@/db/schema";
 import { deadlinePassed } from "@/domain/campaign-status";
 import { prizeFor } from "@/domain/prizes";
 import { addAmounts, isTwAmount, toStroops } from "@/escrow/amount";
 import type { EscrowMilestone, EscrowPort } from "@/escrow/port";
-import { AppError } from "@/lib/errors";
+import { AppError, isAppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import { APPROVE_TIME_BUDGET_MS } from "@/lib/duration";
 import { log } from "@/lib/logger";
@@ -169,11 +170,13 @@ export interface ApproveResult {
   remaining: string[];
 }
 
-/** The approve run's time budget, injectable so tests need not wait. */
+/** The approve run's time budget, injectable so tests need not wait, and the dry run. */
 export interface ApproveRunOptions {
-  /** Past this many ms since the run started, no new pick is started. Default APPROVE_TIME_BUDGET_MS. */
+  /** Past this many ms since the run started, no further step is started. Default APPROVE_TIME_BUDGET_MS. */
   budgetMs?: number;
   clock?: () => number;
+  /** Check the whole selection as a run would, without the lease or any chain write. */
+  dryRun?: boolean;
 }
 
 /**
@@ -231,6 +234,150 @@ function heldPlaces(rows: readonly FunderSubmissionRow[], milestones: readonly E
   return held;
 }
 
+/** Everything an approval needs, read and checked before any chain write. */
+interface ApprovalPlan {
+  c: Campaign;
+  contractId: string;
+  /** The picks this run works on: all of them, or only the resumed ones when a new pick was refused. */
+  run: FunderSubmissionRow[];
+  /** Of `run`, those without their own milestone on chain. */
+  missing: FunderSubmissionRow[];
+  /** Why the new picks were left out, thrown once the resumed ones are finished. */
+  refusal: AppError | null;
+  amountFor: (submissionId: string) => string;
+  descriptionFor: (s: Submission) => string;
+}
+
+/**
+ * Reads and checks an approval without writing to the chain: the campaign,
+ * the picks and their places, the chain state, blocks and X, and the funded
+ * balance against every new milestone. Returns null when `outOfTime` says so
+ * before the X checks.
+ */
+async function planApproval(
+  campaignId: string,
+  picks: readonly Pick[],
+  actor: { pubkey: string },
+  escrow: EscrowPort,
+  conn: Db,
+  postAuthor: PostAuthorReader,
+  renew: RenewLease,
+  outOfTime: () => boolean,
+): Promise<ApprovalPlan | null> {
+  const unique = picks.map((p) => p.submissionId);
+  const placeOfPick = new Map(picks.map((p) => [p.submissionId, p.place]));
+  const c = await campaignForRewardAuthority(campaignId, actor.pubkey, conn);
+  if (!c.escrowContractId || !c.fundedAt) throw AppError.conflict("campaign is not funded");
+  if (c.closedAt) throw AppError.conflict("campaign is closed");
+  // A close on its way to the chain would leave a milestone appended now unreleasable, as createSubmission refuses too.
+  if (await closeInFlight(campaignId, conn)) throw AppError.conflict("campaign is closing");
+  const contractId = c.escrowContractId;
+  const prizes = c.prizes;
+  const winners = prizes !== null;
+  if (winners && picks.some((p) => p.place === null)) throw AppError.validation("this campaign picks winners: give each submission a place");
+  if (!winners && picks.some((p) => p.place !== null)) throw AppError.validation("this campaign pays per post: approve without places");
+  if (winners && !deadlinePassed(c, new Date())) throw AppError.conflict("winners are picked after the deadline");
+
+  /** What a pick's milestone pays: its place's prize, or the per-post reward. */
+  const amountFor = (submissionId: string): string => {
+    const place = placeOfPick.get(submissionId) ?? null;
+    if (prizes === null || place === null) return c.rewardAmount;
+    const prize = prizeFor(prizes, place);
+    if (prize === null) throw AppError.validation(`place ${place} is not one of this campaign's ${prizes.length} prizes`);
+    return prize;
+  };
+  const descriptionFor = (s: Submission): string => {
+    const place = placeOfPick.get(s.id) ?? null;
+    return place === null ? `${s.shortId} ${s.workUrl}` : `${s.shortId} #${place} ${s.workUrl}`;
+  };
+  for (const id of unique) amountFor(id);
+
+  const rows = await submissionsForFunder(campaignId, conn);
+  const chosen = rows.filter((r) => unique.includes(r.submission.id));
+  if (chosen.length !== unique.length) throw AppError.notFound("submission");
+  const sealed = c.founderSealedReview
+    ? await conn.select().from(sealedReviews).where(inArray(sealedReviews.submissionId, chosen.map((r) => r.submission.id)))
+    : [];
+  const sealedBySubmission = new Map(sealed.map((round) => [round.submissionId, round]));
+  for (const r of chosen) {
+    if (r.payout?.status === "released") throw AppError.conflict(`${r.submission.shortId} is already paid`);
+    if (!r.payout && r.submission.postRemovedAt) throw postDeleted(r.submission.shortId);
+    if (r.submission.status !== "decided" || r.latest?.outcome !== "PASS") {
+      throw AppError.conflict(`${r.submission.shortId} has not passed the rubric`);
+    }
+    if (c.founderSealedReview) {
+      const round = sealedBySubmission.get(r.submission.id);
+      if (!round || round.status !== "finalized" || !round.receiptVerified || round.finalDecisionId !== r.latest.id) {
+        throw AppError.conflict(`${r.submission.shortId} has no verified founder final decision`);
+      }
+    }
+  }
+
+  // Chain first: only submissions without their own milestone need one.
+  await renew();
+  const state = await escrow.readOnChain(contractId);
+  if (outOfTime()) return null;
+
+  // X before any chain write: a post deleted since its PASS cannot win or be paid. An X error refuses with nothing changed.
+  // A pick with a payout row or its milestone on chain is resumed as it is: refusing it would strand that milestone.
+  // A refused new pick, or a blocked funder with new picks, leaves the new picks out; the resumed ones finish first.
+  const isNew = (r: FunderSubmissionRow) => !r.payout && !milestoneOf(state.milestones, r.submission);
+  let refusal: AppError | null = chosen.some(isNew) && (await blockState(actor.pubkey, conn)) ? walletBlocked() : null;
+  for (const r of chosen) {
+    if (refusal) break;
+    if (!isNew(r)) continue;
+    refusal = (await blockState(r.submission.contributorPubkey, conn))
+      ? blockedContributor(r.submission.shortId)
+      : postRefusal(await checkSubmissionPost(r.submission.id, postAuthor, conn), r.submission.shortId);
+  }
+  const run = refusal ? chosen.filter((r) => !isNew(r)) : chosen;
+  const missing = run.filter((r) => !milestoneOf(state.milestones, r.submission));
+
+  if (winners) {
+    // One place per submission and one submission per place, by the records and by the chain.
+    const held = heldPlaces(rows, state.milestones);
+    const shortIdOf = new Map(rows.map((r) => [r.submission.id, r.submission.shortId]));
+    for (const r of run) {
+      const place = placeOfPick.get(r.submission.id) ?? null;
+      const own = milestoneOf(state.milestones, r.submission);
+      const ownPlace = r.payout ? r.payout.place : own ? (placeOf(own)?.place ?? null) : undefined;
+      if (ownPlace !== undefined && ownPlace !== place) {
+        throw AppError.conflict(`${r.submission.shortId} already holds ${ownPlace === null ? "a payout without a place" : `place ${ownPlace}`}`);
+      }
+      const holder = place === null ? undefined : held.get(place);
+      if (holder !== undefined && holder !== r.submission.id) {
+        throw AppError.conflict(`place ${place} is already given to ${shortIdOf.get(holder) ?? "another submission"}`);
+      }
+      if (own && !isTwAmount(toStroops(own.amount), amountFor(r.submission.id))) {
+        throw AppError.conflict(`the milestone for ${r.submission.shortId} on chain pays ${own.amount}, not the prize for place ${place}`);
+      }
+    }
+  }
+
+  if (missing.length > 0) {
+    // Budget check against what is actually still in escrow, for the new rewards only.
+    // Milestone 0 is the campaign-close milestone (AD-2): it is never released,
+    // only disputed at close, so its stroop is not owed to anyone. Counting it
+    // left the last reward unpayable whenever the budget was an exact multiple.
+    const committed = state.milestones
+      .filter((m, i) => i !== 0 && !m.released && !m.resolved)
+      .reduce((acc, m) => addAmounts(acc, m.amount), "0");
+    const needed = missing.reduce((acc, r) => addAmounts(acc, amountFor(r.submission.id)), "0");
+    // A budget TW floored by a stroop when it funded (`twStroops`) still pays its last prize: TW floors that milestone the same way.
+    const total = addAmounts(committed, needed);
+    if (toStroops(total) > toStroops(state.balance) && !isTwAmount(toStroops(state.balance), total)) {
+      throw AppError.conflict(`escrow balance ${state.balance} cannot cover ${needed} more in rewards`);
+    }
+  }
+  return { c, contractId, run, missing, refusal, amountFor, descriptionFor };
+}
+
+/** `e` with the ids of the picks this request finished on chain, so the page can say what landed. */
+function withFinished(e: unknown, finished: readonly string[]): unknown {
+  if (!isAppError(e)) return e;
+  return new AppError(e.code, e.message, { ...(e.details ?? {}), finished: [...finished] }, { cause: e });
+}
+
 /**
  * The approval run, resumable, under the campaign's payout lease:
  *
@@ -249,12 +396,16 @@ function heldPlaces(rows: readonly FunderSubmissionRow[], milestones: readonly E
  * that milestone unreleasable and the campaign unclosable. A new pick is also
  * refused when the funder or its contributor is blocked. A refused new pick
  * leaves every new pick out of the run: the resumed picks still finish, and
- * the refusal is thrown after them.
+ * the refusal is thrown after them. A thrown error carries the ids of the
+ * picks this request finished (`details.finished`).
  *
- * At most MAX_PICKS_PER_APPROVE picks per call. Once the time budget is spent
- * no further pick is started: the run returns, its lease released, with the
- * picks it did not start as `remaining`. Their milestones are already on
- * chain and their payouts recorded, so the next call resumes them.
+ * At most MAX_PICKS_PER_APPROVE picks per call. The time budget is checked
+ * before the X checks, before the append and before each deliver and each
+ * approve: once it is spent nothing more is started, and the run returns, its
+ * lease released, with every unfinished pick as `remaining` for the next call.
+ *
+ * `dryRun` checks the whole selection, any size, as the run would (places,
+ * blocks, X, the funded balance) and writes nothing to the chain.
  */
 async function approvePicks(
   campaignId: string,
@@ -263,120 +414,34 @@ async function approvePicks(
   escrow: EscrowPort,
   conn: Db,
   postAuthor: PostAuthorReader,
-  { budgetMs = APPROVE_TIME_BUDGET_MS, clock = Date.now }: ApproveRunOptions,
+  { budgetMs = APPROVE_TIME_BUDGET_MS, clock = Date.now, dryRun = false }: ApproveRunOptions,
 ): Promise<ApproveResult> {
   const startedAt = clock();
-  if (picks.length > MAX_PICKS_PER_APPROVE) {
+  const outOfTime = () => clock() - startedAt > budgetMs;
+  if (!dryRun && picks.length > MAX_PICKS_PER_APPROVE) {
     throw AppError.validation(`approve at most ${MAX_PICKS_PER_APPROVE} submissions per request; send the rest in another request`);
   }
   await campaignForRewardAuthority(campaignId, actor.pubkey, conn);
   if (picks.length === 0) throw AppError.validation("no submissions selected");
-  const unique = picks.map((p) => p.submissionId);
-  const placeOfPick = new Map(picks.map((p) => [p.submissionId, p.place]));
+  const all = picks.map((p) => p.submissionId);
+
+  if (dryRun) {
+    const plan = await planApproval(campaignId, picks, actor, escrow, conn, postAuthor, async () => undefined, () => false);
+    if (plan?.refusal) throw plan.refusal;
+    return { appended: 0, txHash: "", remaining: [] };
+  }
 
   return withPayoutLease(campaignId, conn, async (renew) => {
-    const c = await campaignForRewardAuthority(campaignId, actor.pubkey, conn);
-    if (!c.escrowContractId || !c.fundedAt) throw AppError.conflict("campaign is not funded");
-    if (c.closedAt) throw AppError.conflict("campaign is closed");
-    // A close on its way to the chain would leave a milestone appended now unreleasable, as createSubmission refuses too.
-    if (await closeInFlight(campaignId, conn)) throw AppError.conflict("campaign is closing");
-    const contractId = c.escrowContractId;
-    const prizes = c.prizes;
-    const winners = prizes !== null;
-    if (winners && picks.some((p) => p.place === null)) throw AppError.validation("this campaign picks winners: give each submission a place");
-    if (!winners && picks.some((p) => p.place !== null)) throw AppError.validation("this campaign pays per post: approve without places");
-    if (winners && !deadlinePassed(c, new Date())) throw AppError.conflict("winners are picked after the deadline");
-
-    /** What a pick's milestone pays: its place's prize, or the per-post reward. */
-    const amountFor = (submissionId: string): string => {
-      const place = placeOfPick.get(submissionId) ?? null;
-      if (prizes === null || place === null) return c.rewardAmount;
-      const prize = prizeFor(prizes, place);
-      if (prize === null) throw AppError.validation(`place ${place} is not one of this campaign's ${prizes.length} prizes`);
-      return prize;
-    };
-    const descriptionFor = (s: Submission): string => {
-      const place = placeOfPick.get(s.id) ?? null;
-      return place === null ? `${s.shortId} ${s.workUrl}` : `${s.shortId} #${place} ${s.workUrl}`;
-    };
-    for (const id of unique) amountFor(id);
-
-    const rows = await submissionsForFunder(campaignId, conn);
-    const chosen = rows.filter((r) => unique.includes(r.submission.id));
-    if (chosen.length !== unique.length) throw AppError.notFound("submission");
-    const sealed = c.founderSealedReview
-      ? await conn.select().from(sealedReviews).where(inArray(sealedReviews.submissionId, chosen.map((r) => r.submission.id)))
-      : [];
-    const sealedBySubmission = new Map(sealed.map((round) => [round.submissionId, round]));
-    for (const r of chosen) {
-      if (r.payout?.status === "released") throw AppError.conflict(`${r.submission.shortId} is already paid`);
-      if (!r.payout && r.submission.postRemovedAt) throw postDeleted(r.submission.shortId);
-      if (r.submission.status !== "decided" || r.latest?.outcome !== "PASS") {
-        throw AppError.conflict(`${r.submission.shortId} has not passed the rubric`);
-      }
-      if (c.founderSealedReview) {
-        const round = sealedBySubmission.get(r.submission.id);
-        if (!round || round.status !== "finalized" || !round.receiptVerified || round.finalDecisionId !== r.latest.id) {
-          throw AppError.conflict(`${r.submission.shortId} has no verified founder final decision`);
-        }
-      }
+    const plan = await planApproval(campaignId, picks, actor, escrow, conn, postAuthor, renew, outOfTime);
+    if (!plan || outOfTime()) {
+      log.warn("approve run stopped at its time budget", { campaignId, done: 0, remaining: all.length });
+      return { appended: 0, txHash: "", remaining: all };
     }
-
-    // Chain first: only submissions without their own milestone need one.
-    await renew();
-    const state = await escrow.readOnChain(contractId);
-
-    // X before any chain write: a post deleted since its PASS cannot win or be paid. An X error refuses with nothing changed.
-    // A pick with a payout row or its milestone on chain is resumed as it is: refusing it would strand that milestone.
-    // A refused new pick, or a blocked funder with new picks, leaves the new picks out; the resumed ones finish first.
-    const isNew = (r: FunderSubmissionRow) => !r.payout && !milestoneOf(state.milestones, r.submission);
-    let refusal: AppError | null = chosen.some(isNew) && (await blockState(actor.pubkey, conn)) ? walletBlocked() : null;
-    for (const r of chosen) {
-      if (refusal) break;
-      if (!isNew(r)) continue;
-      refusal = (await blockState(r.submission.contributorPubkey, conn))
-        ? blockedContributor(r.submission.shortId)
-        : postRefusal(await checkSubmissionPost(r.submission.id, postAuthor, conn), r.submission.shortId);
-    }
-    const run = refusal ? chosen.filter((r) => !isNew(r)) : chosen;
-    const missing = run.filter((r) => !milestoneOf(state.milestones, r.submission));
-
-    if (winners) {
-      // One place per submission and one submission per place, by the records and by the chain.
-      const held = heldPlaces(rows, state.milestones);
-      const shortIdOf = new Map(rows.map((r) => [r.submission.id, r.submission.shortId]));
-      for (const r of run) {
-        const place = placeOfPick.get(r.submission.id) ?? null;
-        const own = milestoneOf(state.milestones, r.submission);
-        const ownPlace = r.payout ? r.payout.place : own ? (placeOf(own)?.place ?? null) : undefined;
-        if (ownPlace !== undefined && ownPlace !== place) {
-          throw AppError.conflict(`${r.submission.shortId} already holds ${ownPlace === null ? "a payout without a place" : `place ${ownPlace}`}`);
-        }
-        const holder = place === null ? undefined : held.get(place);
-        if (holder !== undefined && holder !== r.submission.id) {
-          throw AppError.conflict(`place ${place} is already given to ${shortIdOf.get(holder) ?? "another submission"}`);
-        }
-        if (own && !isTwAmount(toStroops(own.amount), amountFor(r.submission.id))) {
-          throw AppError.conflict(`the milestone for ${r.submission.shortId} on chain pays ${own.amount}, not the prize for place ${place}`);
-        }
-      }
-    }
+    const { c, contractId, run, missing, refusal, amountFor, descriptionFor } = plan;
+    const placeOfPick = new Map(picks.map((p) => [p.submissionId, p.place]));
 
     let txHash = "";
     if (missing.length > 0) {
-      // Budget check against what is actually still in escrow, for the new rewards only.
-      // Milestone 0 is the campaign-close milestone (AD-2): it is never released,
-      // only disputed at close, so its stroop is not owed to anyone. Counting it
-      // left the last reward unpayable whenever the budget was an exact multiple.
-      const committed = state.milestones
-        .filter((m, i) => i !== 0 && !m.released && !m.resolved)
-        .reduce((acc, m) => addAmounts(acc, m.amount), "0");
-      const needed = missing.reduce((acc, r) => addAmounts(acc, amountFor(r.submission.id)), "0");
-      // A budget TW floored by a stroop when it funded (`twStroops`) still pays its last prize: TW floors that milestone the same way.
-      const total = addAmounts(committed, needed);
-      if (toStroops(total) > toStroops(state.balance) && !isTwAmount(toStroops(state.balance), total)) {
-        throw AppError.conflict(`escrow balance ${state.balance} cannot cover ${needed} more in rewards`);
-      }
       await renew();
       const res = await recordServerOp(
         {
@@ -410,7 +475,7 @@ async function approvePicks(
     // Every payout points at its own milestone as the chain reports it now.
     await renew();
     const after = await escrow.readOnChain(contractId);
-    const plan: Array<{ row: FunderSubmissionRow; milestone: EscrowMilestone; payoutId: string }> = [];
+    const plans: Array<{ row: FunderSubmissionRow; milestone: EscrowMilestone; payoutId: string }> = [];
     for (const r of run) {
       const m = milestoneOf(after.milestones, r.submission);
       if (!m) throw new AppError("ESCROW", `milestone for ${r.submission.shortId} not visible on chain`);
@@ -431,17 +496,20 @@ async function approvePicks(
         .onConflictDoUpdate({ target: payouts.submissionId, set: { milestoneIndex: m.index }, setWhere: ne(payouts.status, "released") })
         .returning({ id: payouts.id });
       if (!p) throw AppError.conflict(`${r.submission.shortId} is already paid`);
-      plan.push({ row: r, milestone: m, payoutId: p.id });
+      plans.push({ row: r, milestone: m, payoutId: p.id });
     }
 
     // Deliver and approve per submission, so one failure does not hold back the rest.
     const failures: Array<{ shortId: string; error: unknown }> = [];
     const remaining: string[] = [];
+    const finished: string[] = [];
+    let stopped = false;
+    /** Out of time: this pick and every later one are left for the next request. */
+    const stopHere = () => (stopped ||= outOfTime());
     try {
-      for (const { row, milestone: m, payoutId } of plan) {
+      for (const { row, milestone: m, payoutId } of plans) {
         const s = row.submission;
-        // Out of time: start no new pick. What is left is resumed by the next request.
-        if (remaining.length > 0 || clock() - startedAt > budgetMs) {
+        if (stopHere()) {
           remaining.push(s.id);
           continue;
         }
@@ -469,6 +537,10 @@ async function approvePicks(
           continue;
         }
 
+        if (stopHere()) {
+          remaining.push(s.id);
+          continue;
+        }
         await renew();
         try {
           if (!m.approved) {
@@ -488,10 +560,14 @@ async function approvePicks(
             );
           }
           await advancePayout(conn, payoutId, "approved");
+          finished.push(s.id);
         } catch (error) {
           failures.push({ shortId: s.shortId, error });
         }
       }
+    } catch (e) {
+      // A lost lease or a failed write aborts the loop; what landed before it is reported with it.
+      throw withFinished(e, finished);
     } finally {
       // Logged on every exit, including a lost lease that aborts the loop.
       for (const f of failures) {
@@ -499,11 +575,11 @@ async function approvePicks(
       }
     }
     const first = failures[0];
-    if (first) throw first.error;
-    if (remaining.length > 0) log.warn("approve run stopped at its time budget", { campaignId, done: run.length - remaining.length, remaining: remaining.length });
-    log.info("payouts approved", { campaignId, count: run.length - remaining.length, appended: missing.length, appendTx: txHash });
+    if (first) throw withFinished(first.error, finished);
+    if (remaining.length > 0) log.warn("approve run stopped at its time budget", { campaignId, done: finished.length, remaining: remaining.length });
+    log.info("payouts approved", { campaignId, count: finished.length, appended: missing.length, appendTx: txHash });
     // The resumed picks are finished; the new ones were left out for this.
-    if (refusal) throw refusal;
+    if (refusal) throw withFinished(refusal, finished);
     return { appended: missing.length, txHash, remaining };
   });
 }
@@ -710,7 +786,8 @@ async function assertPayoutsSettled(c: Campaign, conn: Db): Promise<void> {
  * submission at all may close early and its budget come back as usual.
  * Per-post campaigns, and an escrow never funded, may close at any time.
  * A submission arriving while the close is prepared is refused
- * (`closeInFlight`), and the confirm checks again.
+ * (`closeInFlight`), and the confirm checks again under the campaign's intake
+ * lock, together with the claim that sends the close.
  */
 async function assertWinnerDeadline(c: Campaign, conn: Db): Promise<void> {
   if (c.prizes === null || c.fundedAt === null || deadlinePassed(c, new Date())) return;
@@ -774,7 +851,9 @@ export async function confirmClose(
   const blocker = await closeBlocker(c, conn);
   if (blocker) throw AppError.conflict(blocker);
   await assertPayoutsSettled(c, conn);
-  const res = await submitOp({ ...input, expectedKind: "dispute", verify: closeVisible(escrow, c.escrowContractId) }, escrow, conn);
+  // Checked again with the claim, under the intake lock createSubmission takes: no submission lands between.
+  const claimGuard = { lock: campaignIntakeLock(c.id), check: (tx: Db) => assertWinnerDeadline(c, tx) };
+  const res = await submitOp({ ...input, expectedKind: "dispute", verify: closeVisible(escrow, c.escrowContractId), claimGuard }, escrow, conn);
   await closeConfirmed(input.campaignId, conn)(res.op);
   return { txHash: res.txHash };
 }

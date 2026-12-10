@@ -227,6 +227,28 @@ describe("approveWinners", () => {
     expect(row && row.deadlineAt.getTime() > Date.now()).toBe(true);
   });
 
+  it("a submission landing after the confirm's own checks is still caught by the claim, under the intake lock", async () => {
+    const contractId = await funded();
+    const op = await prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn);
+    // The claim is the confirm's one transaction: the submission lands just before it starts.
+    const transaction = conn.transaction.bind(conn);
+    let landed = false;
+    vi.spyOn(conn, "transaction").mockImplementation((async (fn: Parameters<Db["transaction"]>[0]) => {
+      if (!landed) {
+        landed = true;
+        await conn.insert(submissions).values({ id: "sub_race", shortId: "race", campaignId: CAMPAIGN, contributorPubkey: "G_RACE", workUrl: "https://x.com/a/status/8", status: "pending" });
+      }
+      return transaction(fn);
+    }) as Db["transaction"]);
+    await expect(confirmClose({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "a winner campaign with submissions closes after its deadline",
+    });
+    expect(landed).toBe(true);
+    expect((await escrow.getEscrow(contractId)).milestones[0]?.disputed).toBe(false);
+    expect((await conn.select().from(escrowOps).where(eq(escrowOps.id, op.opId)))[0]?.status).toBe("intent");
+  });
+
   it("a winner campaign cannot close before its deadline, at prepare or at submit; a per-post one still can", async () => {
     const { contractId } = await contest(2, true);
     await expect(prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({

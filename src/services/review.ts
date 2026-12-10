@@ -346,14 +346,14 @@ export async function decide(
   );
   // The intent's record, not `fresh`: for a resumed intent they differ, and the stored one is what may be on chain.
   const record = JSON.parse(intent.canonicalJson) as DecisionRecord;
-  const txHash = await commitIntent(intent, record, ledger, conn);
+  const { txHash, held: holder } = await commitIntent(intent, record, ledger, conn);
 
   const id = newId("dec");
   let decision: Decision | undefined;
   try {
     decision = await conn.transaction(async (tx) => {
       // Fenced: only the claim that still holds the intent stores the decision.
-      const released = await tx.delete(decisionIntents).where(heldBy(intent)).returning({ submissionId: decisionIntents.submissionId });
+      const released = await tx.delete(decisionIntents).where(heldBy(holder)).returning({ submissionId: decisionIntents.submissionId });
       if (released.length !== 1) throw AppError.conflict("another request took this decision over; reload to see it");
       const [stored] = await tx
         .insert(decisions)
@@ -405,16 +405,33 @@ function heldBy(intent: Pick<DecisionIntent, "submissionId" | "createdAt">) {
   return and(eq(decisionIntents.submissionId, intent.submissionId), eq(decisionIntents.createdAt, intent.createdAt));
 }
 
+/** Waits used while committing; tests shorten them. */
+export const reviewTiming = {
+  /** One ledger: how long to wait before asking again whether a sent envelope landed. */
+  badSeqRecheckMs: 6_000,
+};
+
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 /**
  * Gets the intent's record on chain exactly once and returns the hash of the
- * transaction that carries it. Throws `DecisionRejectedError` (intent freed)
- * when it cannot land, `DecisionPendingError` (intent kept) when it may have.
+ * transaction that carries it, with the intent as now held (its fence moves
+ * when the ledger lock is taken). Throws `DecisionRejectedError` (intent
+ * freed) when it cannot land, `DecisionPendingError` (intent kept) when it may
+ * have.
+ *
+ * On tx_bad_seq: an envelope signed in this call, never sent before, is
+ * signed once more from a fresh account load. A stored envelope an earlier
+ * request may have sent is never replaced that way: it may sit in a ledger
+ * Horizon has not shown yet, so its hash is looked up again after one ledger,
+ * twice, before the intent is freed.
  */
-async function commitIntent(intent: DecisionIntent, record: DecisionRecord, ledger: DecisionLedger, conn: Db): Promise<string> {
+async function commitIntent(intent: DecisionIntent, record: DecisionRecord, ledger: DecisionLedger, conn: Db): Promise<{ txHash: string; held: DecisionIntent }> {
+  let held = intent;
   const free = (why: string) =>
     conn
       .delete(decisionIntents)
-      .where(heldBy(intent))
+      .where(heldBy(held))
       .catch((cause: unknown) => log.error("decision intent not removed", { submissionId: intent.submissionId, why, err: String(cause) }));
 
   let signed: SignedDecision | null =
@@ -425,7 +442,7 @@ async function commitIntent(intent: DecisionIntent, record: DecisionRecord, ledg
   if (signed) {
     // A resumed intent whose envelope was sent before: the chain decides what happens next.
     const landed = await ledger.status(signed.txHash);
-    if (landed === "success") return signed.txHash;
+    if (landed === "success") return { txHash: signed.txHash, held };
     if (landed === "failed") {
       await free("stored transaction failed on chain");
       throw new DecisionRejectedError("the stored decision transaction failed on chain");
@@ -438,27 +455,47 @@ async function commitIntent(intent: DecisionIntent, record: DecisionRecord, ledg
 
   // Sign and send under the ledger account's lock, so no other decision takes the same sequence number.
   return ledger.serialize(async () => {
+    // The wait for the lock does not count as in flight: the fence moves to now, or this request was taken over meanwhile.
+    const claimedAt = new Date();
+    const kept = await conn.update(decisionIntents).set({ createdAt: claimedAt }).where(heldBy(held)).returning({ submissionId: decisionIntents.submissionId });
+    if (kept.length !== 1) throw AppError.conflict("another request took this decision over; reload to see it");
+    held = { ...held, createdAt: claimedAt };
+
     let current = signed;
+    /** The envelope came from the intent: an earlier request may have sent it. */
+    let stored = current !== null;
     for (let attempt = 0; ; attempt++) {
-      if (!current) current = await signAndStore(intent, record, ledger, conn, free);
+      if (!current) {
+        current = await signAndStore(held, record, ledger, conn, free);
+        stored = false;
+      }
       try {
         await ledger.submit(current);
-        return current.txHash;
+        return { txHash: current.txHash, held };
       } catch (e) {
         if (!(e instanceof DecisionRejectedError)) {
           // Lost answer: the envelope may still be applied. Keep the intent; a later call looks the hash up.
           throw e instanceof DecisionPendingError ? e : new DecisionPendingError(e);
         }
         // A resent envelope that already landed is refused (tx_bad_seq): check the hash before freeing anything.
-        let landed;
-        try {
-          landed = await ledger.status(current.txHash);
-        } catch (lookup) {
-          throw lookup instanceof DecisionPendingError ? lookup : new DecisionPendingError(lookup);
-        }
-        if (landed === "success") return current.txHash;
-        // Not on chain and refused for its sequence number: once, sign again from a fresh account load.
-        if (e.badSeq && attempt === 0) {
+        const lookup = async () => {
+          try {
+            return await ledger.status((current as SignedDecision).txHash);
+          } catch (err) {
+            throw err instanceof DecisionPendingError ? err : new DecisionPendingError(err);
+          }
+        };
+        let landed = await lookup();
+        if (landed === "success") return { txHash: current.txHash, held };
+        if (e.badSeq && stored) {
+          // Sent by an earlier request: give Horizon a ledger to show it, twice, before calling it lost.
+          for (let i = 0; i < 2 && landed !== "success"; i++) {
+            await pause(reviewTiming.badSeqRecheckMs);
+            landed = await lookup();
+          }
+          if (landed === "success") return { txHash: current.txHash, held };
+        } else if (e.badSeq && attempt === 0) {
+          // Signed here and refused at its first send: it never went out, so sign again from a fresh account load.
           log.warn("decision refused as tx_bad_seq; signing again with a fresh sequence", { submissionId: intent.submissionId, txHash: current.txHash });
           current = null;
           continue;

@@ -96,6 +96,9 @@ const CLIENT_DETAILS: Partial<Record<ErrorCode, readonly string[]>> = {
   FORBIDDEN: ["reason"],
 };
 
+/** Detail keys any error may show: `finished`, the submission ids an approve request finished on chain before it failed. */
+const ANY_CODE_DETAILS: readonly string[] = ["finished"];
+
 const issueSchema = z.object({ path: z.array(z.unknown()), message: z.string() });
 
 /** A field path and its message, nothing else: a zod issue also carries what was received. Path keys that are not indexes become strings. */
@@ -110,7 +113,7 @@ function clientIssues(value: unknown): unknown {
 /** The client-safe part of an error's details, or null; whatever is held back is logged. */
 function clientDetails(e: AppError): Record<string, unknown> | null {
   if (!e.details) return null;
-  const allowed = CLIENT_DETAILS[e.code] ?? [];
+  const allowed = [...(CLIENT_DETAILS[e.code] ?? []), ...ANY_CODE_DETAILS];
   const out: Record<string, unknown> = {};
   for (const key of allowed) {
     const value = key === "issues" ? clientIssues(e.details[key]) : e.details[key];

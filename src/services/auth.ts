@@ -55,7 +55,9 @@ export async function pruneNonces(conn: Db = db, now: Date = new Date(), limit =
     .select({ nonce: authNonces.nonce })
     .from(authNonces)
     .where(and(isNull(authNonces.usedAt), lt(authNonces.expiresAt, new Date(now.getTime() - NONCE_PRUNE_AFTER_MS))))
-    .limit(limit);
+    .limit(limit)
+    // Two prunes at once (a challenge and the cron) take different rows instead of waiting on each other.
+    .for("update", { skipLocked: true });
   const gone = await conn.delete(authNonces).where(inArray(authNonces.nonce, stale)).returning({ nonce: authNonces.nonce });
   return gone.length;
 }

@@ -1,5 +1,6 @@
 import "server-only";
 import { and, asc, desc, eq, isNotNull, isNull, like, or } from "drizzle-orm";
+import { campaignIntakeLock, withAdvisoryLock } from "@/db/advisory-lock";
 import { db, type Db } from "@/db/client";
 import { campaigns, decisions, payouts, submissions, type Campaign, type Decision, type Payout, type Submission } from "@/db/schema";
 import { env } from "@/config/env";
@@ -241,7 +242,10 @@ export async function createSubmission(
   }
 
   try {
-    return await conn.transaction(async (tx) => {
+    // Under the campaign's intake lock: a close being claimed for an early return takes turns with this insert,
+    // so either the close sees this submission or this sees the close in flight.
+    return await withAdvisoryLock(conn, campaignIntakeLock(c.id), async (tx) => {
+      if (await closeInFlight(c.id, tx)) throw AppError.conflict("campaign is closing");
       // The binding is held while the row is stored: a disconnect either
       // finished first and this finds no X account, or it waits and then sees
       // this submission in flight.

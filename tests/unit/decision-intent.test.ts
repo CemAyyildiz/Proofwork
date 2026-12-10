@@ -10,7 +10,7 @@ import {
   type DecisionTxStatus,
   type SignedDecision,
 } from "@/ledger/decision-ledger";
-import { decide, DECISION_IN_FLIGHT_MS, decideSchema, ENVELOPE_EXPIRY_MARGIN_MS } from "@/services/review";
+import { decide, DECISION_IN_FLIGHT_MS, decideSchema, ENVELOPE_EXPIRY_MARGIN_MS, reviewTiming } from "@/services/review";
 import { makeTestDb } from "./db";
 import type { PostAuthorReader } from "@/services/submission";
 
@@ -232,6 +232,78 @@ describe("the ledger account's sequence", () => {
     expect(ledger.sent).toEqual(["tx_1", "tx_2"]);
     expect(await intents()).toEqual([]);
     expect(await status()).toBe("pending");
+  });
+});
+
+describe("tx_bad_seq for an envelope an earlier request stored and sent", () => {
+  /** A first request sends tx_1 and loses the answer; a second one, after the claim went stale, resends it and is refused tx_bad_seq. */
+  const storedThenBadSeq = async () => {
+    ledger.mode = "pending";
+    await expect(pass()).rejects.toBeInstanceOf(DecisionPendingError);
+    await ageIntent();
+    ledger.mode = "bad-seq";
+  };
+  beforeEach(() => {
+    reviewTiming.badSeqRecheckMs = 0;
+  });
+  afterEach(() => {
+    reviewTiming.badSeqRecheckMs = 6_000;
+  });
+
+  it("is never signed again: its hash is looked up after a ledger, and recorded once it shows", async () => {
+    await storedThenBadSeq();
+    let lookups = 0;
+    const real = ledger.status.bind(ledger);
+    vi.spyOn(ledger, "status").mockImplementation(async (hash) => {
+      // The resume check and the first two lookups miss it; the last one sees it, as Horizon catches up.
+      if (++lookups === 4) ledger.landed.set(hash, ledger.signed[0] as DecisionRecord);
+      return real(hash);
+    });
+    const d = await pass();
+    expect(d.txHash).toBe("tx_1");
+    expect(ledger.signed).toHaveLength(1);
+    expect(lookups).toBe(4);
+    expect(await intents()).toEqual([]);
+  });
+
+  it("still missing after two more lookups: the intent is freed, nothing re-signed", async () => {
+    await storedThenBadSeq();
+    const status = vi.spyOn(ledger, "status");
+    await expect(pass()).rejects.toMatchObject({ badSeq: true });
+    expect(status).toHaveBeenCalledTimes(4);
+    expect(ledger.signed).toHaveLength(1);
+    expect(await intents()).toEqual([]);
+  });
+});
+
+describe("the intent's fence while it waits for the ledger lock", () => {
+  it("moves to the moment the lock is taken, so a long wait does not look abandoned", async () => {
+    const serialize = ledger.serialize.bind(ledger);
+    let queuedAt: Date | undefined;
+    let signedAt: Date | undefined;
+    vi.spyOn(ledger, "serialize").mockImplementation(async (fn) => {
+      queuedAt = (await intents())[0]?.createdAt;
+      await new Promise((r) => setTimeout(r, 20));
+      return serialize(fn);
+    });
+    const sign = ledger.sign.bind(ledger);
+    vi.spyOn(ledger, "sign").mockImplementation(async (record) => {
+      signedAt = (await intents())[0]?.createdAt;
+      return sign(record);
+    });
+    await pass();
+    expect(queuedAt && signedAt && signedAt.getTime() > queuedAt.getTime()).toBe(true);
+    expect(await intents()).toEqual([]);
+  });
+
+  it("a request whose intent was taken over while it waited stops without signing", async () => {
+    const serialize = ledger.serialize.bind(ledger);
+    vi.spyOn(ledger, "serialize").mockImplementation(async (fn) => {
+      await conn.update(decisionIntents).set({ createdAt: new Date(Date.now() + 1000) });
+      return serialize(fn);
+    });
+    await expect(pass()).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("took this decision over") });
+    expect(ledger.signed).toHaveLength(0);
   });
 });
 

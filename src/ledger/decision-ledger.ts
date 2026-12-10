@@ -31,8 +31,11 @@ import { canonicalJson, decisionHash, ledgerKey, ledgerValue, type DecisionRecor
  * on the account, verify exactly as before, by their memo.
  *
  * Two decisions must not be signed from the same sequence number, so sign and
- * submit run inside `serialize`: across server instances, the Postgres
- * advisory lock `decision-ledger` (`advisoryLock`, wired in src/escrow/index.ts).
+ * submit run inside `serialize`. The app passes the Postgres advisory lock
+ * `decision-ledger` (`advisoryLock`, wired in src/escrow/index.ts), which
+ * holds across its server instances. A ledger built without `lock` (a
+ * script) serializes only within its own process and can race the app, so
+ * scripts commit on testnet only (scripts/escrow-spike.ts refuses mainnet).
  *
  * Signing and submitting are separate steps so the caller can store the
  * signed envelope and its hash before anything reaches the network. A
@@ -156,7 +159,7 @@ export class HorizonDecisionLedger implements DecisionLedger {
     ledgerSecret: string;
     networkPassphrase: string;
     server?: Horizon.Server;
-    /** Held around each sign and submit; the app passes the Postgres advisory lock. Default: one at a time in this process. */
+    /** Held around each sign and submit; the app passes the Postgres advisory lock. Default: one at a time in this process only, not shared with the app. */
     lock?: Serialize;
   }) {
     this.server = opts.server ?? new Horizon.Server(opts.horizonUrl);

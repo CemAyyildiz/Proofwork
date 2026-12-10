@@ -154,7 +154,11 @@ async function main(): Promise<void> {
   record("5b withdraw remaining → funder", (await escrow.submit(signWith(resolver, sweep.unsignedXdr))).txHash, "AD-4 confirmed");
   process.stdout.write(`  funder USDC after: ${await usdcBalance(funder.publicKey())}\n`);
 
-  // 6. decision ledger commit
+  // 6. decision ledger commit. This script does not take the app's decision-ledger advisory lock, so it
+  // could race the app for the ledger account's sequence number: it commits on testnet only.
+  if (new URL(env.HORIZON_URL).host !== new URL(NETWORKS.testnet.horizonUrl).host) {
+    throw new Error("the spike commits a decision on testnet only: it does not share the app's decision-ledger lock");
+  }
   const ledger = new HorizonDecisionLedger({ horizonUrl: env.HORIZON_URL, ledgerSecret: env.DECISION_LEDGER_SECRET, networkPassphrase: Networks.TESTNET });
   const decision: DecisionRecord = {
     v: 1,

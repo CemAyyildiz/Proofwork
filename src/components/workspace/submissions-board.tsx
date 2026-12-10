@@ -20,7 +20,7 @@ import { postVersionUrl } from "@/domain/submission-url";
 import { formatUsdc } from "@/lib/format";
 import { signTransaction } from "@/wallet/kit";
 import { plural } from "./campaign-phase";
-import { payoutsCall } from "./funder-api";
+import { PayoutsError, payoutsCall } from "./funder-api";
 import { freeSlots } from "./kit";
 
 export interface BoardRow {
@@ -382,18 +382,23 @@ export function SubmissionsBoard({
     const picks = toApprove.map((r) => ({ submissionId: r.submissionId, place: placeOf(r) }));
     reset();
     setBusy("approve");
+    const body = (chunk: typeof picks) => (winners ? { action: "approve", winners: chunk } : { action: "approve", submissionIds: chunk.map((p) => p.submissionId) });
     try {
       await approveInChunks({
         picks,
         idOf: (p) => p.submissionId,
-        send: (chunk) =>
-          payoutsCall<ApproveChunkResult>(campaignId, winners ? { action: "approve", winners: chunk } : { action: "approve", submissionIds: chunk.map((p) => p.submissionId) }),
+        // The whole selection is checked once (balance, places, blocks, X) before any chunk is approved.
+        preflight: () => payoutsCall(campaignId, { ...body(picks), dryRun: true }),
+        send: (chunk) => payoutsCall<ApproveChunkResult>(campaignId, body(chunk)),
+        finishedOf: (e) => (e instanceof PayoutsError ? e.finished : []),
         onProgress: (done, total) => setProgress(total > APPROVE_CHUNK ? `Adding milestones · ${done} of ${total}…` : null),
       });
       if (winners) setPlaces(new Map());
       setNotice({ tone: "pass", text: `${plural(picks.length, winners ? "prize" : "payout", winners ? "prizes" : "payouts")} approved on chain; no money moved. Release to pay.` });
       setTab("signature");
     } catch (e) {
+      // Statuses are reloaded first, so the rows show what is on chain beside the count.
+      router.refresh();
       const done = e instanceof ApproveStopped && e.done > 0 ? `${e.done} of ${e.total} approved. ` : "";
       setNotice({ tone: "fail", text: `${done}${approveError(e instanceof Error ? e.message : "approve failed")}` });
     } finally {

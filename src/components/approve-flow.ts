@@ -19,6 +19,14 @@ export interface ApproveDeps<T> {
   idOf: (pick: T) => string;
   /** One approve request for at most APPROVE_CHUNK picks. A throw stops the run. */
   send: (chunk: T[]) => Promise<ApproveChunkResult>;
+  /**
+   * Checks the whole selection once before the first request, writing
+   * nothing: a selection a later chunk would be refused for is refused here,
+   * before any chunk is approved.
+   */
+  preflight?: () => Promise<unknown>;
+  /** Ids a failed request reports as finished on chain before it stopped. */
+  finishedOf?: (error: unknown) => readonly string[];
   /** Called before each request: `done` of `total` picks are finished. */
   onProgress?: (done: number, total: number) => void;
 }
@@ -32,11 +40,19 @@ export interface ApproveRun {
 /**
  * Approves the picks in requests of at most APPROVE_CHUNK. A request whose
  * time budget ran out answers with the picks it did not start; those go first
- * into the next request, so nothing is skipped. An error stops the run with
- * what was done so far on it (`ApproveStopped`).
+ * into the next request, so nothing is skipped. `preflight` runs first, once.
+ * An error stops the run with what was done so far on it, the failed
+ * request's finished picks included (`ApproveStopped`).
  */
-export async function approveInChunks<T>({ picks, idOf, send, onProgress }: ApproveDeps<T>): Promise<ApproveRun> {
+export async function approveInChunks<T>({ picks, idOf, send, preflight, finishedOf, onProgress }: ApproveDeps<T>): Promise<ApproveRun> {
   const total = picks.length;
+  if (preflight) {
+    try {
+      await preflight();
+    } catch (e) {
+      throw new ApproveStopped(0, total, e);
+    }
+  }
   let queue = [...picks];
   let done = 0;
   let stalled = 0;
@@ -47,7 +63,9 @@ export async function approveInChunks<T>({ picks, idOf, send, onProgress }: Appr
     try {
       res = await send(chunk);
     } catch (e) {
-      throw new ApproveStopped(done, total, e);
+      // What the failed request finished still counts: the count never says less than is on chain.
+      const finished = new Set(finishedOf?.(e) ?? []);
+      throw new ApproveStopped(done + chunk.filter((p) => finished.has(idOf(p))).length, total, e);
     }
     const left = new Set(res.remaining);
     const carried = chunk.filter((p) => left.has(idOf(p)));

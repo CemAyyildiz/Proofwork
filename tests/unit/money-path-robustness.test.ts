@@ -127,6 +127,33 @@ describe("approveInChunks (the funder page)", () => {
     await expect(run).rejects.toMatchObject({ done: 10, total: 23, message: "escrow balance 5 cannot cover 10 more in rewards" });
   });
 
+  it("runs the preflight once before the first request; a refused preflight sends nothing", async () => {
+    const send = vi.fn(async () => ({ remaining: [] }));
+    const preflight = vi.fn(async () => {
+      throw new Error("escrow balance 100 cannot cover 230 more in rewards");
+    });
+    await expect(approveInChunks({ picks, idOf: (p) => p, send, preflight })).rejects.toMatchObject({ done: 0, total: 23, message: "escrow balance 100 cannot cover 230 more in rewards" });
+    expect(send).not.toHaveBeenCalled();
+    const ok = vi.fn(async () => undefined);
+    await approveInChunks({ picks, idOf: (p) => p, send, preflight: ok });
+    expect(ok).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(3);
+  });
+
+  it("counts what a failed request finished on chain", async () => {
+    let calls = 0;
+    const run = approveInChunks({
+      picks,
+      idOf: (p) => p,
+      send: async (chunk) => {
+        if (++calls === 2) throw Object.assign(new Error("TW answered 500"), { finished: chunk.slice(0, 4) });
+        return { remaining: [] };
+      },
+      finishedOf: (e) => (e as { finished: string[] }).finished,
+    });
+    await expect(run).rejects.toMatchObject({ done: 14, total: 23 });
+  });
+
   it("gives up after rounds that finish nothing", async () => {
     const send = vi.fn(async (chunk: string[]) => ({ remaining: chunk }));
     await expect(approveInChunks({ picks: picks.slice(0, 3), idOf: (p) => p, send })).rejects.toMatchObject({ done: 0 });
@@ -159,6 +186,47 @@ describe("advisory locks", () => {
     };
     const results = await Promise.allSettled([lock(() => work(false)), lock(() => work(true)), lock(() => work(false))]);
     expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected", "fulfilled"]);
+    expect(most).toBe(1);
+  });
+
+  it("bounds the wait with lock_timeout 20s", async () => {
+    const timeout = await withAdvisoryLock(conn, "decision-ledger", async (tx) => {
+      const rows = await tx.execute(sql`show lock_timeout`);
+      return (rows as unknown as { rows: Array<{ lock_timeout: string }> }).rows[0]?.lock_timeout;
+    });
+    expect(timeout).toBe("20s");
+  });
+
+  it("a lock held elsewhere past lock_timeout (55P03) answers UNAVAILABLE, busy", async () => {
+    const busy = { transaction: async () => Promise.reject(new Error("query failed", { cause: Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" }) })) } as unknown as Db;
+    await expect(withAdvisoryLock(busy, "decision-ledger", async () => "never")).rejects.toMatchObject({ code: "UNAVAILABLE", message: "busy, try again in a minute" });
+  });
+
+  it("a commit that fails after the work finished keeps the result for advisoryLock, and throws for writes through tx", async () => {
+    const failsToCommit = {
+      transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
+        await fn({ execute: async () => ({ rows: [] }) });
+        throw new Error("connection reset");
+      },
+    } as unknown as Db;
+    await expect(advisoryLock(failsToCommit, "decision-ledger")(async () => "tx_on_chain")).resolves.toBe("tx_on_chain");
+    await expect(withAdvisoryLock(failsToCommit, "funder-caps:G", async () => "row")).rejects.toThrow("connection reset");
+  });
+
+  it("callers of one name share this process's queue, whichever helper they use", async () => {
+    let inside = 0;
+    let most = 0;
+    const work = async () => {
+      inside++;
+      most = Math.max(most, inside);
+      await new Promise((r) => setTimeout(r, 5));
+      inside--;
+    };
+    await Promise.all([
+      advisoryLock(conn, "funder-caps:G")(work),
+      advisoryLock(conn, "funder-caps:G")(work),
+      withAdvisoryLock(conn, "funder-caps:G", work),
+    ]);
     expect(most).toBe(1);
   });
 

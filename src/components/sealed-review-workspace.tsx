@@ -1,5 +1,6 @@
 "use client";
 
+import { approveInChunks } from "@/components/approve-flow";
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 import {
@@ -200,7 +201,16 @@ export function SealedReviewWorkspace({ view, address }: { view: View; address: 
   }
 
   async function approveReward(): Promise<string> {
-    await payoutPost({ action: "approve", submissionIds: [view.submission.id] });
+    // A request that ran out of time answers with what it did not finish: send that again, like the funder board does.
+    await approveInChunks({
+      picks: [view.submission.id],
+      idOf: (id) => id,
+      send: async (chunk) => {
+        const json = await payoutPost({ action: "approve", submissionIds: chunk });
+        const remaining = json["remaining"];
+        return { remaining: Array.isArray(remaining) ? remaining.filter((x): x is string => typeof x === "string") : [] };
+      },
+    });
     return "Reward milestone approved after founder decision. No funds moved yet.";
   }
 

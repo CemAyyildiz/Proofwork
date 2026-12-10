@@ -8,6 +8,7 @@ import { approveForPayout, campaignForEscrow, MAX_PICKS_PER_APPROVE, confirmClos
 import { STALE_SUBMITTED_MS } from "@/services/escrow-ops";
 import { POST_RECHECK_MS } from "@/domain/post-state";
 import { FakeX } from "@/x/fake";
+import { AppError } from "@/lib/errors";
 import { makeTestDb } from "./db";
 import { LIMITS, openGate } from "./funder-wallet";
 import type { PostAuthorReader } from "@/services/submission";
@@ -362,11 +363,68 @@ describe("approve time budget and pick cap", () => {
 
   it("a run that throws after the budget is spent still releases its lease", async () => {
     const { ids } = await passed(2);
-    vi.spyOn(escrow, "markDelivered").mockRejectedValueOnce(new Error("TW answered 500"));
-    let now = 0;
-    const clock = () => (now += 400);
+    const deliver = vi.spyOn(escrow, "markDelivered").mockRejectedValueOnce(new Error("TW answered 500"));
+    const clock = () => (deliver.mock.calls.length > 0 ? 1_000 : 0);
     await expect(approveForPayout(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn, livePost, { budgetMs: 500, clock })).rejects.toThrow("TW answered 500");
     expect(await lease()).toEqual({ token: null, until: null });
+  });
+
+  it("a budget spent before the X checks returns every pick with nothing written", async () => {
+    const { ids } = await passed(2);
+    const read = vi.spyOn(escrow, "readOnChain");
+    const clock = () => (read.mock.calls.length > 0 ? 1_000 : 0);
+    const post = vi.fn(livePost);
+    const append = vi.spyOn(escrow, "appendMilestones");
+    const res = await approveForPayout(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn, post, { budgetMs: 500, clock });
+    expect(res).toEqual({ appended: 0, txHash: "", remaining: ids });
+    expect(post).not.toHaveBeenCalled();
+    expect(append).not.toHaveBeenCalled();
+    expect(await lease()).toEqual({ token: null, until: null });
+  });
+
+  it("a budget spent between deliver and approve leaves that pick delivered and in remaining", async () => {
+    const { ids } = await passed(2);
+    const deliver = vi.spyOn(escrow, "markDelivered");
+    const approveMs = vi.spyOn(escrow, "approveMilestones");
+    const clock = () => (deliver.mock.calls.length > 0 ? 1_000 : 0);
+    const res = await approveForPayout(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn, livePost, { budgetMs: 500, clock });
+    expect(res.remaining).toEqual(ids);
+    expect(approveMs).not.toHaveBeenCalled();
+    expect(await payoutOf("sub_1")).toMatchObject({ status: "delivered" });
+    await expect(approve(res.remaining)).resolves.toEqual({ appended: 0, txHash: "", remaining: [] });
+    expect(await payoutOf("sub_1")).toMatchObject({ status: "approved" });
+    expect(deliver).toHaveBeenCalledTimes(2);
+  });
+
+  it("an error carries the picks the request finished on chain", async () => {
+    const { ids } = await passed(2);
+    const real = escrow.approveMilestones.bind(escrow);
+    vi.spyOn(escrow, "approveMilestones").mockImplementation(async (id, indexes) => {
+      if (indexes[0] === 2) throw new AppError("ESCROW", "TW answered 500");
+      return real(id, indexes);
+    });
+    await expect(approve(ids)).rejects.toMatchObject({ code: "ESCROW", details: { finished: ["sub_1"] } });
+  });
+});
+
+describe("approve dry run", () => {
+  const dry = (ids: string[]) => approveForPayout(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn, livePost, { dryRun: true });
+
+  it("checks the whole selection against the funded balance, above the per-request cap, and writes nothing", async () => {
+    const { ids } = await passed(11);
+    const append = vi.spyOn(escrow, "appendMilestones");
+    await expect(dry(ids)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/cannot cover/) });
+    await expect(dry(ids.slice(0, 10))).resolves.toEqual({ appended: 0, txHash: "", remaining: [] });
+    expect(append).not.toHaveBeenCalled();
+    expect(await conn.select().from(payouts)).toEqual([]);
+    expect(await lease()).toEqual({ token: null, until: null });
+  });
+
+  it("refuses a selection X finds a removed post in", async () => {
+    const { ids } = await passed(2);
+    const gone: PostAuthorReader = async () => ({ found: false, hidden: false });
+    await expect(approveForPayout(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn, gone, { dryRun: true })).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(await conn.select().from(payouts)).toEqual([]);
   });
 });
 

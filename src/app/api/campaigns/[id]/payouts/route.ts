@@ -34,7 +34,8 @@ const winners = z
 const schema = z.discriminatedUnion("action", [
   // Per-post campaigns approve submissions; winner campaigns give places. Exactly one of the two.
   z
-    .object({ action: z.literal("approve"), submissionIds: submissionIds.optional(), winners: winners.optional() })
+    // `dryRun` checks the whole selection, any size, and writes nothing: the funder page asks it before approving in chunks.
+    .object({ action: z.literal("approve"), submissionIds: submissionIds.optional(), winners: winners.optional(), dryRun: z.boolean().optional() })
     .refine((b) => (b.submissionIds === undefined) !== (b.winners === undefined), "send either submissionIds or winners"),
   // A release is built only for the submissions the funder selected; a close takes none.
   z.discriminatedUnion("kind", [
@@ -70,7 +71,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     const escrow = getEscrow();
     switch (input.action) {
       case "approve":
-        return input.winners ? approveWinners(id, input.winners, user, escrow) : approveForPayout(id, input.submissionIds ?? [], user, escrow);
+        return input.winners
+          ? approveWinners(id, input.winners, user, escrow, undefined, undefined, { dryRun: input.dryRun ?? false })
+          : approveForPayout(id, input.submissionIds ?? [], user, escrow, undefined, undefined, { dryRun: input.dryRun ?? false });
       case "prepare":
         return input.kind === "close" ? { ops: [await prepareClose(id, user, escrow)] } : { ops: await prepareReleaseOp(id, input.submissionIds, user, escrow) };
       case "submit": {
