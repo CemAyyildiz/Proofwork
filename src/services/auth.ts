@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { and, eq, isNull } from "drizzle-orm";
 import { publicEnv } from "@/config/public-env";
 import { db, type Db } from "@/db/client";
-import { authNonces, profiles, roleGrants, sessionRevocations } from "@/db/schema";
+import { accounts, authNonces, profiles, roleGrants, sessionRevocations } from "@/db/schema";
 import { challengeMessage, pubkeySchema, verifySignedMessage } from "@/domain/wallet-auth";
 import { AppError } from "@/lib/errors";
 
@@ -60,6 +60,19 @@ export async function consumeChallenge(
     .returning({ nonce: authNonces.nonce });
   if (updated.length !== 1) throw AppError.unauthenticated("challenge already used");
   return { pubkey: pk };
+}
+
+/**
+ * Registers the wallet as an account, or moves its last-seen time on a repeat
+ * sign-in. Called only after the challenge is consumed; a failure here must
+ * fail the sign-in, so it is never caught on the way.
+ */
+export async function recordSignIn(pubkey: string, conn: Db = db, now: Date = new Date()): Promise<void> {
+  const pk = pubkeySchema.parse(pubkey);
+  await conn
+    .insert(accounts)
+    .values({ pubkey: pk, firstSeenAt: now, lastSeenAt: now })
+    .onConflictDoUpdate({ target: accounts.pubkey, set: { lastSeenAt: now } });
 }
 
 /** True when the wallet has no profile row yet: it was never asked for a profile, so the client sends it to the prompt once. */

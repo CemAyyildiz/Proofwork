@@ -1,9 +1,12 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { Keypair } from "@stellar/stellar-sdk";
+import { countDistinct, isNotNull, sql } from "drizzle-orm";
 import { createElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
-import { authNonces, campaigns, decisions, payouts, profiles, submissions, xAccounts } from "@/db/schema";
+import { accounts, authNonces, campaigns, decisions, payouts, profiles, submissions, xAccounts } from "@/db/schema";
 import { parseCsv } from "@/lib/csv";
 import { changeRole } from "@/services/access";
 import { makeTestDb } from "./db";
@@ -78,8 +81,16 @@ afterEach(async () => {
 const wallet = () => Keypair.random().publicKey();
 const as = (pubkey: string) => world.jar.set("pw_session", encodeSession(pubkey));
 
+/** A completed sign-in as the app leaves it: a used nonce and the account row (seeded out of order here, so first and last are kept apart). */
 async function signIn(pubkey: string, at: Date): Promise<void> {
   await conn.insert(authNonces).values({ nonce: `n${++n}`, pubkey, expiresAt: new Date(at.getTime() + 300_000), usedAt: at });
+  await conn
+    .insert(accounts)
+    .values({ pubkey, firstSeenAt: at, lastSeenAt: at })
+    .onConflictDoUpdate({
+      target: accounts.pubkey,
+      set: { firstSeenAt: sql`least(${accounts.firstSeenAt}, excluded.first_seen_at)`, lastSeenAt: sql`greatest(${accounts.lastSeenAt}, excluded.last_seen_at)` },
+    });
 }
 
 async function campaign(id: string, funder: string, funded: boolean, title = `Campaign ${id}`, createdAt = NOW): Promise<void> {
@@ -245,6 +256,38 @@ describe("metricsOverview", () => {
   });
 });
 
+describe("the account backfill in migration 0016", () => {
+  const dir = fileURLToPath(new URL("../../src/db/migrations", import.meta.url));
+  const file = readdirSync(dir).find((f) => f.startsWith("0016_") && f.endsWith(".sql"));
+  const backfill = readFileSync(`${dir}/${String(file)}`, "utf8")
+    .split("--> statement-breakpoint")
+    .find((stmt) => stmt.includes('INSERT INTO "account"'));
+  const run = () => conn.execute(sql.raw(String(backfill)));
+
+  it("registers each wallet with a used nonce once, first and last from its sign-ins, and is idempotent", async () => {
+    expect(backfill).toBeDefined();
+    const [a, b] = [wallet(), wallet()];
+    const nonce = (pubkey: string, usedAt: Date | null) => conn.insert(authNonces).values({ nonce: `n${++n}`, pubkey, expiresAt: NOW, usedAt });
+    await nonce(a, ago(10));
+    await nonce(a, ago(1));
+    await nonce(a, ago(5));
+    await nonce(b, ago(3));
+    await nonce(b, null);
+    await nonce(wallet(), null); // a challenge never signed: no account
+
+    await run();
+    await run();
+    const rows = await conn.select().from(accounts);
+    expect(rows).toHaveLength(2);
+    expect(rows.find((r) => r.pubkey === a)).toEqual({ pubkey: a, firstSeenAt: ago(10), lastSeenAt: ago(1) });
+    expect(rows.find((r) => r.pubkey === b)).toEqual({ pubkey: b, firstSeenAt: ago(3), lastSeenAt: ago(3) });
+
+    // The account count equals the old "Users" figure: distinct wallets with a used nonce.
+    const [old] = await conn.select({ n: countDistinct(authNonces.pubkey) }).from(authNonces).where(isNotNull(authNonces.usedAt));
+    expect((await metricsOverview({ pubkey: OPS }, conn, NOW)).summary.users).toBe(old?.n);
+  });
+});
+
 describe("metricsCsv", () => {
   async function seeded(title: string) {
     const [f, u] = [wallet(), wallet()];
@@ -341,7 +384,7 @@ describe("the metrics page", () => {
     const html = await render();
     expect(html).toContain("Download CSV");
     expect(html).toContain('href="/api/admin/metrics"');
-    expect(html).toContain("Distinct wallets with a used sign-in nonce.");
+    expect(html).toContain("Rows in account: wallets that have completed a sign-in.");
     expect(html).toContain("No campaigns yet.");
     // Ops signed in through a session cookie only, so there is no sign-in nonce yet.
     expect(html).toContain("No sign-ins yet.");

@@ -113,6 +113,13 @@
       "when": 1796860034019,
       "tag": "0015_hard_earthquake",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1796866088388,
+      "tag": "0016_smiling_magdalene",
+      "breakpoints": true
     }
   ]
 }

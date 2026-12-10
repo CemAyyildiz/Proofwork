@@ -2,15 +2,15 @@ import "server-only";
 import { and, count, countDistinct, desc, eq, isNotNull, sql, type SQL } from "drizzle-orm";
 import type { StellarNetwork } from "@/config/network";
 import type { Db } from "@/db/client";
-import { authNonces, campaigns, decisions, payouts, profiles, submissions, xAccounts } from "@/db/schema";
+import { accounts, authNonces, campaigns, decisions, payouts, profiles, submissions, xAccounts } from "@/db/schema";
 import { fromStroops, toStroops } from "@/escrow/amount";
 import { csvCell, toCsv, type CsvCell } from "@/lib/csv";
 import { requireOps } from "./access";
 
 /**
  * Usage figures for the operator, read-only and computed from the tables the
- * app already writes: used sign-in nonces, X links, submissions, decisions,
- * payouts, campaigns and profiles. Each deployment has its own database, so
+ * app already writes: accounts, used sign-in nonces (the weekly series), X
+ * links, submissions, decisions, payouts, campaigns and profiles. Each deployment has its own database, so
  * every figure is for the network it serves. Only aggregates leave this
  * module: no wallet address, contact field or per-user row.
  */
@@ -35,10 +35,10 @@ export type SummaryKey = keyof MetricsSummary;
 
 /** The summary figures in page and CSV order, each with the definition shown beside it. */
 export const SUMMARY_FIGURES: ReadonlyArray<{ key: SummaryKey; label: string; definition: string }> = [
-  { key: "users", label: "Users", definition: "Distinct wallets with a used sign-in nonce." },
-  { key: "active1d", label: "Active, 1 day", definition: "Distinct wallets with a sign-in in the last 24 hours." },
-  { key: "active7d", label: "Active, 7 days", definition: "Distinct wallets with a sign-in in the last 7 days." },
-  { key: "active30d", label: "Active, 30 days", definition: "Distinct wallets with a sign-in in the last 30 days." },
+  { key: "users", label: "Users", definition: "Rows in account: wallets that have completed a sign-in." },
+  { key: "active1d", label: "Active, 1 day", definition: "Accounts whose last sign-in was in the last 24 hours." },
+  { key: "active7d", label: "Active, 7 days", definition: "Accounts whose last sign-in was in the last 7 days." },
+  { key: "active30d", label: "Active, 30 days", definition: "Accounts whose last sign-in was in the last 30 days." },
   { key: "xVerified", label: "X-verified", definition: "Rows in x_account: wallets with a connected X account." },
   { key: "contributors", label: "Contributors", definition: "Distinct submitters." },
   { key: "approved", label: "Approved", definition: "Submissions with a PASS decision." },
@@ -140,13 +140,12 @@ export async function metricsOverview(actor: { pubkey: string }, conn: Db, now: 
   const signedIn = isNotNull(authNonces.usedAt);
   const activeSince = (days: number) => {
     const since = new Date(now.getTime() - days * DAY_MS).toISOString();
-    return sql<number>`count(distinct ${authNonces.pubkey}) filter (where ${authNonces.usedAt} > ${since}::timestamptz)`.mapWith(Number);
+    return sql<number>`count(*) filter (where ${accounts.lastSeenAt} > ${since}::timestamptz)`.mapWith(Number);
   };
 
   const [signIns] = await conn
-    .select({ users: countDistinct(authNonces.pubkey), active1d: activeSince(1), active7d: activeSince(7), active30d: activeSince(30) })
-    .from(authNonces)
-    .where(signedIn);
+    .select({ users: count(), active1d: activeSince(1), active7d: activeSince(7), active30d: activeSince(30) })
+    .from(accounts);
   const [x] = await conn.select({ n: count() }).from(xAccounts);
   const [contributors] = await conn.select({ n: countDistinct(submissions.contributorPubkey) }).from(submissions);
   const [approved] = await conn.select({ n: countDistinct(decisions.submissionId) }).from(decisions).where(eq(decisions.outcome, "PASS"));
@@ -169,8 +168,8 @@ export async function metricsOverview(actor: { pubkey: string }, conn: Db, now: 
   const firstWeek = weekOf(sql`${firsts.first}`);
   const freshPerWeek = await conn.select({ week: firstWeek, n: count() }).from(firsts).groupBy(firstWeek);
 
-  // Countries and display names, per user (a wallet with a sign-in), whether or not it has a profile row.
-  const users = conn.selectDistinct({ pubkey: authNonces.pubkey }).from(authNonces).where(signedIn).as("users");
+  // Countries and display names, per user (an account), whether or not it has a profile row.
+  const users = conn.select({ pubkey: accounts.pubkey }).from(accounts).as("users");
   const byCountry = await conn
     .select({ country: profiles.country, users: count(), named: count(profiles.displayName) })
     .from(users)

@@ -272,7 +272,7 @@ export const escrowOps = pgTable(
 
 /**
  * Login challenges. Used rows (`used_at` set) are the sign-in history the ops
- * user metrics read: do not prune them without moving those metrics to
+ * weekly series reads: do not prune them without moving that series to
  * another source first.
  */
 export const authNonces = pgTable("auth_nonce", {
@@ -280,6 +280,18 @@ export const authNonces = pgTable("auth_nonce", {
   pubkey: text("pubkey").notNull(),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   usedAt: timestamp("used_at", { withTimezone: true }),
+});
+
+/**
+ * A registered account: one row per wallet that has completed a sign-in,
+ * written at every successful verify. The wallet public key is the only
+ * account key; `first_seen_at` is set once, `last_seen_at` moves on each
+ * sign-in. Migration 0016 backfilled it from used `auth_nonce` rows.
+ */
+export const accounts = pgTable("account", {
+  pubkey: text("pubkey").primaryKey(),
+  firstSeenAt: timestamp("first_seen_at", { withTimezone: true }).notNull(),
+  lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull(),
 });
 
 /** Logout invalidates every session token issued before `revokedBefore` (tokens are stateless HMAC). */

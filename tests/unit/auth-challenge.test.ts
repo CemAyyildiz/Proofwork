@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { Keypair } from "@stellar/stellar-sdk";
+import { sql } from "drizzle-orm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
+import { accounts } from "@/db/schema";
 import { makeTestDb } from "./db";
 
 /**
@@ -42,7 +44,7 @@ beforeAll(() => {
   vi.stubEnv("SESSION_SECRET", "s".repeat(43));
 });
 
-const { consumeChallenge, issueChallenge } = await import("@/services/auth");
+const { consumeChallenge, issueChallenge, recordSignIn } = await import("@/services/auth");
 const { decodeSession, encodeSession } = await import("@/lib/session");
 const challengeRoute = await import("@/app/api/auth/challenge/route");
 const verifyRoute = await import("@/app/api/auth/verify/route");
@@ -129,6 +131,51 @@ describe("login challenge", () => {
     expect(decodeSession(world.jar.get(COOKIE))?.pk).toBe(kp.publicKey());
     // A first sign-in: no profile row yet, so the client sends the wallet to the prompt.
     expect(await ok.json()).toEqual({ pubkey: kp.publicKey(), roles: [], needsProfile: true });
+  });
+});
+
+describe("account registration", () => {
+  /** Challenge and verify through the real routes; returns the verify response. */
+  async function signInVia(kp: Keypair): Promise<Response> {
+    const res = await challengeRoute.POST(post(`https://${HOST}/api/auth/challenge`, { pubkey: kp.publicKey() }));
+    const { nonce, message } = (await res.json()) as { nonce: string; message: string };
+    return verifyRoute.POST(post(`https://${HOST}/api/auth/verify`, { pubkey: kp.publicKey(), nonce, signature: sign(kp, message) }));
+  }
+
+  it("registers a wallet at its first sign-in and only moves last-seen on the next", async () => {
+    const kp = Keypair.random();
+    // A challenge that is never signed registers nothing.
+    await challengeRoute.POST(post(`https://${HOST}/api/auth/challenge`, { pubkey: Keypair.random().publicKey() }));
+    expect(await conn.select().from(accounts)).toEqual([]);
+
+    expect((await signInVia(kp)).status).toBe(200);
+    const [first] = await conn.select().from(accounts);
+    expect(first?.pubkey).toBe(kp.publicKey());
+    expect(first?.firstSeenAt.getTime()).toBe(first?.lastSeenAt.getTime());
+
+    await new Promise((r) => setTimeout(r, 5));
+    expect((await signInVia(kp)).status).toBe(200);
+    const rows = await conn.select().from(accounts);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.firstSeenAt).toEqual(first?.firstSeenAt);
+    expect(rows[0]?.lastSeenAt.getTime()).toBeGreaterThan(first?.lastSeenAt.getTime() ?? Infinity);
+  });
+
+  it("sets first = last on insert and moves only last afterwards", async () => {
+    const pk = Keypair.random().publicKey();
+    const t1 = new Date("2026-12-01T10:00:00Z");
+    const t2 = new Date("2026-12-09T10:00:00Z");
+    await recordSignIn(pk, conn, t1);
+    await recordSignIn(pk, conn, t2);
+    expect(await conn.select().from(accounts)).toEqual([{ pubkey: pk, firstSeenAt: t1, lastSeenAt: t2 }]);
+    await expect(recordSignIn("not-a-key", conn, t2)).rejects.toThrow();
+  });
+
+  it("fails the sign-in without a session cookie when the account cannot be written", async () => {
+    await conn.execute(sql`drop table "account"`);
+    const res = await signInVia(Keypair.random());
+    expect(res.status).toBeGreaterThanOrEqual(500);
+    expect(world.jar.has(COOKIE)).toBe(false);
   });
 });
 

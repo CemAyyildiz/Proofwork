@@ -3,7 +3,7 @@ import { pubkeySchema } from "@/domain/wallet-auth";
 import { clientIp, jsonRoute, requestHost } from "@/lib/http";
 import { enforce, limiters } from "@/lib/ratelimit";
 import { setSessionCookie } from "@/lib/session";
-import { consumeChallenge, needsProfile, rolesFor } from "@/services/auth";
+import { consumeChallenge, needsProfile, recordSignIn, rolesFor } from "@/services/auth";
 
 export const runtime = "nodejs";
 
@@ -17,7 +17,8 @@ export const POST = jsonRoute(schema, async (input, req) => {
   await enforce(limiters.auth, `verify:${clientIp(req)}:${input.pubkey}`);
   await enforce(limiters.authIp, `verify:ip:${clientIp(req)}`);
   const { pubkey } = await consumeChallenge(input, requestHost(req));
-  // Read everything the answer needs first: a failed read must not leave a session cookie behind a login error.
+  // Register the account and read everything the answer needs first: a failed write or read must not leave a session cookie behind a login error.
+  await recordSignIn(pubkey);
   const roles = [...(await rolesFor(pubkey, null))];
   const prompt = await needsProfile(pubkey);
   await setSessionCookie(pubkey);
