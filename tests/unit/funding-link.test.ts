@@ -303,6 +303,7 @@ describe("review queue and decision", () => {
     for (const q of queue) {
       expect(Object.keys(q).sort()).toEqual([
         "campaign",
+        "postHiddenSince",
         "postLatestId",
         "postMissingSince",
         "priorDecision",
@@ -496,6 +497,7 @@ describe("review card", () => {
           priorDecision: null,
           sharedFundingCount,
           postMissingSince,
+          postHiddenSince: null,
           postLatestId,
           xOtherWallets,
         },

@@ -6,13 +6,20 @@ import { pubkeySchema } from "@/domain/wallet-auth";
 import { AppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import { requireOps } from "./access";
+import { revokeSessionsIn } from "./sessions";
 
 /**
- * Ops blocking a wallet. A blocked wallet can still sign in and read; the
- * services that submit, connect X, request funder access and appeal refuse it
- * through `assertNotBlocked`. Its past decisions and payouts stay as they are,
- * and its roles are left to the access tools. Every block and unblock writes
- * an access-log entry in the same transaction.
+ * Ops blocking a wallet. A blocked wallet can still sign in and read; every
+ * service that acts for a wallet refuses it through `assertNotBlocked`:
+ * submitting, connecting X, requesting funder access, appealing, reviewing
+ * (sealed rounds included), creating, deploying and funding a campaign,
+ * approving payouts, returning a remainder, and ops work (role changes,
+ * funder-request decisions, blocks). A funder-request approval and a role
+ * grant refuse a blocked target wallet too, and an approval refuses a pick
+ * whose contributor is blocked. Its past decisions and payouts stay as they
+ * are, and its roles are left to the access tools. Every block and unblock
+ * writes an access-log entry in the same transaction, and a block also ends
+ * the wallet's sessions there.
  *
  * `services/access.ts` calls `assertNotBlocked` and runs in scripts too, so
  * this module does not import "server-only" and every function takes its
@@ -55,6 +62,11 @@ export async function assertNotBlocked(pubkey: string, conn: Db): Promise<void> 
   if (await blockState(pubkey, conn)) throw new AppError("FORBIDDEN", "this wallet is blocked", { reason: "blocked" });
 }
 
+/** The refusal of an approval pick whose contributor is blocked, naming the submission. */
+export function blockedContributor(shortId: string): AppError {
+  return AppError.conflict(`${shortId}: this contributor's wallet is blocked`);
+}
+
 /** True for the error `assertNotBlocked` throws. */
 export function isBlockedError(e: unknown): boolean {
   return e instanceof AppError && e.code === "FORBIDDEN" && e.details?.["reason"] === "blocked";
@@ -65,6 +77,7 @@ export function isBlockedError(e: unknown): boolean {
  * not by an ops wallet that is blocked. A wallet that never signed in gets
  * its account row here, with no seen times, so it does not count as
  * registered. Blocking a wallet already blocked is refused and changes nothing.
+ * Every session the wallet holds ends with the block, as on logout.
  */
 export async function blockWallet(input: BlockInput, actor: { pubkey: string }, conn: Db, now: Date = new Date()): Promise<void> {
   const { pubkey, reason } = parse(blockSchema, input);
@@ -80,6 +93,7 @@ export async function blockWallet(input: BlockInput, actor: { pubkey: string }, 
       .returning({ pubkey: accounts.pubkey });
     if (changed.length === 0) throw AppError.conflict("this wallet is already blocked");
     await tx.insert(accessLog).values({ id: newId("acl"), pubkey, role: null, action: "block", actorPubkey: actor.pubkey, via: "admin", reason, at: now });
+    await revokeSessionsIn(pubkey, tx);
   });
 }
 

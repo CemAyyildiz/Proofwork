@@ -30,8 +30,9 @@ import { POSTS_PER_LOOKUP, type PostAuthor, type XPort } from "./port";
  *   - the reply always carries the post's `text`, and the expansion adds the
  *     author's handle and name under `includes`: none of it is parsed
  *   - a missing or deleted post is a problem of type `.../resource-not-found`
- *     and a protected one `.../not-authorized-for-resource`, in `errors` on a
- *     200 or as the body of a 4xx
+ *     and one whose author is protected or suspended
+ *     `.../not-authorized-for-resource`, in `errors` on a 200 or as the body
+ *     of a 4xx; the second is answered as hidden, never as not found
  *   - 429 carries `x-rate-limit-reset`, a Unix timestamp
  * Not exercised against X yet: the first live call must confirm this shape.
  *
@@ -42,9 +43,9 @@ import { POSTS_PER_LOOKUP, type PostAuthor, type XPort } from "./port";
  *     problems under `errors[]`, each with a `type` and an optional
  *     `resource_id`
  *   - only `data[].id`, `data[].author_id`, `errors[].resource_id` and
- *     `errors[].type` are parsed; a not-found or not-authorized problem naming
- *     an asked ID is "not found", and an ID in neither list stays unknown
- *     (`resource-unavailable` included: it is not an answer)
+ *     `errors[].type` are parsed; a not-found problem naming an asked ID is
+ *     "not found", a not-authorized one "hidden", and an ID in neither list
+ *     stays unknown (`resource-unavailable` included: it is not an answer)
  * Confirmed live on 2026-12-10 with one read-only call.
  *
  * Edit history, read from docs.x.com (edit posts) on 2026-12-10 and seen in
@@ -78,8 +79,18 @@ const editHistory = z.unknown().optional();
 /** `text`, `includes` and every other field of the reply are stripped here. */
 const postSchema = z.object({ data: z.object({ author_id: xUserIdSchema, edit_history_tweet_ids: editHistory }) });
 
-/** X saying the post is not there to be read: missing, deleted or protected. Older replies name the twitter.com host. */
-const NOT_VISIBLE = /^https:\/\/api\.(?:x|twitter)\.com\/2\/problems\/(?:resource-not-found|not-authorized-for-resource)$/;
+/** X saying the post is not there: missing or deleted. Older replies name the twitter.com host. */
+const NOT_FOUND = /^https:\/\/api\.(?:x|twitter)\.com\/2\/problems\/resource-not-found$/;
+/** X saying the post is there but not for the app to read: its author is protected or suspended. Not a deletion. */
+const NOT_AUTHORIZED = /^https:\/\/api\.(?:x|twitter)\.com\/2\/problems\/not-authorized-for-resource$/;
+
+/** What a problem type answers about a post, or undefined when it is not an answer. A not-authorized problem wins, so a mixed answer is never a deletion. */
+function noPostAnswer(types: readonly string[]): PostAuthor | undefined {
+  if (types.some((t) => NOT_AUTHORIZED.test(t))) return { found: false, hidden: true };
+  if (types.some((t) => NOT_FOUND.test(t))) return { found: false, hidden: false };
+  return undefined;
+}
+
 const problem = z.object({ type: z.string() });
 /** A reply with no post in it and a problem, either as the body itself or under `errors`. Only `type` is read. */
 const noPostSchema = z.union([
@@ -205,7 +216,8 @@ export class XApi implements XPort {
       }
     }
     const problems = noPostSchema.safeParse(json);
-    if (problems.success && problems.data.some((p) => NOT_VISIBLE.test(p.type))) return { found: false };
+    const answer = problems.success ? noPostAnswer(problems.data.map((p) => p.type)) : undefined;
+    if (answer) return answer;
     throw failed("post", { reason: status === 200 ? "body" : "status", status });
   }
 
@@ -225,8 +237,13 @@ export class XApi implements XPort {
 
     const out = new Map<string, PostAuthor>();
     // A problem first, so a post X lists as found wins over any problem naming the same ID.
+    const problemsOf = new Map<string, string[]>();
     for (const p of body.data.errors ?? []) {
-      if (p.resource_id !== undefined && asked.has(p.resource_id) && NOT_VISIBLE.test(p.type)) out.set(p.resource_id, { found: false });
+      if (p.resource_id !== undefined && asked.has(p.resource_id)) problemsOf.set(p.resource_id, [...(problemsOf.get(p.resource_id) ?? []), p.type]);
+    }
+    for (const [id, types] of problemsOf) {
+      const answer = noPostAnswer(types);
+      if (answer) out.set(id, answer);
     }
     const posts = (body.data.data ?? []).map((p) => ({ id: p.id, authorId: p.author_id, chain: editChain(p.edit_history_tweet_ids, "posts") }));
     // A newer version returned for an asked ID still answers for it (the docs conflict on which version comes back).

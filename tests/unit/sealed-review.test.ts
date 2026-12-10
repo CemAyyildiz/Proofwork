@@ -10,7 +10,7 @@ import {
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Db } from "@/db/client";
-import { campaigns, decisions, sealedReviewAssignments, sealedReviews, submissions } from "@/db/schema";
+import { accounts, campaigns, decisions, sealedReviewAssignments, sealedReviews, submissions } from "@/db/schema";
 import type { EscrowPort } from "@/escrow/port";
 import { sealedAssessmentJson, type SealedAssessment } from "@/domain/sealed-review";
 import { FakeDecisionLedger } from "@/ledger/decision-ledger";
@@ -20,6 +20,7 @@ import {
   prepareSealedReview,
   recordSealedClear,
   recordSealedCommit,
+  recordSealedReveal,
   registerSealedReview,
   sealedReviewView,
   type ReceiptGateway,
@@ -312,5 +313,33 @@ describe("sealed dual review", () => {
     expect(ledger.commits).toHaveLength(1);
     expect((await conn.select().from(decisions))[0]).toMatchObject({ id: final.decisionId, reviewerPubkey: R1, note: "Campaign creator independently agrees." });
     expect((await conn.select().from(sealedReviews).where(eq(sealedReviews.id, round.id)))[0]).toMatchObject({ status: "finalized", finalDecisionId: final.decisionId });
+  });
+});
+
+describe("a blocked wallet in a sealed review", () => {
+  const BLOCKED = { code: "FORBIDDEN", details: { reason: "blocked" } };
+  const block = (pubkey: string) => conn.insert(accounts).values({ pubkey, blockedAt: new Date(), blockedReason: "spam ring", blockedBy: "G_OPS" });
+
+  it("cannot open one", async () => {
+    await block(FUNDER);
+    await expect(prepared()).rejects.toMatchObject(BLOCKED);
+    expect(await conn.select().from(sealedReviews)).toEqual([]);
+  });
+
+  it("cannot register, commit, reveal, clear or finalize, and the round is left as it was", async () => {
+    const round = await prepared();
+    const g = gateway(baseReceipt(round));
+    await block(FUNDER);
+    await block(R1);
+    const progress = (action: "commit" | "reveal" | "clear", txHash: string) => ({ action, sealedReviewId: round.id, txHash });
+    await expect(registerSealedReview({ action: "register", sealedReviewId: round.id, roundId: ROUND_ID, txHash: "a".repeat(64) }, { pubkey: FUNDER }, g, conn, authority)).rejects.toMatchObject(BLOCKED);
+    await expect(recordSealedCommit(progress("commit", "b".repeat(64)), { pubkey: R1 }, g, conn, authority)).rejects.toMatchObject(BLOCKED);
+    await expect(recordSealedReveal(progress("reveal", "c".repeat(64)), { pubkey: FUNDER }, g, conn, authority)).rejects.toMatchObject(BLOCKED);
+    await expect(recordSealedClear(progress("clear", "d".repeat(64)), { pubkey: R1 }, g, conn, authority)).rejects.toMatchObject(BLOCKED);
+    const ledger = new FakeDecisionLedger();
+    await expect(finalizeSealedReview({ action: "finalize", sealedReviewId: round.id, selectedReviewer: R1 }, { pubkey: R1 }, ledger, conn, authority, livePost)).rejects.toMatchObject(BLOCKED);
+    expect(ledger.commits).toHaveLength(0);
+    expect((await conn.select().from(sealedReviews).where(eq(sealedReviews.id, round.id)))[0]).toMatchObject({ status: "draft", roundId: null });
+    expect((await conn.select().from(sealedReviewAssignments)).every((a) => a.commitTxHash === null && a.revealTxHash === null)).toBe(true);
   });
 });

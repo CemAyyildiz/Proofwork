@@ -15,6 +15,7 @@ import { newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
 import { readFunderAccount, type FunderAccount } from "@/wallet/onboarding";
 import { campaignOwnedBy, findOp, OpUnresolved, prepareOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
+import { assertNotBlocked } from "./moderation";
 import { countSubmissionsByCampaign } from "./submission-counts";
 import { publicEnv } from "@/config/public-env";
 
@@ -136,6 +137,7 @@ export async function createCampaign(
   limits: FunderLimits,
   conn: Db = db,
 ): Promise<Campaign> {
+  await assertNotBlocked(actor.pubkey, conn);
   const pinned = actor.pinnedDisputeResolver ?? null;
   if (pinned && input.disputeResolverPubkey !== pinned) {
     throw AppError.validation("dispute resolver must be Proofwork's resolver key on this deployment");
@@ -332,6 +334,7 @@ export async function prepareDeploy(
   gate: { limits: FunderLimits; account: FunderAccountReader },
   conn: Db = db,
 ): Promise<PreparedOp> {
+  await assertNotBlocked(actor.pubkey, conn);
   const c = await campaignOwnedBy(campaignId, actor.pubkey, conn);
   if (c.escrowContractId) throw AppError.conflict("escrow already deployed");
   return prepareOp(
@@ -374,6 +377,7 @@ export async function confirmDeploy(
   limits: FunderLimits,
   conn: Db = db,
 ): Promise<{ txHash: string; contractId: string }> {
+  await assertNotBlocked(actor.pubkey, conn);
   const c = await campaignOwnedBy(input.campaignId, actor.pubkey, conn);
   // Deploys prepared for several drafts while under the caps must not all go out, so the caps are
   // checked again while this one is still unsent. An op past `intent` gets `submitOp`'s own answer.
@@ -417,6 +421,7 @@ export async function prepareFund(
   account: FunderAccountReader,
   conn: Db = db,
 ): Promise<PreparedOp> {
+  await assertNotBlocked(actor.pubkey, conn);
   const c = await campaignOwnedBy(campaignId, actor.pubkey, conn);
   if (!c.escrowContractId) throw AppError.conflict("deploy the escrow first");
   if (c.fundedAt) throw AppError.conflict("campaign already funded");

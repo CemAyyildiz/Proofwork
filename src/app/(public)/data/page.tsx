@@ -45,7 +45,7 @@ const ROWS: Row[] = [
     erase: "Settings › X account › Disconnect. The connection history stays.",
   },
   {
-    what: "Submissions: the post link (which contains your X handle) and ID, the X account ID it was checked against, the account that created your wallet (read from Stellar), and when X last found or missed the post",
+    what: "Submissions: the post link (which contains your X handle) and ID, the X account ID it was checked against, the account that created your wallet (read from Stellar), and when X last found the post, missed it, or reported it not visible because the account is protected or suspended",
     why: "To review the post, pay it, and notice when it is deleted on X.",
     who: "Reviewers, the campaign's funder and the operator. A reviewed post is linked from its public decision record, and a passed one from your public page, until it is removed from X.",
     erase: "Not erasable: decisions and payouts depend on it.",

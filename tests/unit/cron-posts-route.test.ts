@@ -107,7 +107,7 @@ describe("POST /api/cron/posts", () => {
     const res = await call(r, `Bearer ${SECRET}`);
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
-    expect(await res.json()).toEqual({ checked: 2, live: 1, missing: 1, removed: 0, failed: 0 });
+    expect(await res.json()).toEqual({ checked: 2, live: 1, missing: 1, hidden: 0, removed: 0, failed: 0 });
     expect(x.batches).toHaveLength(1);
   });
 
@@ -116,7 +116,7 @@ describe("POST /api/cron/posts", () => {
     const r = await route(SECRET);
     const res = await call(r, `Bearer ${SECRET}`);
     expect(res.status).toBe(502);
-    expect(await res.json()).toEqual({ checked: 0, live: 0, missing: 0, removed: 0, failed: 2 });
+    expect(await res.json()).toEqual({ checked: 0, live: 0, missing: 0, hidden: 0, removed: 0, failed: 2 });
     expect((await conn.select().from(submissions)).every((s) => s.postCheckedAt === null)).toBe(true);
   });
 

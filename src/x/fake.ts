@@ -7,7 +7,9 @@ import { POSTS_PER_LOOKUP, type PostAuthor, type XPort } from "./port";
  * `approveAs`, or fails the way the adapter does when X does not answer.
  * `postAuthor` and `postsStatus` answer from the posts added with `addPost`;
  * a post that was never added is one X cannot find. `editPost` adds a newer
- * version, which every older version then names as its latest.
+ * version, which every older version then names as its latest. `hidePost`
+ * makes a post answer as hidden (protected or suspended author) until
+ * `showPost`.
  */
 export class FakeX implements XPort {
   /** every `identify` call that reached "X" */
@@ -21,6 +23,8 @@ export class FakeX implements XPort {
   /** Every version's edit chain, oldest first; a post never edited has none. */
   private readonly chains = new Map<string, string[]>();
   private postsDown = false;
+  /** Posts whose author is protected or suspended: X answers not-authorized. */
+  private readonly hidden = new Set<string>();
 
   /** The X account that approves the next connections. */
   approveAs(xUserId: string): void {
@@ -54,9 +58,20 @@ export class FakeX implements XPort {
     }
   }
 
+  /** The post's author turns protected or is suspended: lookups answer hidden, not deleted. */
+  hidePost(postId: string): void {
+    this.hidden.add(postId);
+  }
+
+  /** The author is public again: lookups answer as before. */
+  showPost(postId: string): void {
+    this.hidden.delete(postId);
+  }
+
   private answer(postId: string): PostAuthor {
+    if (this.hidden.has(postId)) return { found: false, hidden: true };
     const authorId = this.posts.get(postId);
-    if (authorId === undefined) return { found: false };
+    if (authorId === undefined) return { found: false, hidden: false };
     const newest = this.chains.get(postId)?.at(-1);
     return { found: true, authorId, latestId: newest === undefined || newest === postId ? null : newest };
   }

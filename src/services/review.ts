@@ -52,6 +52,8 @@ export interface QueueItem {
   sharedFundingCount: number | null;
   /** First not-found answer from X still standing: the post is being re-checked. Null when X last found it. */
   postMissingSince: Date | null;
+  /** X answered that the post's author is protected or suspended, since then; PASS is refused while it lasts. Null when not hidden. */
+  postHiddenSince: Date | null;
   /** The post's newest version when X last found it edited after submission; null when it was not. */
   postLatestId: string | null;
   /**
@@ -161,6 +163,7 @@ export async function reviewQueue(conn: Db = db, publicSources: ReadonlySet<stri
     priorDecision: priorBySub.get(r.s.id) ?? null,
     sharedFundingCount: shared.get(r.s.id) ?? null,
     postMissingSince: r.s.postMissingAt,
+    postHiddenSince: r.s.postHiddenAt,
     postLatestId: r.s.postLatestId,
     xOtherWallets: otherWallets(r.s),
   }));
@@ -227,7 +230,7 @@ export const ENVELOPE_EXPIRY_MARGIN_MS = 60_000;
  * reason from it.
  *
  * Before a PASS, X is asked whether the post still exists
- * (`checkSubmissionPost`); a post that is missing or removed refuses the PASS.
+ * (`checkSubmissionPost`); a post that is missing, hidden (protected or suspended author) or removed refuses the PASS.
  * The check is skipped while an intent is held, so a commit that may already
  * be on chain is always resumed.
  */
@@ -239,6 +242,8 @@ export async function decide(
   authority: DecideAuthority = {},
   postAuthor: PostAuthorReader = xPostAuthorReader,
 ): Promise<Decision> {
+  // A blocked wallet records no decision, through the reviewer path or a sealed round's finalize.
+  await assertNotBlocked(actor.pubkey, conn);
   const reason = validateReason(input.signals, input.reasonCode);
   if (!reason.ok) throw AppError.validation(reason.message);
   const { outcome } = evaluate(input.signals);

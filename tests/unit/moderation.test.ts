@@ -60,10 +60,10 @@ beforeAll(() => {
 });
 
 const { assertNotBlocked, BLOCKED_LIMIT, blockState, blockWallet, blockedWallets, unblockWallet } = await import("@/services/moderation");
-const { recordSignIn } = await import("@/services/auth");
+const { isRevoked, recordSignIn } = await import("@/services/auth");
 const { publicTotals } = await import("@/services/public-directory");
 const { metricsOverview } = await import("@/services/metrics");
-const { changeRole, requestFunderAccess } = await import("@/services/access");
+const { changeRole, decideRequest, requestFunderAccess } = await import("@/services/access");
 const { createSubmission } = await import("@/services/submission");
 const { decide, decideSchema, requestAppeal, reviewQueue } = await import("@/services/review");
 const { bindXAccount, finishConnect, startConnect } = await import("@/services/x-account");
@@ -239,6 +239,19 @@ describe("blockWallet / unblockWallet", () => {
     expect(await conn.select().from(roleGrants).where(eq(roleGrants.pubkey, WALLET))).toHaveLength(1);
   });
 
+  it("block ends every session the wallet holds, as logout does; a refused block ends none", async () => {
+    const issuedBefore = new Date(Date.now() - 1000);
+    expect(await isRevoked(WALLET, issuedBefore, conn)).toBe(false);
+    await blockWallet({ pubkey: WALLET, reason: REASON }, ops(), conn);
+    expect(await isRevoked(WALLET, issuedBefore, conn)).toBe(true);
+    // A sign-in after the block gets a working session: the wallet can still read.
+    expect(await isRevoked(WALLET, new Date(Date.now() + 1000), conn)).toBe(false);
+
+    await expect(blockWallet({ pubkey: WALLET, reason: REASON }, ops(), conn)).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(blockWallet({ pubkey: OPS, reason: REASON }, ops(), conn)).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(await isRevoked(OPS, issuedBefore, conn)).toBe(false);
+  });
+
   it("assertNotBlocked refuses a blocked wallet with 403 and passes others", async () => {
     await assertNotBlocked(WALLET, conn);
     await blockWallet({ pubkey: WALLET, reason: REASON }, ops(), conn);
@@ -367,6 +380,48 @@ describe("a blocked wallet", () => {
     await unblockWallet({ pubkey: WALLET }, ops(), conn);
     await requestAppeal("sub_1", { pubkey: WALLET }, conn);
     expect((await conn.select().from(submissions))[0]?.status).toBe("appealed");
+  });
+
+  it("as a reviewer records no decision: nothing signed, nothing stored, the submission stays pending", async () => {
+    const s = await submit();
+    await conn.insert(roleGrants).values({ pubkey: OTHER, role: "reviewer" });
+    await blockWallet({ pubkey: OTHER, reason: REASON }, ops(), conn);
+    const ledger = new FakeLedger();
+    const body = decideSchema.parse({ submissionId: s.id, signals: ALL_PASS, reasonCode: "R00_PASS", note: "Looks fine", secondsTotal: 30 });
+    await expect(decide(body, { pubkey: OTHER }, ledger, conn, {}, reader)).rejects.toMatchObject({ code: "FORBIDDEN", message: "this wallet is blocked" });
+    expect(ledger.signed).toEqual([]);
+    expect(await conn.select().from(decisions)).toEqual([]);
+    expect((await conn.select().from(submissions))[0]?.status).toBe("pending");
+  });
+
+  it("is granted no role, by ops or by the script, and cannot have its funder request approved; a rejection and a revoke still work", async () => {
+    await conn.insert(roleGrants).values({ pubkey: WALLET, role: "reviewer" });
+    const request = await requestFunderAccess({ team: "Lumen Labs", note: "A campaign." }, { pubkey: WALLET }, conn);
+    await block();
+    const roles = async () => (await conn.select().from(roleGrants).where(eq(roleGrants.pubkey, WALLET))).map((r) => r.role);
+    await expect(changeRole({ pubkey: WALLET, role: "funder", action: "grant" }, { via: "admin", pubkey: OPS }, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(changeRole({ pubkey: WALLET, role: "ops", action: "grant" }, { via: "script" }, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(decideRequest({ requestId: request.id, decision: "approve" }, ops(), conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect((await conn.select().from(funderRequests))[0]?.status).toBe("pending");
+    expect(await roles()).toEqual(["reviewer"]);
+
+    expect((await decideRequest({ requestId: request.id, decision: "reject" }, ops(), conn)).status).toBe("rejected");
+    expect(await changeRole({ pubkey: WALLET, role: "reviewer", action: "revoke" }, { via: "admin", pubkey: OPS }, conn)).toBe(true);
+    expect(await roles()).toEqual([]);
+  });
+
+  it("as ops cannot grant, revoke or decide a funder request", async () => {
+    const request = await requestFunderAccess({ team: "Lumen Labs", note: "A campaign." }, { pubkey: WALLET }, conn);
+    const OPS2 = Keypair.random().publicKey();
+    await changeRole({ pubkey: OPS2, role: "ops", action: "grant" }, { via: "script" }, conn);
+    await blockWallet({ pubkey: OPS2, reason: REASON }, ops(), conn);
+    const blockedOps = { via: "admin" as const, pubkey: OPS2 };
+    await expect(changeRole({ pubkey: OTHER, role: "reviewer", action: "grant" }, blockedOps, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(changeRole({ pubkey: OPS, role: "ops", action: "revoke" }, blockedOps, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(decideRequest({ requestId: request.id, decision: "approve" }, { pubkey: OPS2 }, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(decideRequest({ requestId: request.id, decision: "reject" }, { pubkey: OPS2 }, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect((await conn.select().from(funderRequests))[0]?.status).toBe("pending");
+    expect(await conn.select().from(roleGrants).where(eq(roleGrants.pubkey, OTHER))).toEqual([]);
   });
 
   it("keeps a pending submission in the queue, and it can still be decided", async () => {

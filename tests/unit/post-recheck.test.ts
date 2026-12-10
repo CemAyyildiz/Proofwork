@@ -59,6 +59,8 @@ const { checkSubmissionPost } = await import("@/services/post-check");
 const { createSubmission, mySubmission, publicCampaign } = await import("@/services/submission");
 const { default: VerifyPage } = await import("@/app/(public)/verify/[id]/page");
 const { SubmissionPanel } = await import("@/components/site/submission-panel");
+const { ReviewCard } = await import("@/components/review-card");
+const { emptyDraft } = await import("@/components/review-state");
 
 /** Lands every record it is given. */
 class FakeLedger implements DecisionLedger {
@@ -219,6 +221,64 @@ describe("review queue", () => {
     expect((await reviewQueue(conn, new Set())).map((q) => [q.submissionId, q.postMissingSince])).toEqual([["sub_1", since]]);
     await conn.update(submissions).set({ postRemovedAt: new Date() }).where(eq(submissions.id, "sub_1"));
     expect(await reviewQueue(conn, new Set())).toEqual([]);
+  });
+});
+
+describe("a protected or suspended author", () => {
+  const HIDDEN_MESSAGE = "Post not visible on X (protected or suspended account)";
+
+  it("refuses the PASS with its own message, marks the post hidden, signs nothing, and never removes it", async () => {
+    x.hidePost(POST);
+    // A first not-found long ago: a deletion would now be final, a hidden answer is not.
+    await missingLongAgo();
+    for (let i = 0; i < 3; i++) await expect(pass()).rejects.toMatchObject({ code: "CONFLICT", message: HIDDEN_MESSAGE });
+    const s = await sub();
+    expect(s?.postHiddenAt).toBeInstanceOf(Date);
+    expect(s).toMatchObject({ status: "pending", postMissingAt: null, postRemovedAt: null, withdrawnAt: null });
+    expect(ledger.signed).toEqual([]);
+    expect(await conn.select().from(decisionIntents)).toEqual([]);
+  });
+
+  it("a FAIL is still recorded while the post is hidden", async () => {
+    x.hidePost(POST);
+    expect((await fail()).outcome).toBe("FAIL");
+  });
+
+  it("once the account is visible again the PASS goes through and the mark is cleared", async () => {
+    x.hidePost(POST);
+    await expect(pass()).rejects.toMatchObject({ message: HIDDEN_MESSAGE });
+    x.showPost(POST);
+    expect((await pass()).outcome).toBe("PASS");
+    expect(await sub()).toMatchObject({ status: "decided", postHiddenAt: null });
+  });
+
+  it("the queue keeps the item and flags it hidden, and the card says why", async () => {
+    const since = new Date(Date.now() - 60_000);
+    await conn.update(submissions).set({ postHiddenAt: since }).where(eq(submissions.id, "sub_1"));
+    const [q] = await reviewQueue(conn, new Set());
+    expect(q).toMatchObject({ submissionId: "sub_1", postHiddenSince: since, postMissingSince: null });
+    if (!q) throw new Error("queue is empty");
+    const html = renderToStaticMarkup(
+      createElement(ReviewCard, {
+        item: {
+          ...q,
+          submittedAt: q.submittedAt.toISOString(),
+          campaign: { ...q.campaign, deadlineAt: q.campaign.deadlineAt.toISOString() },
+          priorDecision: null,
+          postMissingSince: null,
+          postHiddenSince: since.toISOString(),
+        },
+        draft: emptyDraft(),
+        now: Date.now(),
+        busy: false,
+        error: null,
+        onSignal: () => undefined,
+        onDraft: () => undefined,
+        onRecord: () => undefined,
+      }),
+    );
+    expect(html).toContain(HIDDEN_MESSAGE);
+    expect(html).not.toContain("Post not found on X");
   });
 });
 

@@ -149,6 +149,12 @@ export const submissions = pgTable(
     /** First not-found answer from X still unanswered by a found one. Null = not suspect. */
     postMissingAt: timestamp("post_missing_at", { withTimezone: true }),
     /**
+     * First answer from X that the post is not visible to the app because its
+     * author is protected or suspended, still unanswered by a found or
+     * not-found one. Not a deletion: it never leads to removal. Null = not hidden.
+     */
+    postHiddenAt: timestamp("post_hidden_at", { withTimezone: true }),
+    /**
      * A second not-found at least 10 minutes after the first (domain/post-state.ts).
      * Final: the row is kept and its link leaves public pages. Null = live.
      */

@@ -30,7 +30,7 @@ type Status = "pending" | "decided" | "appealed" | "paid" | "rejected";
 /** Submission `n`, post `100n`, live on X unless `onX` is false. */
 async function sub(
   n: number,
-  opts: { status?: Status; campaign?: string; checked?: Date | null; missing?: Date | null; removed?: Date | null; onX?: boolean } = {},
+  opts: { status?: Status; campaign?: string; checked?: Date | null; missing?: Date | null; hidden?: Date | null; removed?: Date | null; onX?: boolean } = {},
 ): Promise<string> {
   const id = `sub_${n}`;
   const post = `${100 + n}`;
@@ -44,6 +44,7 @@ async function sub(
     status: opts.status ?? "pending",
     postCheckedAt: opts.checked ?? null,
     postMissingAt: opts.missing ?? null,
+    postHiddenAt: opts.hidden ?? null,
     postRemovedAt: opts.removed ?? null,
   });
   if (opts.onX !== false) x.addPost(post, "111");
@@ -193,7 +194,7 @@ describe("sweepPosts: what is due", () => {
     expect(asked()).toHaveLength(1000);
     expect(asked()).toContain(postOf(1001));
     expect(asked()).not.toContain(postOf(1));
-    expect(counts).toEqual({ checked: 1000, live: 1000, missing: 0, removed: 0, failed: 0 });
+    expect(counts).toEqual({ checked: 1000, live: 1000, missing: 0, hidden: 0, removed: 0, failed: 0 });
   });
 });
 
@@ -202,7 +203,7 @@ describe("sweepPosts: answers", () => {
     await sub(1, { missing: at(-5 * MIN), checked: at(-5 * MIN) });
     const counts = await sweepPosts(reader, conn, T0);
     expect(await row("sub_1")).toMatchObject({ postCheckedAt: T0, postMissingAt: null, postRemovedAt: null, status: "pending" });
-    expect(counts).toEqual({ checked: 1, live: 1, missing: 0, removed: 0, failed: 0 });
+    expect(counts).toEqual({ checked: 1, live: 1, missing: 0, hidden: 0, removed: 0, failed: 0 });
   });
 
   it("not found: missing first, removed and withdrawn when missing for 10 minutes or more", async () => {
@@ -213,7 +214,7 @@ describe("sweepPosts: answers", () => {
     expect(await row("sub_1")).toMatchObject({ postCheckedAt: T0, postMissingAt: T0, postRemovedAt: null, status: "pending", withdrawnAt: null });
     expect(await row("sub_2")).toMatchObject({ postRemovedAt: T0, status: "rejected", withdrawnAt: T0 });
     expect(await row("sub_3")).toMatchObject({ postRemovedAt: null, status: "appealed", withdrawnAt: null });
-    expect(counts).toEqual({ checked: 3, live: 0, missing: 2, removed: 1, failed: 0 });
+    expect(counts).toEqual({ checked: 3, live: 0, missing: 2, hidden: 0, removed: 1, failed: 0 });
   });
 
   it("edited: the newest version is stored; an unedited post and one submitted as its edited version store none", async () => {
@@ -226,7 +227,7 @@ describe("sweepPosts: answers", () => {
     x.addPost("9100", "111");
     x.editPost("9100", postOf(3));
     const counts = await sweepPosts(reader, conn, T0);
-    expect(counts).toEqual({ checked: 3, live: 3, missing: 0, removed: 0, failed: 0 });
+    expect(counts).toEqual({ checked: 3, live: 3, missing: 0, hidden: 0, removed: 0, failed: 0 });
     expect(await row("sub_1")).toMatchObject({ postLatestId: "9002", status: "pending" });
     expect((await row("sub_2"))?.postLatestId).toBeNull();
     expect((await row("sub_3"))?.postLatestId).toBeNull();
@@ -253,7 +254,7 @@ describe("sweepPosts: answers", () => {
     };
     const counts = await sweepPosts(silent, conn, T0);
     expect(await row("sub_1")).toEqual(before);
-    expect(counts).toEqual({ checked: 1, live: 1, missing: 0, removed: 0, failed: 1 });
+    expect(counts).toEqual({ checked: 1, live: 1, missing: 0, hidden: 0, removed: 0, failed: 1 });
   });
 
   it("X failing a batch changes nothing in it, and the next batch still runs", async () => {
@@ -266,7 +267,7 @@ describe("sweepPosts: answers", () => {
     };
     const counts = await sweepPosts(flaky, conn, T0);
     expect(calls).toBe(2);
-    expect(counts).toEqual({ checked: 50, live: 0, missing: 50, removed: 0, failed: 100 });
+    expect(counts).toEqual({ checked: 50, live: 0, missing: 50, hidden: 0, removed: 0, failed: 100 });
     const rows = await conn.select().from(submissions);
     expect(rows.filter((r) => r.postCheckedAt === null)).toHaveLength(100);
     expect(rows.filter((r) => r.postMissingAt?.getTime() === T0.getTime())).toHaveLength(50);
@@ -282,7 +283,7 @@ describe("sweepPosts: answers", () => {
     };
     const counts = await sweepPosts(limited, conn, T0);
     expect(calls).toBe(2);
-    expect(counts).toEqual({ checked: 100, live: 100, missing: 0, removed: 0, failed: 150 });
+    expect(counts).toEqual({ checked: 100, live: 100, missing: 0, hidden: 0, removed: 0, failed: 150 });
     expect((await conn.select().from(submissions)).filter((r) => r.postCheckedAt === null)).toHaveLength(150);
   });
 
@@ -291,7 +292,7 @@ describe("sweepPosts: answers", () => {
     const off: PostsStatusReader = async () => {
       throw new AppError("X", "x is not configured", { step: "posts", reason: "not_configured" });
     };
-    expect(await sweepPosts(off, conn, T0)).toEqual({ checked: 0, live: 0, missing: 0, removed: 0, failed: 1 });
+    expect(await sweepPosts(off, conn, T0)).toEqual({ checked: 0, live: 0, missing: 0, hidden: 0, removed: 0, failed: 1 });
     expect((await row("sub_1"))?.postCheckedAt).toBeNull();
   });
 
@@ -326,7 +327,7 @@ describe("sweepPosts: answers", () => {
     const counts = await sweepPosts(reader, conn, T0);
     expect(asked().sort()).toEqual([postOf(2), postOf(3)]);
     expect(await row("sub_1")).toEqual(before);
-    expect(counts).toEqual({ checked: 2, live: 2, missing: 0, removed: 0, failed: 1 });
+    expect(counts).toEqual({ checked: 2, live: 2, missing: 0, hidden: 0, removed: 0, failed: 1 });
   });
 
   it("two rows on one post ID: the ID is sent once and both rows are stamped", async () => {
@@ -338,7 +339,7 @@ describe("sweepPosts: answers", () => {
     expect(x.batches).toEqual([[postOf(1)]]);
     expect((await row("sub_1"))?.postCheckedAt).toEqual(T0);
     expect((await row("sub_2"))?.postCheckedAt).toEqual(T0);
-    expect(counts).toEqual({ checked: 2, live: 2, missing: 0, removed: 0, failed: 0 });
+    expect(counts).toEqual({ checked: 2, live: 2, missing: 0, hidden: 0, removed: 0, failed: 0 });
   });
 
   it("a row whose write throws is counted failed, logged by short ID, and the run goes on", async () => {
@@ -351,7 +352,7 @@ describe("sweepPosts: answers", () => {
     };
     const logs = captureLogs();
     const counts = await sweepPosts(vanishing, conn, T0);
-    expect(counts).toEqual({ checked: 1, live: 1, missing: 0, removed: 0, failed: 1 });
+    expect(counts).toEqual({ checked: 1, live: 1, missing: 0, hidden: 0, removed: 0, failed: 1 });
     expect((await row("sub_2"))?.postCheckedAt).toEqual(T0);
     expect(logs()).toContain('"msg":"post sweep row failed","submission":"s1","kind":"NOT_FOUND"');
   });
@@ -375,7 +376,7 @@ describe("sweepPosts: answers", () => {
     };
     const counts = await sweepPosts(slow, conn, T0, { budgetMs: 45_000, clock: () => clock });
     expect(x.batches).toHaveLength(2);
-    expect(counts).toEqual({ checked: 200, live: 200, missing: 0, removed: 0, failed: 0 });
+    expect(counts).toEqual({ checked: 200, live: 200, missing: 0, hidden: 0, removed: 0, failed: 0 });
     expect((await conn.select().from(submissions)).filter((r) => r.postCheckedAt === null)).toHaveLength(50);
   });
 
@@ -396,7 +397,7 @@ describe("sweepPosts: acceptance", () => {
     expect(new Set(asked()).size).toBe(250);
     const rows = await conn.select().from(submissions);
     expect(rows.every((r) => r.postCheckedAt?.getTime() === T0.getTime())).toBe(true);
-    expect(counts).toEqual({ checked: 250, live: 250, missing: 0, removed: 0, failed: 0 });
+    expect(counts).toEqual({ checked: 250, live: 250, missing: 0, hidden: 0, removed: 0, failed: 0 });
   });
 
   it("a post deleted on X: two sweeps 15 minutes apart remove it and it leaves the review queue", async () => {
@@ -424,6 +425,7 @@ describe("sweepPosts: acceptance", () => {
         campaign: { ...q.campaign, deadlineAt: q.campaign.deadlineAt.toISOString() },
         priorDecision: null,
         postMissingSince: q.postMissingSince?.toISOString() ?? null,
+        postHiddenSince: q.postHiddenSince?.toISOString() ?? null,
       };
       const props = { item, draft: emptyDraft(), now: T0.getTime(), busy: false, error: null, onSignal: () => undefined, onDraft: () => undefined, onRecord: () => undefined };
       return renderToStaticMarkup(createElement(ReviewCard, props));
@@ -435,5 +437,48 @@ describe("sweepPosts: acceptance", () => {
     const html = await card();
     expect(html).toContain("Edited after submission");
     expect(html).toContain('href="https://x.com/i/status/1841300000000000000"');
+  });
+});
+
+describe("sweepPosts: a protected or suspended author", () => {
+  it("is hidden, not missing: never removed or withdrawn however long it lasts, and found again it is live", async () => {
+    await sub(1, { status: "decided" });
+    await sub(2, { status: "appealed", missing: at(-POST_RECHECK_MS), checked: at(-POST_RECHECK_MS) });
+    x.hidePost(postOf(1));
+    x.hidePost(postOf(2));
+
+    expect(await sweepPosts(reader, conn, T0)).toEqual({ checked: 2, live: 0, missing: 0, hidden: 2, removed: 0, failed: 0 });
+    expect(await row("sub_1")).toMatchObject({ postCheckedAt: T0, postHiddenAt: T0, postMissingAt: null, postRemovedAt: null, status: "decided", withdrawnAt: null });
+    // A not-found before the hidden answer no longer counts toward a removal.
+    expect(await row("sub_2")).toMatchObject({ postCheckedAt: T0, postHiddenAt: T0, postMissingAt: null, postRemovedAt: null, status: "appealed", withdrawnAt: null });
+
+    // Days of hourly runs: still hidden since the first answer, nothing removed.
+    for (const hours of [1, 3, 24, 72]) {
+      const now = at(hours * 60 * MIN + MIN);
+      expect((await sweepPosts(reader, conn, now)).hidden).toBe(2);
+      expect(await row("sub_1")).toMatchObject({ postCheckedAt: now, postHiddenAt: T0, postRemovedAt: null, status: "decided" });
+    }
+
+    x.showPost(postOf(1));
+    await sweepPosts(reader, conn, at(100 * 60 * MIN));
+    expect(await row("sub_1")).toMatchObject({ postHiddenAt: null, postMissingAt: null, postRemovedAt: null, status: "decided" });
+  });
+
+  it("a hidden post that is then deleted starts the two not-found answers from the first of them", async () => {
+    await sub(1, { hidden: at(-2 * 60 * MIN), checked: at(-2 * 60 * MIN), onX: false });
+    expect((await sweepPosts(reader, conn, T0)).missing).toBe(1);
+    expect(await row("sub_1")).toMatchObject({ postHiddenAt: null, postMissingAt: T0, postRemovedAt: null, status: "pending" });
+    await sweepPosts(reader, conn, at(POST_RECHECK_MS));
+    expect(await row("sub_1")).toMatchObject({ postRemovedAt: at(POST_RECHECK_MS), status: "rejected" });
+  });
+
+  it("a hidden row stays due hourly whatever its status; checked within the hour it waits", async () => {
+    // A rejected row with no decision is otherwise never due.
+    await sub(1, { status: "rejected", hidden: at(-DAY), checked: at(-61 * MIN) });
+    await sub(2, { status: "rejected", hidden: at(-DAY), checked: at(-59 * MIN) });
+    x.hidePost(postOf(1));
+    await sweepPosts(reader, conn, T0);
+    expect(asked()).toEqual([postOf(1)]);
+    expect(await row("sub_1")).toMatchObject({ postCheckedAt: T0, postHiddenAt: at(-DAY), postRemovedAt: null });
   });
 });

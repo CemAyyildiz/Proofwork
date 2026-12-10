@@ -481,7 +481,7 @@ describe("finishConnect", () => {
       identify: async ({ code, codeVerifier }: { code: string; codeVerifier: string }) => {
         throw new Error(`boom ${code} ${codeVerifier}`);
       },
-      postAuthor: async () => ({ found: false as const }),
+      postAuthor: async () => ({ found: false as const, hidden: false }),
       postsStatus: async () => new Map(),
     };
     const logs = captureLogs();

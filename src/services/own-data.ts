@@ -16,7 +16,7 @@ import {
   xAccountLinks,
   xAccounts,
 } from "@/db/schema";
-import { postStateOf } from "@/domain/post-state";
+import { postStateOf, type PostState } from "@/domain/post-state";
 import { pubkeySchema } from "@/domain/wallet-auth";
 import { AppError } from "@/lib/errors";
 
@@ -132,10 +132,11 @@ export interface OwnSubmission {
   status: string;
   submittedAt: Date;
   post: {
-    /** live, missing (one not-found answer waiting for a second) or removed. */
-    state: "live" | "missing" | "removed";
+    /** live, missing (one not-found answer waiting for a second), hidden (author protected or suspended, never a removal) or removed. */
+    state: PostState;
     checkedAt: Date | null;
     missingAt: Date | null;
+    hiddenAt: Date | null;
     removedAt: Date | null;
     withdrawnAt: Date | null;
   };
@@ -299,7 +300,7 @@ async function readOwnData(conn: Db, pubkey: string, network: string, now: Date)
         fundingSource: s.fundingSource,
         status: s.status,
         submittedAt: s.submittedAt,
-        post: { state: postStateOf(s), checkedAt: s.postCheckedAt, missingAt: s.postMissingAt, removedAt: s.postRemovedAt, withdrawnAt: s.withdrawnAt },
+        post: { state: postStateOf(s), checkedAt: s.postCheckedAt, missingAt: s.postMissingAt, hiddenAt: s.postHiddenAt, removedAt: s.postRemovedAt, withdrawnAt: s.withdrawnAt },
         decisions: ds.filter((d) => d.submissionId === s.id),
         payout: p
           ? {

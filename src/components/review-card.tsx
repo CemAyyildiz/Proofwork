@@ -4,6 +4,7 @@ import { useEffect, useEffectEvent, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 import { ax, Pieces } from "@/components/workspace/kit";
+import { POST_HIDDEN } from "@/domain/post-state";
 import { PASS_THRESHOLD, reasonLabel, RUBRIC_VERSION, SIGNALS, type ReasonCode, type SignalId } from "@/domain/rubric";
 import { postVersionUrl } from "@/domain/submission-url";
 import { formatDateShort, formatRelative } from "@/lib/format";
@@ -193,7 +194,12 @@ function SubmissionPanel({ item, now }: { item: ReviewItem; now: Date }) {
             Awaiting review
           </span>
         )}
-        {item.postMissingSince ? (
+        {item.postHiddenSince ? (
+          <span role="note" className="inline-flex min-h-[26px] items-center gap-1.5 rounded-full border border-[#b42318] px-3 py-1 font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-[#b42318]">
+            <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
+            {POST_HIDDEN}
+          </span>
+        ) : item.postMissingSince ? (
           <span role="note" className="inline-flex h-[26px] items-center gap-1.5 rounded-full border border-[#b42318] px-3 font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-[#b42318]">
             <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
             Post not found on X

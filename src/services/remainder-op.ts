@@ -23,6 +23,7 @@ import { horizonTxLanded, type TxLandedReader } from "@/escrow/horizon";
 import type { EscrowPort } from "@/escrow/port";
 import { AppError } from "@/lib/errors";
 import { findOp, prepareOp, submitOp, type OnConfirmed, type Verify } from "./escrow-ops";
+import { assertNotBlocked } from "./moderation";
 import { recordRemainder } from "./payout";
 import { checkRemainder, isEmptyBalance, RemainderError, type RemainderCheck } from "./remainder";
 
@@ -37,8 +38,9 @@ export interface PreparedRemainder {
 
 const KIND = "withdraw_remaining" as const;
 
-/** The campaign, for its dispute resolver only. Nothing is read from chain or built for anyone else. */
+/** The campaign, for its dispute resolver only, and not while that wallet is blocked. Nothing is read from chain or built for anyone else. */
 async function campaignForResolver(campaignId: string, actor: { pubkey: string }, conn: Db): Promise<Campaign & { escrowContractId: string }> {
+  await assertNotBlocked(actor.pubkey, conn);
   const c = (await conn.select().from(campaigns).where(eq(campaigns.id, campaignId)).limit(1))[0];
   if (!c) throw AppError.notFound("campaign");
   if (c.disputeResolverPubkey !== actor.pubkey) throw AppError.forbidden("not the dispute resolver of this campaign");

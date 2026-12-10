@@ -18,7 +18,9 @@ import {
   queueCounts,
   ReviewClock,
   stepFrom,
+  withPostBadges,
   withSignal,
+  without,
   type Draft,
   type Receipt,
   type ReviewItem,
@@ -46,6 +48,8 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
   const [error, setError] = useState<{ id: string; message: string } | null>(null);
   // Items X did not find at their last PASS, since when (ISO): the card shows the missing badge.
   const [missing, setMissing] = useState<ReadonlyMap<string, string>>(new Map());
+  // Items X answered as not visible (protected or suspended author) at their last PASS, since when (ISO).
+  const [hidden, setHidden] = useState<ReadonlyMap<string, string>>(new Map());
   // Items whose last attempt got no response: it may have been recorded.
   const [uncertain, setUncertain] = useState<ReadonlySet<string>>(new Set());
   const clocks = useRef(new Map<string, ReviewClock>());
@@ -150,7 +154,15 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
       setNotice(result.notice);
     } else {
       setError({ id, message: result.message });
-      if (result.postMissing) setMissing((m) => (m.has(id) ? m : new Map(m).set(id, new Date().toISOString())));
+      // The latest answer wins: a post found missing is no longer shown as hidden, and the other way round.
+      if (result.postMissing) {
+        setMissing((m) => (m.has(id) ? m : new Map(m).set(id, new Date().toISOString())));
+        setHidden((m) => without(m, id));
+      }
+      if (result.postHidden) {
+        setHidden((m) => (m.has(id) ? m : new Map(m).set(id, new Date().toISOString())));
+        setMissing((m) => without(m, id));
+      }
     }
     setBusyId(null);
   }
@@ -200,7 +212,7 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
           <div ref={focusTarget} tabIndex={-1} aria-label={`Submission ${current.shortId}`} className="outline-none">
             <ReviewCard
               key={current.submissionId}
-              item={current.postMissingSince || !missing.has(current.submissionId) ? current : { ...current, postMissingSince: missing.get(current.submissionId) ?? null }}
+              item={withPostBadges(current, missing, hidden)}
               draft={draftFor(drafts, current.submissionId)}
               now={now}
               busy={busyId === current.submissionId}

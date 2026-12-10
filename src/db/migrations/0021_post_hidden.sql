@@ -1,0 +1,1 @@
+ALTER TABLE "submission" ADD COLUMN "post_hidden_at" timestamp with time zone;

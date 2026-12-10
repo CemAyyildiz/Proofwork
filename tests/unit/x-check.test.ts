@@ -27,7 +27,13 @@ describe("xCheck", () => {
   });
 
   it("a post X cannot find: exit 1", async () => {
-    await expect(check(["555", AUTHOR])).resolves.toEqual({ exitCode: 1, lines: ["post not found: X reports it as missing, deleted or not public"] });
+    await expect(check(["555", AUTHOR])).resolves.toEqual({ exitCode: 1, lines: ["post not found: X reports it as missing or deleted"] });
+  });
+
+  it("a post whose author is protected or suspended: exit 1, named as not visible rather than deleted", async () => {
+    const x = xWith();
+    x.hidePost(POST);
+    await expect(check([POST, AUTHOR], x)).resolves.toEqual({ exitCode: 1, lines: ["post not visible: X reports its author as protected or suspended"] });
   });
 
   it("X failing: exit 3 with the adapter's step, reason and status", async () => {

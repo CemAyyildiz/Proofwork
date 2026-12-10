@@ -308,12 +308,23 @@ describe("XApi.postAuthor", () => {
     ["a 200 whose errors say the post was not found", { status: 200, body: { errors: [problemOf("resource-not-found")] } }],
     ["a 404 whose body is that problem", { status: 404, body: problemOf("resource-not-found") }],
     ["a 404 that lists that problem under errors", { status: 404, body: { errors: [problemOf("resource-not-found")] } }],
-    ["a 200 whose errors say the post is not visible to the app", { status: 200, body: { errors: [problemOf("not-authorized-for-resource")] } }],
-    ["a 403 whose body says the post is not visible to the app", { status: 403, body: problemOf("not-authorized-for-resource") }],
     ["the problem named on the older twitter.com host", { status: 200, body: { errors: [problemOf("resource-not-found", "api.twitter.com")] } }],
   ])("answers not found, with nothing else, for %s", async (_label, reply) => {
     const out = await new XApi(config, postStub(reply).fetch).postAuthor(POST);
-    expect(out).toEqual({ found: false });
+    expect(out).toEqual({ found: false, hidden: false });
+  });
+
+  it.each<[string, FakeReply]>([
+    ["a 200 whose errors say the post is not visible to the app", { status: 200, body: { errors: [problemOf("not-authorized-for-resource")] } }],
+    ["a 403 whose body says the post is not visible to the app", { status: 403, body: problemOf("not-authorized-for-resource") }],
+    ["the not-authorized problem on the older twitter.com host", { status: 200, body: { errors: [problemOf("not-authorized-for-resource", "api.twitter.com")] } }],
+    [
+      "a reply naming both problems",
+      { status: 200, body: { errors: [problemOf("resource-not-found"), problemOf("not-authorized-for-resource")] } },
+    ],
+  ])("answers hidden, never not found, for %s (protected or suspended author)", async (_label, reply) => {
+    const out = await new XApi(config, postStub(reply).fetch).postAuthor(POST);
+    expect(out).toEqual({ found: false, hidden: true });
   });
 
   describe("failures", () => {
@@ -456,10 +467,16 @@ describe("XApi.postsStatus", () => {
     for (const leak of [POST_TEXT, HANDLE, NAME, APP_BEARER]) expect(text).not.toContain(leak);
   });
 
-  it("errors only: a not-found and a not-authorized post are both not found", async () => {
+  it("errors only: a not-found post is not found and a not-authorized one is hidden, not deleted", async () => {
     const body = { errors: [problem(GONE, "resource-not-found"), problem(HIDDEN, "not-authorized-for-resource")] };
     const out = await new XApi(config, stub({ status: 200, body }).fetch).postsStatus([GONE, HIDDEN]);
-    expect(out).toEqual(new Map([[GONE, { found: false }], [HIDDEN, { found: false }]]));
+    expect(out).toEqual(new Map([[GONE, { found: false, hidden: false }], [HIDDEN, { found: false, hidden: true }]]));
+  });
+
+  it("both problems naming one ID: hidden, so a mixed answer is never a deletion", async () => {
+    const body = { errors: [problem(GONE, "resource-not-found"), problem(GONE, "not-authorized-for-resource")] };
+    const out = await new XApi(config, stub({ status: 200, body }).fetch).postsStatus([GONE]);
+    expect(out).toEqual(new Map([[GONE, { found: false, hidden: true }]]));
   });
 
   it("mixed: found and not found side by side; another problem type and an ID in neither list stay unknown", async () => {
@@ -469,7 +486,7 @@ describe("XApi.postsStatus", () => {
       includes,
     };
     const out = await new XApi(config, stub({ status: 200, body }).fetch).postsStatus([LIVE, GONE, HIDDEN, SILENT]);
-    expect(out).toEqual(new Map([[LIVE, { found: true, authorId: "111", latestId: null }], [GONE, { found: false }]]));
+    expect(out).toEqual(new Map([[LIVE, { found: true, authorId: "111", latestId: null }], [GONE, { found: false, hidden: false }]]));
     expect(out.has(HIDDEN)).toBe(false);
     expect(out.has(SILENT)).toBe(false);
   });

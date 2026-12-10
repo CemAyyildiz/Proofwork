@@ -378,7 +378,7 @@ describe("own data export", () => {
     const removedAt = new Date();
     await addSubmission(A, c, { postCheckedAt: removedAt, postMissingAt: removedAt, postRemovedAt: removedAt, withdrawnAt: removedAt, status: "rejected" });
     const [s] = (await ownData({ pubkey: A }, "testnet", conn)).submissions;
-    expect(s?.post).toEqual({ state: "removed", checkedAt: removedAt, missingAt: removedAt, removedAt, withdrawnAt: removedAt });
+    expect(s?.post).toEqual({ state: "removed", checkedAt: removedAt, missingAt: removedAt, hiddenAt: null, removedAt, withdrawnAt: removedAt });
   });
 
   it("answers 401 without a session", async () => {

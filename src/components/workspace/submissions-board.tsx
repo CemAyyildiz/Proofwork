@@ -12,6 +12,7 @@ import { Pill, type PillTone } from "@/components/ui/pill";
 import { publicEnv } from "@/config/public-env";
 import type { Payout, Submission } from "@/db/schema";
 import { isReadyToPay, type SubmissionCounts } from "@/domain/campaign-status";
+import { POST_HIDDEN } from "@/domain/post-state";
 import { ordinal } from "@/domain/prizes";
 import { reasonLabel } from "@/domain/rubric";
 import { postVersionUrl } from "@/domain/submission-url";
@@ -43,6 +44,8 @@ export interface BoardRow {
   postRemoved: boolean;
   /** X did not find the post at its last check; one more not-found 10 minutes later removes it. */
   postMissing: boolean;
+  /** X answered that the post's author is protected or suspended: not a deletion, but it cannot pass or be approved while this lasts. */
+  postHidden: boolean;
   /** The post's newest version when X last found it edited after submission; null when it was not. */
   postLatestId: string | null;
 }
@@ -754,6 +757,7 @@ function Row({
           {/* The outcome links to its proof; the reviewer's reason opens beside it. */}
           <div className="flex items-center gap-1.5 max-md:contents">
             <ReviewChip r={r} />
+            {r.postHidden && !r.postRemoved ? <Pill tone="fail">{POST_HIDDEN}</Pill> : null}
             {r.postMissing && !r.postRemoved ? <Pill tone="fail">Post not found on X</Pill> : null}
             {r.postLatestId && !r.postRemoved ? (
               <a

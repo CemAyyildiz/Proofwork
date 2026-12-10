@@ -49,13 +49,18 @@ export async function requireOps(pubkey: string, conn: Db): Promise<void> {
  * Grants or revokes one role and writes its access-log entry in the same
  * transaction: if either write fails, neither is kept. Returns whether
  * anything changed. Granting a role already held, or revoking one not held,
- * changes nothing and writes no entry. An `admin` actor must hold `ops`.
+ * changes nothing and writes no entry. An `admin` actor must hold `ops` and
+ * not be blocked, and no role is granted to a blocked wallet, whoever grants it.
  */
 export async function changeRole(change: RoleChange, actor: RoleChangeActor, conn: Db): Promise<boolean> {
   const { pubkey, role, action } = change;
   const campaignId = change.campaignId ?? null;
   return conn.transaction(async (tx) => {
-    if (actor.via === "admin") await requireOps(actor.pubkey, tx);
+    if (actor.via === "admin") {
+      await requireOps(actor.pubkey, tx);
+      await assertNotBlocked(actor.pubkey, tx);
+    }
+    if (action === "grant") await assertNotBlocked(pubkey, tx);
     const changed =
       action === "grant"
         ? await tx.insert(roleGrants).values({ pubkey, role, campaignId }).onConflictDoNothing().returning({ pubkey: roleGrants.pubkey })
@@ -154,7 +159,9 @@ export async function funderAccessState(pubkey: string, conn: Db): Promise<{ sta
  * Operator decision on a pending request. Approval grants the funder role
  * through `changeRole` in the same transaction as the status change, so a
  * request is never approved without its grant. A rejection changes no role
- * and writes no log entry. A request that is no longer pending is refused.
+ * and writes no log entry. A request that is no longer pending is refused, and
+ * so is any decision by a blocked ops wallet and the approval of a request
+ * whose wallet is blocked.
  */
 export async function decideRequest(
   input: { requestId: string; decision: "approve" | "reject" },
@@ -163,6 +170,7 @@ export async function decideRequest(
 ): Promise<FunderRequest> {
   return conn.transaction(async (tx) => {
     await requireOps(actor.pubkey, tx);
+    await assertNotBlocked(actor.pubkey, tx);
     const [row] = await tx
       .update(funderRequests)
       .set({ status: input.decision === "approve" ? "approved" : "rejected", decidedAt: new Date(), decidedBy: actor.pubkey })
@@ -174,6 +182,7 @@ export async function decideRequest(
       throw AppError.conflict("this request has already been decided");
     }
     if (input.decision === "approve") {
+      await assertNotBlocked(row.pubkey, tx);
       await changeRole({ pubkey: row.pubkey, role: "funder", action: "grant", requestId: row.id }, { via: "admin", pubkey: actor.pubkey }, tx);
     }
     return row;

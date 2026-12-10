@@ -2,7 +2,7 @@ import "server-only";
 import { and, asc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, lte, notExists, notInArray, or, sql } from "drizzle-orm";
 import { db, type Db } from "@/db/client";
 import { campaigns, decisions, payouts, submissions, type Submission } from "@/db/schema";
-import { nextPostState, postStateOf, type PostState } from "@/domain/post-state";
+import { nextPostState, POST_HIDDEN, postStateOf, type PostState } from "@/domain/post-state";
 import { postIdSchema } from "@/domain/submission-url";
 import { AppError, isAppError } from "@/lib/errors";
 import { log } from "@/lib/logger";
@@ -20,6 +20,7 @@ export function postDeleted(shortId?: string): AppError {
 /** Why an action on a post in this state is refused, or null when the post is live. */
 export function postRefusal(state: PostState, shortId?: string): AppError | null {
   if (state === "missing") return AppError.conflict(named(shortId, "Post not found on X. Try again after 10 minutes."));
+  if (state === "hidden") return AppError.conflict(named(shortId, POST_HIDDEN));
   return state === "removed" ? postDeleted(shortId) : null;
 }
 
@@ -75,7 +76,7 @@ export async function checkSubmissionPost(
 }
 
 /** The columns `applyPostAnswer` reads from a submission row. */
-export type PostAnswerRow = Pick<Submission, "id" | "postCheckedAt" | "postMissingAt" | "postRemovedAt">;
+export type PostAnswerRow = Pick<Submission, "id" | "postCheckedAt" | "postMissingAt" | "postHiddenAt" | "postRemovedAt">;
 
 /** Statuses a removal takes out of the campaign: in review, in re-review, passed. */
 const IN_FLIGHT = ["pending", "appealed", "decided"] as const;
@@ -93,7 +94,9 @@ export interface ApplyPostAnswerOptions {
  * Records X's answer about a row's post (domain/post-state.ts) and returns
  * the resulting state. Writes nothing for a removed row. A found answer also
  * records the post's newest version (`post_latest_id`), null when it was not
- * edited after the submitted one; a not-found answer leaves it as it was.
+ * edited after the submitted one; a not-found or hidden answer leaves it as
+ * it was. A hidden answer (protected or suspended author) never removes or
+ * withdraws anything.
  * When the post becomes removed on an in-flight row (in review, in re-review or passed,
  * with no payout), the row is rejected and withdrawn, which frees the
  * wallet's place in the campaign. A row with a payout, or one already
@@ -106,7 +109,7 @@ export interface ApplyPostAnswerOptions {
  */
 export async function applyPostAnswer(row: PostAnswerRow, answer: PostAuthor, conn: Db, now: Date, options: ApplyPostAnswerOptions = {}): Promise<PostState> {
   if (row.postRemovedAt !== null) return "removed";
-  const next = nextPostState(row, answer.found ? "found" : "not_found", now);
+  const next = nextPostState(row, answer.found ? "found" : answer.hidden ? "not_visible" : "not_found", now);
   const state = postStateOf(next);
   // An in-flight row of a campaign whose payout lease is live: an approval run may be appending its milestone.
   const noPayoutRun = options.skipWhilePayoutRuns
@@ -119,6 +122,7 @@ export async function applyPostAnswer(row: PostAnswerRow, answer: PostAuthor, co
     eq(submissions.id, row.id),
     isNull(submissions.postRemovedAt),
     row.postMissingAt === null ? isNull(submissions.postMissingAt) : eq(submissions.postMissingAt, row.postMissingAt),
+    row.postHiddenAt === null ? isNull(submissions.postHiddenAt) : eq(submissions.postHiddenAt, row.postHiddenAt),
     row.postCheckedAt === null ? isNull(submissions.postCheckedAt) : eq(submissions.postCheckedAt, row.postCheckedAt),
     noPayoutRun,
   );
@@ -186,7 +190,8 @@ export const SWEEP_OLD_AFTER_MS = 7 * DAY;
 
 /**
  * What one sweep did, in rows. `checked` rows got an answer from X and are
- * split into the state they are in now; `failed` rows got none (X failed the
+ * split into the state they are in now (`hidden`: the author is protected or
+ * suspended, which is never a removal); `failed` rows got none (X failed the
  * batch, named the ID in neither list, or the run stopped on a rate limit)
  * and are unchanged. Rows of batches the time budget left unstarted are in
  * neither count: they wait for the next run.
@@ -195,6 +200,7 @@ export interface SweepCounts {
   checked: number;
   live: number;
   missing: number;
+  hidden: number;
   removed: number;
   failed: number;
 }
@@ -203,9 +209,9 @@ type DueRow = PostAnswerRow & Pick<Submission, "shortId" | "postId" | "workUrl">
 
 /**
  * The rows due for a look-up at `now`, least recently checked first, at most
- * one sweep's worth. Removed rows never are. In-flight rows of a campaign
- * whose payout lease is live wait for the next run: an approval run may be
- * appending their milestones.
+ * one sweep's worth. Removed rows never are; hidden rows are, at least
+ * hourly. In-flight rows of a campaign whose payout lease is live wait for
+ * the next run: an approval run may be appending their milestones.
  */
 async function duePosts(conn: Db, now: Date): Promise<DueRow[]> {
   const ago = (ms: number) => new Date(now.getTime() - ms);
@@ -225,6 +231,7 @@ async function duePosts(conn: Db, now: Date): Promise<DueRow[]> {
       workUrl: submissions.workUrl,
       postCheckedAt: submissions.postCheckedAt,
       postMissingAt: submissions.postMissingAt,
+      postHiddenAt: submissions.postHiddenAt,
       postRemovedAt: submissions.postRemovedAt,
     })
     .from(submissions)
@@ -238,6 +245,8 @@ async function duePosts(conn: Db, now: Date): Promise<DueRow[]> {
           and(inArray(submissions.status, [...IN_FLIGHT]), isNull(campaigns.closedAt), isNull(submissions.postMissingAt), checkedBefore(ago(SWEEP_IN_FLIGHT_AFTER_MS))),
           // Not found once: every run, so the second answer comes 10 to 25 minutes later.
           isNotNull(submissions.postMissingAt),
+          // Hidden (protected or suspended author): at least hourly, whatever the row's status, until X answers otherwise.
+          and(isNotNull(submissions.postHiddenAt), checkedBefore(ago(SWEEP_IN_FLIGHT_AFTER_MS))),
           // Shown publicly with a decision: daily for 30 days after the latest one, weekly after that.
           and(decided(ago(SWEEP_RECENT_DECISION_MS)), checkedBefore(ago(SWEEP_RECENT_AFTER_MS))),
           and(decided(), checkedBefore(ago(SWEEP_OLD_AFTER_MS))),
@@ -269,7 +278,7 @@ export async function sweepPosts(
   { budgetMs = SWEEP_BUDGET_MS, clock = Date.now }: SweepOptions = {},
 ): Promise<SweepCounts> {
   const began = clock();
-  const counts: SweepCounts = { checked: 0, live: 0, missing: 0, removed: 0, failed: 0 };
+  const counts: SweepCounts = { checked: 0, live: 0, missing: 0, hidden: 0, removed: 0, failed: 0 };
   const byPost = new Map<string, DueRow[]>();
   for (const row of await duePosts(conn, now)) {
     const postId = postIdOrTail(row);

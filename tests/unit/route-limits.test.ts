@@ -38,7 +38,7 @@ vi.mock("@/x", () => ({
   getX: () => ({
     postAuthor: async () => {
       world.xCalls++;
-      return { found: false };
+      return { found: false, hidden: false };
     },
   }),
 }));

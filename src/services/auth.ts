@@ -4,9 +4,10 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { isAllowedHost } from "@/config/env";
 import { publicEnv } from "@/config/public-env";
 import { db, type Db } from "@/db/client";
-import { accounts, authNonces, profiles, roleGrants, sessionRevocations } from "@/db/schema";
+import { accounts, authNonces, profiles, roleGrants } from "@/db/schema";
 import { challengeMessage, pubkeySchema, verifySignedMessage } from "@/domain/wallet-auth";
 import { AppError } from "@/lib/errors";
+import { revokeSessionsIn, sessionRevoked } from "./sessions";
 
 /**
  * Wallet authentication (AD-7): single-use nonce challenge, see
@@ -122,16 +123,10 @@ export async function requireRole(pubkey: string, role: Role, campaignId: string
 
 /** Invalidate every session token issued for this key up to now. */
 export async function revokeSessions(pubkey: string, conn: Db = db): Promise<void> {
-  const now = new Date();
-  await conn
-    .insert(sessionRevocations)
-    .values({ pubkey, revokedBefore: now })
-    .onConflictDoUpdate({ target: sessionRevocations.pubkey, set: { revokedBefore: now } });
+  await revokeSessionsIn(pubkey, conn);
 }
 
 /** True when a token issued at `issuedAt` has been revoked by a later logout. */
 export async function isRevoked(pubkey: string, issuedAt: Date, conn: Db = db): Promise<boolean> {
-  const rows = await conn.select().from(sessionRevocations).where(eq(sessionRevocations.pubkey, pubkey)).limit(1);
-  const r = rows[0];
-  return r !== undefined && issuedAt.getTime() < r.revokedBefore.getTime();
+  return sessionRevoked(pubkey, issuedAt, conn);
 }

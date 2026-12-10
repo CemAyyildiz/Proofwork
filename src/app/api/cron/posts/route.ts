@@ -41,9 +41,9 @@ export async function POST(req: Request): Promise<Response> {
     const header = authorization.safeParse(req.headers.get("authorization"));
     if (!header.success || !sameSecret(header.data.slice("Bearer ".length), secret)) throw AppError.unauthenticated();
     await enforce(limiters.cron, "post-sweep");
-    const { checked, live, missing, removed, failed } = await sweepPosts(xPostsStatusReader, db, new Date());
+    const { checked, live, missing, hidden, removed, failed } = await sweepPosts(xPostsStatusReader, db, new Date());
     const status = checked === 0 && failed > 0 ? 502 : 200;
-    return NextResponse.json({ checked, live, missing, removed, failed }, { status, headers: { "cache-control": "no-store" } });
+    return NextResponse.json({ checked, live, missing, hidden, removed, failed }, { status, headers: { "cache-control": "no-store" } });
   } catch (e) {
     return errorResponse(e);
   }

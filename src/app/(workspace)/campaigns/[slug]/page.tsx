@@ -59,6 +59,7 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
     place: r.payout?.place ?? null,
     postRemoved: r.submission.postRemovedAt !== null,
     postMissing: r.submission.postMissingAt !== null,
+    postHidden: r.submission.postHiddenAt !== null,
     postLatestId: r.submission.postLatestId,
   }));
   const counts = countSubmissions(

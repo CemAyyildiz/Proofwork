@@ -9,6 +9,7 @@ import type { EscrowMilestone, EscrowPort } from "@/escrow/port";
 import { AppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
+import { assertNotBlocked, blockedContributor, blockState } from "./moderation";
 import { approveKeyParts, deliverKeyParts } from "./op-keys";
 import { checkSubmissionPost, postDeleted, postRefusal } from "./post-check";
 import { xPostAuthorReader, type PostAuthorReader } from "./submission";
@@ -221,7 +222,9 @@ function heldPlaces(rows: readonly FunderSubmissionRow[], milestones: readonly E
  * each newly chosen post still exists; one missing or removed post refuses the
  * whole approval. A pick that already has a payout row or its milestone on
  * chain is a resumed run: it is not re-checked, because refusing it would leave
- * that milestone unreleasable and the campaign unclosable.
+ * that milestone unreleasable and the campaign unclosable. A blocked funder
+ * approves nothing, and a new pick whose contributor is blocked refuses the
+ * whole approval the same way; a resumed pick is left as it is.
  */
 async function approvePicks(
   campaignId: string,
@@ -231,6 +234,7 @@ async function approvePicks(
   conn: Db,
   postAuthor: PostAuthorReader,
 ): Promise<{ appended: number; txHash: string }> {
+  await assertNotBlocked(actor.pubkey, conn);
   await campaignForRewardAuthority(campaignId, actor.pubkey, conn);
   if (picks.length === 0) throw AppError.validation("no submissions selected");
   const unique = picks.map((p) => p.submissionId);
@@ -292,6 +296,7 @@ async function approvePicks(
     // A pick with a payout row or its milestone on chain is resumed as it is: refusing it would strand that milestone.
     for (const r of chosen) {
       if (r.payout || milestoneOf(state.milestones, r.submission)) continue;
+      if (await blockState(r.submission.contributorPubkey, conn)) throw blockedContributor(r.submission.shortId);
       const refused = postRefusal(await checkSubmissionPost(r.submission.id, postAuthor, conn), r.submission.shortId);
       if (refused) throw refused;
     }

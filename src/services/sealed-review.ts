@@ -24,6 +24,7 @@ import { RUBRIC_VERSION } from "@/domain/rubric";
 import { parseSealedAssessment, type SealedAssessment } from "@/domain/sealed-review";
 import { AppError, isUniqueViolation } from "@/lib/errors";
 import { newId, sha256Hex } from "@/lib/ids";
+import { assertNotBlocked } from "./moderation";
 import { decide, type DecideInput } from "./review";
 import { xPostAuthorReader, type PostAuthorReader } from "./submission";
 import type { DecisionLedger } from "@/ledger/decision-ledger";
@@ -262,6 +263,7 @@ export async function prepareSealedReview(
   authority: SealedReviewAuthority = liveAuthority(),
   escrow: Pick<EscrowPort, "getEscrow"> = getEscrow(),
 ): Promise<SealedReview> {
+  await assertNotBlocked(actor.pubkey, conn);
   const found = (
     await conn
       .select({ submission: submissions, campaign: campaigns })
@@ -332,6 +334,7 @@ export async function registerSealedReview(
   conn: Db = db,
   authority: SealedReviewAuthority = liveAuthority(),
 ): Promise<void> {
+  await assertNotBlocked(actor.pubkey, conn);
   const value = await context(input.sealedReviewId, conn, authority);
   requireRoundCreator(value, actor);
   await assertTransactionHashUnused(input.txHash, conn);
@@ -382,6 +385,7 @@ export async function recordSealedCommit(
   conn: Db = db,
   authority: SealedReviewAuthority = liveAuthority(),
 ): Promise<void> {
+  await assertNotBlocked(actor.pubkey, conn);
   const value = await maybeExpired(await context(input.sealedReviewId, conn, authority), conn);
   requireAssigned(value, actor);
   await assertTransactionHashUnused(input.txHash, conn);
@@ -407,6 +411,7 @@ export async function recordSealedReveal(
   conn: Db = db,
   authority: SealedReviewAuthority = liveAuthority(),
 ): Promise<void> {
+  await assertNotBlocked(actor.pubkey, conn);
   const value = await maybeExpired(await context(input.sealedReviewId, conn, authority), conn);
   requireAssigned(value, actor);
   await assertTransactionHashUnused(input.txHash, conn);
@@ -467,6 +472,7 @@ export async function recordSealedClear(
   conn: Db = db,
   authority: SealedReviewAuthority = liveAuthority(),
 ): Promise<{ receiptSha256: string }> {
+  await assertNotBlocked(actor.pubkey, conn);
   const value = await context(input.sealedReviewId, conn, authority);
   const assigned = value.reviewers.includes(actor.pubkey);
   if (!assigned) throw AppError.forbidden();
@@ -510,6 +516,7 @@ export async function finalizeSealedReview(
   authority: SealedReviewAuthority = liveAuthority(),
   postAuthor: PostAuthorReader = xPostAuthorReader,
 ): Promise<{ decisionId: string; txHash: string | null }> {
+  await assertNotBlocked(actor.pubkey, conn);
   const value = await context(input.sealedReviewId, conn, authority);
   if (actor.pubkey !== authority.adminPubkey) throw AppError.forbidden("only the configured founder wallet can record the final decision");
   if (!value.reviewers.includes(input.selectedReviewer)) throw AppError.validation("selected review is not assigned to this round");

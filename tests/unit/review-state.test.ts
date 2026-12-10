@@ -14,7 +14,9 @@ import {
   shortcutAllowed,
   signalForKey,
   stepFrom,
+  withPostBadges,
   withSignal,
+  without,
   type Draft,
   type KeyInput,
   type Receipt,
@@ -32,6 +34,7 @@ const item = (id: string): ReviewItem => ({
   priorDecision: null,
   sharedFundingCount: 0,
   postMissingSince: null,
+  postHiddenSince: null,
   postLatestId: null,
   xOtherWallets: 0,
 });
@@ -205,6 +208,14 @@ describe("commit result", () => {
     });
   });
 
+  it("a post whose author is protected or suspended stays with its message and the not-visible badge, never leaves as deleted", () => {
+    expect(result(409, { message: "Post not visible on X (protected or suspended account)" })).toEqual({
+      kind: "error",
+      message: "Post not visible on X (protected or suspended account)",
+      postHidden: true,
+    });
+  });
+
   it("a closed campaign takes all its items out; a missing submission leaves; any other 409 stays with its message", () => {
     expect(result(409, { message: "campaign is closed" })).toEqual({ kind: "left", scope: "campaign", notice: "This campaign is closed. Its submissions left the queue." });
     expect(result(404, { message: "submission not found" })).toEqual({ kind: "left", scope: "item", notice: "This submission no longer exists." });
@@ -276,5 +287,25 @@ describe("review clock", () => {
     clock.lap("task_done", 6_000);
     expect(clock.perSignal["task_done"]).toBe(2);
     expect(clock.totalSeconds(5_000)).toBe(0);
+  });
+});
+
+describe("withPostBadges", () => {
+  const T = "2026-12-10T10:00:00.000Z";
+  const none = new Map<string, string>();
+
+  it("adds the badge this session saw, keeps the server's time, and swaps out the other badge", () => {
+    expect(withPostBadges(item("a"), none, none)).toEqual(item("a"));
+    expect(withPostBadges(item("a"), new Map([["a", T]]), none)).toMatchObject({ postMissingSince: T, postHiddenSince: null });
+    expect(withPostBadges({ ...item("a"), postMissingSince: T }, none, new Map([["a", "later"]]))).toMatchObject({ postMissingSince: null, postHiddenSince: "later" });
+    expect(withPostBadges({ ...item("a"), postHiddenSince: T }, none, new Map([["a", "later"]]))).toMatchObject({ postHiddenSince: T });
+    expect(withPostBadges({ ...item("a"), postHiddenSince: T }, new Map([["a", "later"]]), none)).toMatchObject({ postMissingSince: "later", postHiddenSince: null });
+    expect(withPostBadges(item("b"), new Map([["a", T]]), new Map([["a", T]]))).toEqual(item("b"));
+  });
+
+  it("without: drops one key, and returns the same map when it is absent", () => {
+    const m = new Map([["a", T]]);
+    expect(without(m, "b")).toBe(m);
+    expect([...without(m, "a")]).toEqual([]);
   });
 });

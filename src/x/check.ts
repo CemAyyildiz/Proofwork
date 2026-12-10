@@ -42,7 +42,12 @@ export async function xCheck(argv: readonly string[], x: () => XPort | null): Pr
     const port = x();
     if (!port) return { exitCode: 3, lines: ["X is not configured: set X_CLIENT_ID, X_CLIENT_SECRET, X_REDIRECT_URI and X_BEARER_TOKEN"] };
     const author = await port.postAuthor(postId);
-    if (!author.found) return { exitCode: 1, lines: ["post not found: X reports it as missing, deleted or not public"] };
+    if (!author.found) {
+      return {
+        exitCode: 1,
+        lines: [author.hidden ? "post not visible: X reports its author as protected or suspended" : "post not found: X reports it as missing or deleted"],
+      };
+    }
     return author.authorId === expected
       ? { exitCode: 0, lines: ["post found", "author matches the expected account"] }
       : { exitCode: 1, lines: ["post found", "author does not match the expected account"] };

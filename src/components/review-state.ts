@@ -1,3 +1,4 @@
+import { POST_HIDDEN } from "@/domain/post-state";
 import { evaluate, MAX_SIGNAL_SECONDS, SIGNALS, type Outcome, type ReasonCode, type SignalId, type Signals } from "@/domain/rubric";
 
 /** A queue item as the review page hands it to the browser: dates as ISO strings. */
@@ -13,6 +14,8 @@ export interface ReviewItem {
   sharedFundingCount: number | null;
   /** X did not find the post at its last check, since this time (ISO); it is re-checked before a PASS. Null = found. */
   postMissingSince: string | null;
+  /** X answered that the post's author is protected or suspended, since this time (ISO): PASS is refused while it lasts. Null = not hidden. */
+  postHiddenSince: string | null;
   /** The post's newest version when it was edited on X after submission; null = not edited. */
   postLatestId: string | null;
   /** Other wallets the submission's X account has been bound to; 0 = none. */
@@ -215,8 +218,11 @@ export type CommitResult =
   | { kind: "recorded"; receipt: Receipt }
   /** The item is no longer this reviewer's to decide. `campaign`: every open item of its campaign leaves with it. */
   | { kind: "left"; scope: "item" | "campaign"; notice: string }
-  /** Nothing was recorded; the card stays open with its answers. `postMissing`: X did not find the post, so the card shows the missing badge. */
-  | { kind: "error"; message: string; postMissing?: true };
+  /**
+   * Nothing was recorded; the card stays open with its answers. `postMissing`: X did not find the post, so the card shows the missing badge.
+   * `postHidden`: X answered that the author is protected or suspended, so the card shows the not-visible badge.
+   */
+  | { kind: "error"; message: string; postMissing?: true; postHidden?: true };
 
 const STELLAR_FAILED = "Couldn't write to Stellar. Try again.";
 
@@ -270,11 +276,34 @@ export function commitResult(res: CommitResponse, item: ReviewItem, reasonCode: 
     return { kind: "left", scope: "item", notice: "The post was removed from X. The submission left the queue." };
   }
   if (res.status === 409 && message?.startsWith("Post not found on X")) return { kind: "error", message, postMissing: true };
+  if (res.status === 409 && message === POST_HIDDEN) return { kind: "error", message, postHidden: true };
   if (res.status === 401 || res.status === 403) {
     return { kind: "error", message: "Your session ended or lost the reviewer role. Sign in again; your answers are kept." };
   }
   if (res.status === 429) return { kind: "error", message: "Too many decisions in a short time. Wait a minute." };
   return { kind: "error", message: message ?? `The decision was refused (${res.status}).` };
+}
+
+/** The map without `id`; the same map when it has none. */
+export function without<V>(map: ReadonlyMap<string, V>, id: string): ReadonlyMap<string, V> {
+  if (!map.has(id)) return map;
+  const next = new Map(map);
+  next.delete(id);
+  return next;
+}
+
+/**
+ * The item with the post badge a refused PASS showed in this session, since
+ * when (ISO): `hidden` (author protected or suspended) or `missing` (not found).
+ * The session's answer is newer than the server's list, so it replaces the
+ * other badge. The same item when this session saw neither.
+ */
+export function withPostBadges(item: ReviewItem, missing: ReadonlyMap<string, string>, hidden: ReadonlyMap<string, string>): ReviewItem {
+  const hiddenSince = hidden.get(item.submissionId);
+  if (hiddenSince !== undefined) return { ...item, postMissingSince: null, postHiddenSince: item.postHiddenSince ?? hiddenSince };
+  const missingSince = missing.get(item.submissionId);
+  if (missingSince !== undefined) return { ...item, postHiddenSince: null, postMissingSince: item.postMissingSince ?? missingSince };
+  return item;
 }
 
 /**
