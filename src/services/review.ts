@@ -52,6 +52,8 @@ export interface QueueItem {
   sharedFundingCount: number | null;
   /** First not-found answer from X still standing: the post is being re-checked. Null when X last found it. */
   postMissingSince: Date | null;
+  /** The post's newest version when X last found it edited after submission; null when it was not. */
+  postLatestId: string | null;
   /**
    * Other wallets the submission's X account has ever been bound to, before or
    * after this submission, from the link history. A count only: no address reaches the reviewer. 0 for a row stored
@@ -159,6 +161,7 @@ export async function reviewQueue(conn: Db = db, publicSources: ReadonlySet<stri
     priorDecision: priorBySub.get(r.s.id) ?? null,
     sharedFundingCount: shared.get(r.s.id) ?? null,
     postMissingSince: r.s.postMissingAt,
+    postLatestId: r.s.postLatestId,
     xOtherWallets: otherWallets(r.s),
   }));
 }

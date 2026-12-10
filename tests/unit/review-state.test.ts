@@ -32,6 +32,7 @@ const item = (id: string): ReviewItem => ({
   priorDecision: null,
   sharedFundingCount: 0,
   postMissingSince: null,
+  postLatestId: null,
   xOtherWallets: 0,
 });
 

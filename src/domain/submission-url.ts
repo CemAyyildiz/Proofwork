@@ -30,3 +30,8 @@ export function canonicalizeSubmissionUrl(input: string): { url: string; handle:
   const statusId = m[2] as string;
   return { url: `https://x.com/${handle}/status/${statusId}`, handle, statusId };
 }
+
+/** Where X shows a post by its ID alone: the link to a newer version of a submitted post, whose handle is not stored. */
+export function postVersionUrl(postId: string): string {
+  return `https://x.com/i/status/${postId}`;
+}

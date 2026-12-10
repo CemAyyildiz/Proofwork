@@ -11,7 +11,7 @@ import { LIMITS, openGate } from "./funder-wallet";
 import type { PostAuthorReader } from "@/services/submission";
 
 /** X finds every post: these tests are not about the post re-check. */
-const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x" });
+const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x", latestId: null });
 
 /**
  * A wallet op is confirmed only under the hash of its own transaction, once

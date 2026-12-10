@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { log } from "@/lib/logger";
 import { XApi } from "@/x/api";
 import { fakeFetch, type FakeReply } from "./fake-fetch";
 
@@ -249,19 +250,58 @@ describe("XApi.postAuthor", () => {
 
   it("returns the author ID and only the author ID from a reply that carries text, handle and name", async () => {
     const out = await new XApi(config, postStub(postOk).fetch).postAuthor(POST);
-    expect(out).toEqual({ found: true, authorId: "111" });
+    expect(out).toEqual({ found: true, authorId: "111", latestId: null });
     const text = JSON.stringify(out);
     for (const leak of [POST_TEXT, HANDLE, NAME, APP_BEARER]) expect(text).not.toContain(leak);
   });
 
   it("keeps a 19-digit author ID exact", async () => {
     const x = postStub({ status: 200, body: { data: { id: POST, text: POST_TEXT, author_id: "9223372036854775807" } } });
-    await expect(new XApi(config, x.fetch).postAuthor(POST)).resolves.toEqual({ found: true, authorId: "9223372036854775807" });
+    await expect(new XApi(config, x.fetch).postAuthor(POST)).resolves.toEqual({ found: true, authorId: "9223372036854775807", latestId: null });
   });
 
   it("uses the post even when the reply also lists a problem with an expansion", async () => {
     const x = postStub({ status: 200, body: { data: { id: POST, text: POST_TEXT, author_id: "111" }, errors: [problemOf("resource-not-found")] } });
-    await expect(new XApi(config, x.fetch).postAuthor(POST)).resolves.toEqual({ found: true, authorId: "111" });
+    await expect(new XApi(config, x.fetch).postAuthor(POST)).resolves.toEqual({ found: true, authorId: "111", latestId: null });
+  });
+
+  describe("edit history", () => {
+    const OLDER = "1841100000000000000";
+    const NEWER = "1841300000000000000";
+    const withChain = (chain: unknown, id = POST): FakeReply => ({ status: 200, body: { data: { id, text: POST_TEXT, author_id: "111", edit_history_tweet_ids: chain } } });
+    const lookup = (reply: FakeReply) => new XApi(config, postStub(reply).fetch).postAuthor(POST);
+    afterEach(() => vi.restoreAllMocks());
+
+    it("never edited: the chain is the asked post alone, no latest version", async () => {
+      await expect(lookup(withChain([POST]))).resolves.toEqual({ found: true, authorId: "111", latestId: null });
+    });
+
+    it("edited after submission: the newest ID in the chain is the latest version", async () => {
+      await expect(lookup(withChain([POST, OLDER, NEWER]))).resolves.toEqual({ found: true, authorId: "111", latestId: NEWER });
+    });
+
+    it("the asked ID is itself the edited version: no latest version", async () => {
+      await expect(lookup(withChain([OLDER, POST]))).resolves.toEqual({ found: true, authorId: "111", latestId: null });
+    });
+
+    it("X returns the newest version for the asked ID: found, and the newest is the latest", async () => {
+      await expect(lookup(withChain([POST, NEWER], NEWER))).resolves.toEqual({ found: true, authorId: "111", latestId: NEWER });
+    });
+
+    it.each<[string, unknown, string]>([
+      ["a newest ID with a leading zero", [POST, "01841300000000000000"], "id"],
+      ["a newest ID that is not numeric", [POST, "1841300000000000000/x"], "id"],
+      ["a chain that is not a list of strings", [POST, 1841300000000000000], "shape"],
+      ["a chain that leaves out the asked ID", [OLDER, NEWER], "unrelated"],
+    ])("ignores %s: found, no latest version, and logged without the ID", async (_label, chain, reason) => {
+      const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+      await expect(lookup(withChain(chain))).resolves.toEqual({ found: true, authorId: "111", latestId: null });
+      expect(warn).toHaveBeenCalledWith("x edit history ignored", { step: "post", reason });
+    });
+
+    it("no chain in the reply: found, no latest version", async () => {
+      await expect(lookup(withChain(undefined))).resolves.toEqual({ found: true, authorId: "111", latestId: null });
+    });
   });
 
   it.each<[string, FakeReply]>([
@@ -411,7 +451,7 @@ describe("XApi.postsStatus", () => {
 
   it("data only: every post found, with its author and nothing else", async () => {
     const out = await new XApi(config, stub({ status: 200, body: { data: [post(LIVE), post(GONE, "222")], includes } }).fetch).postsStatus([LIVE, GONE]);
-    expect(out).toEqual(new Map([[LIVE, { found: true, authorId: "111" }], [GONE, { found: true, authorId: "222" }]]));
+    expect(out).toEqual(new Map([[LIVE, { found: true, authorId: "111", latestId: null }], [GONE, { found: true, authorId: "222", latestId: null }]]));
     const text = JSON.stringify([...out]);
     for (const leak of [POST_TEXT, HANDLE, NAME, APP_BEARER]) expect(text).not.toContain(leak);
   });
@@ -429,7 +469,7 @@ describe("XApi.postsStatus", () => {
       includes,
     };
     const out = await new XApi(config, stub({ status: 200, body }).fetch).postsStatus([LIVE, GONE, HIDDEN, SILENT]);
-    expect(out).toEqual(new Map([[LIVE, { found: true, authorId: "111" }], [GONE, { found: false }]]));
+    expect(out).toEqual(new Map([[LIVE, { found: true, authorId: "111", latestId: null }], [GONE, { found: false }]]));
     expect(out.has(HIDDEN)).toBe(false);
     expect(out.has(SILENT)).toBe(false);
   });
@@ -437,7 +477,51 @@ describe("XApi.postsStatus", () => {
   it("ignores answers about IDs it did not ask for, and a post in data wins over a problem naming it", async () => {
     const body = { data: [post(LIVE), post(SILENT)], errors: [problem(LIVE, "resource-not-found"), problem(GONE, "resource-not-found")] };
     const out = await new XApi(config, stub({ status: 200, body }).fetch).postsStatus([LIVE]);
-    expect(out).toEqual(new Map([[LIVE, { found: true, authorId: "111" }]]));
+    expect(out).toEqual(new Map([[LIVE, { found: true, authorId: "111", latestId: null }]]));
+  });
+
+  describe("edit history", () => {
+    const NEWER = "1841200000000000009";
+    const edited = (id: string, chain: unknown, author = "111") => ({ id, text: POST_TEXT, author_id: author, edit_history_tweet_ids: chain });
+    const lookup = (body: unknown, ids: string[]) => new XApi(config, stub({ status: 200, body }).fetch).postsStatus(ids);
+    afterEach(() => vi.restoreAllMocks());
+
+    it("never edited, edited after, and asked as the edited version, side by side", async () => {
+      const body = { data: [post(LIVE), edited(GONE, [GONE, NEWER]), edited(HIDDEN, [SILENT, HIDDEN])], includes };
+      const out = await lookup(body, [LIVE, GONE, HIDDEN]);
+      expect(out).toEqual(
+        new Map([
+          [LIVE, { found: true, authorId: "111", latestId: null }],
+          [GONE, { found: true, authorId: "111", latestId: NEWER }],
+          [HIDDEN, { found: true, authorId: "111", latestId: null }],
+        ]),
+      );
+    });
+
+    it("a newer version returned for an asked ID answers for that ID, found, with the newer as latest", async () => {
+      const out = await lookup({ data: [edited(NEWER, [GONE, NEWER], "222")] }, [GONE]);
+      expect(out).toEqual(new Map([[GONE, { found: true, authorId: "222", latestId: NEWER }]]));
+      expect(out.has(NEWER)).toBe(false);
+    });
+
+    it("the newer version answers over a not-found problem for the asked ID, and the asked ID's own post wins over both", async () => {
+      const mapped = await lookup({ data: [edited(NEWER, [GONE, NEWER])], errors: [problem(GONE, "resource-not-found")] }, [GONE]);
+      expect(mapped.get(GONE)).toEqual({ found: true, authorId: "111", latestId: NEWER });
+      const own = await lookup({ data: [edited(NEWER, [LIVE, NEWER], "222"), edited(LIVE, [LIVE])] }, [LIVE]);
+      expect(own.get(LIVE)).toEqual({ found: true, authorId: "111", latestId: null });
+    });
+
+    it("a returned post whose chain holds no asked ID answers for nothing", async () => {
+      const out = await lookup({ data: [edited(NEWER, [SILENT, NEWER])] }, [GONE]);
+      expect(out.size).toBe(0);
+    });
+
+    it("a non-canonical newest ID is ignored and logged: found, no latest version", async () => {
+      const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+      const out = await lookup({ data: [edited(GONE, [GONE, "0001"])] }, [GONE]);
+      expect(out).toEqual(new Map([[GONE, { found: true, authorId: "111", latestId: null }]]));
+      expect(warn).toHaveBeenCalledWith("x edit history ignored", { step: "posts", reason: "id" });
+    });
   });
 
   it("a problem without a resource ID names no post", async () => {

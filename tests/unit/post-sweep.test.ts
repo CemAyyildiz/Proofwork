@@ -1,6 +1,10 @@
 import { eq } from "drizzle-orm";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
+import { ReviewCard } from "@/components/review-card";
+import { emptyDraft } from "@/components/review-state";
 import { campaigns, decisions, payouts, submissions } from "@/db/schema";
 import { POST_RECHECK_MS } from "@/domain/post-state";
 import { AppError } from "@/lib/errors";
@@ -212,6 +216,22 @@ describe("sweepPosts: answers", () => {
     expect(counts).toEqual({ checked: 3, live: 0, missing: 2, removed: 1, failed: 0 });
   });
 
+  it("edited: the newest version is stored; an unedited post and one submitted as its edited version store none", async () => {
+    await sub(1);
+    await sub(2);
+    await sub(3, { onX: false });
+    x.editPost(postOf(1), "9001");
+    x.editPost(postOf(1), "9002");
+    // Post 3 was submitted as the edited version of an older post.
+    x.addPost("9100", "111");
+    x.editPost("9100", postOf(3));
+    const counts = await sweepPosts(reader, conn, T0);
+    expect(counts).toEqual({ checked: 3, live: 3, missing: 0, removed: 0, failed: 0 });
+    expect(await row("sub_1")).toMatchObject({ postLatestId: "9002", status: "pending" });
+    expect((await row("sub_2"))?.postLatestId).toBeNull();
+    expect((await row("sub_3"))?.postLatestId).toBeNull();
+  });
+
   it("removal of a paid or payout-approved row records the removal only", async () => {
     const paid = await sub(1, { status: "paid", campaign: "cmp_closed", missing: at(-20 * MIN), onX: false });
     await conn.insert(payouts).values({ id: "pay_1", submissionId: paid, milestoneIndex: 0, amount: "5", status: "released" });
@@ -391,5 +411,29 @@ describe("sweepPosts: acceptance", () => {
     expect(counts).toMatchObject({ checked: 1, removed: 1 });
     expect(await row("sub_1")).toMatchObject({ postRemovedAt: at(15 * MIN), status: "rejected", withdrawnAt: at(15 * MIN) });
     expect(await reviewQueue(conn, new Set())).toEqual([]);
+  });
+
+  it("a post edited on X: the next sweep puts 'Edited after submission' on the review card, linking the newest version", async () => {
+    await sub(1);
+    const card = async (): Promise<string> => {
+      const [q] = await reviewQueue(conn, new Set());
+      if (!q) throw new Error("queue is empty");
+      const item = {
+        ...q,
+        submittedAt: q.submittedAt.toISOString(),
+        campaign: { ...q.campaign, deadlineAt: q.campaign.deadlineAt.toISOString() },
+        priorDecision: null,
+        postMissingSince: q.postMissingSince?.toISOString() ?? null,
+      };
+      const props = { item, draft: emptyDraft(), now: T0.getTime(), busy: false, error: null, onSignal: () => undefined, onDraft: () => undefined, onRecord: () => undefined };
+      return renderToStaticMarkup(createElement(ReviewCard, props));
+    };
+    expect(await card()).not.toContain("Edited after submission");
+
+    x.editPost(postOf(1), "1841300000000000000");
+    await sweepPosts(reader, conn, T0);
+    const html = await card();
+    expect(html).toContain("Edited after submission");
+    expect(html).toContain('href="https://x.com/i/status/1841300000000000000"');
   });
 });

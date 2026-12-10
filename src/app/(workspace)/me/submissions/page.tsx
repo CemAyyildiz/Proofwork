@@ -6,6 +6,7 @@ import { HashChip } from "@/components/ui/hash-chip";
 import { PageHeader } from "@/components/workspace/page-header";
 import { publicEnv } from "@/config/public-env";
 import { submissionStateLabel, type SubmissionState } from "@/domain/submission-state";
+import { postVersionUrl } from "@/domain/submission-url";
 import { currentUser } from "@/lib/current-user";
 import { formatDateShort, formatUsdc } from "@/lib/format";
 import { mySubmissions } from "@/services/my-submissions";
@@ -55,6 +56,14 @@ export default async function MySubmissionsPage() {
                   <p className="mt-1 text-[13px] text-white/55">
                     Submitted <time dateTime={r.submittedAt.toISOString()}>{formatDateShort(r.submittedAt)}</time>
                     {r.postRemoved && r.state.kind !== "removed" ? " · Post removed from X" : null}
+                    {r.postLatestId ? (
+                      <>
+                        {" · Edited after submission: "}
+                        <a href={postVersionUrl(r.postLatestId)} target="_blank" rel="noreferrer" className="font-semibold text-accent hover:underline">
+                          latest version <span aria-hidden="true">↗</span>
+                        </a>
+                      </>
+                    ) : null}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">

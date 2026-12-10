@@ -11,6 +11,8 @@ export interface MySubmissionRow {
   state: SubmissionState;
   /** The post was removed from X. Noted beside a row whose payout keeps its won or paid state. */
   postRemoved: boolean;
+  /** The post's newest version when X last found it edited after submission. Null when it was not, or when the post was removed. */
+  postLatestId: string | null;
 }
 
 /**
@@ -27,6 +29,7 @@ export async function mySubmissions(pubkey: string, conn: Db = db, now = Date.no
       status: submissions.status,
       submittedAt: submissions.submittedAt,
       postRemovedAt: submissions.postRemovedAt,
+      postLatestId: submissions.postLatestId,
       campaignId: campaigns.id,
       slug: campaigns.slug,
       title: campaigns.title,
@@ -75,6 +78,7 @@ export async function mySubmissions(pubkey: string, conn: Db = db, now = Date.no
     submittedAt: r.submittedAt,
     campaign: { slug: r.slug, title: r.title },
     postRemoved: r.postRemovedAt !== null,
+    postLatestId: r.postRemovedAt === null ? r.postLatestId : null,
     state: submissionState(
       {
         status: r.status,

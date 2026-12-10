@@ -154,6 +154,12 @@ export const submissions = pgTable(
      */
     postRemovedAt: timestamp("post_removed_at", { withTimezone: true }),
     /**
+     * The newest version of the post when X last found it edited after the
+     * submitted version: the last ID of its edit history. Written by decision
+     * points and the sweep. Null = not edited since submission, or not re-checked.
+     */
+    postLatestId: text("post_latest_id"),
+    /**
      * Set with the removal when it took an in-flight row out (in review or
      * passed, no payout, no FAIL as latest decision). The only thing that
      * frees the wallet's place in the campaign. Null = the row holds it.

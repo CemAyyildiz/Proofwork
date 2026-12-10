@@ -639,7 +639,7 @@ describe("createSubmission one post, one submission", () => {
     return (authorId) => async () => {
       if (++waiting === n) open();
       await all;
-      return { found: true, authorId };
+      return { found: true, authorId, latestId: null };
     };
   }
 
@@ -761,7 +761,7 @@ describe("createSubmission one X account per campaign", () => {
     const lookup: PostAuthorReader = async () => {
       if (++waiting === 2) open();
       await all;
-      return { found: true, authorId: X_OWN };
+      return { found: true, authorId: X_OWN, latestId: null };
     };
     x.addPost("998", X_OWN);
     const results = await Promise.allSettled([

@@ -54,6 +54,7 @@ export default async function ReviewPage() {
             priorDecision: q.priorDecision ? { outcome: q.priorDecision.outcome, reasonCode: q.priorDecision.reasonCode, note: q.priorDecision.note } : null,
             sharedFundingCount: q.sharedFundingCount,
             postMissingSince: q.postMissingSince?.toISOString() ?? null,
+            postLatestId: q.postLatestId,
             xOtherWallets: q.xOtherWallets,
           }))}
         />

@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 import { ax, Pieces } from "@/components/workspace/kit";
 import { PASS_THRESHOLD, reasonLabel, RUBRIC_VERSION, SIGNALS, type ReasonCode, type SignalId } from "@/domain/rubric";
+import { postVersionUrl } from "@/domain/submission-url";
 import { formatDateShort, formatRelative } from "@/lib/format";
 import { commitState, keyAction, type Draft, type ReviewItem } from "./review-state";
 
@@ -242,6 +243,14 @@ function SubmissionPanel({ item, now }: { item: ReviewItem; now: Date }) {
           </span>
         </a>
         <p className="mt-3 text-[12.5px] text-black/65">Read it on X against the brief below. The post is never embedded here.</p>
+        {item.postLatestId ? (
+          <p role="note" className="mt-3 rounded-[14px] border border-black/15 px-3.5 py-2.5 text-[13px] leading-relaxed text-black/75">
+            <strong className="text-black">Edited after submission.</strong>{" "}
+            <a href={postVersionUrl(item.postLatestId)} target="_blank" rel="noreferrer" className="font-semibold text-black underline underline-offset-2">
+              Open the latest version <span aria-hidden="true">↗</span>
+            </a>
+          </p>
+        ) : null}
       </div>
 
       {item.priorDecision ? (

@@ -23,7 +23,7 @@ import { makeTestDb } from "./db";
 import type { PostAuthorReader } from "@/services/submission";
 
 /** X finds every post: these tests are not about the post re-check. */
-const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x" });
+const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x", latestId: null });
 
 const { ReviewCard } = await import("@/components/review-card");
 const { emptyDraft } = await import("@/components/review-state");
@@ -133,7 +133,7 @@ async function submit(wallet: string, source: string | null | Error, campaign = 
       return source;
     },
     // Every wallet here submits its own post from its own X account; that gate is covered in submission-create.test.ts.
-    async () => ({ found: true, authorId: xIdOf(wallet) }),
+    async () => ({ found: true, authorId: xIdOf(wallet), latestId: null }),
     async () => ({ xUserId: xIdOf(wallet) }),
   );
   return s.id;
@@ -303,6 +303,7 @@ describe("review queue and decision", () => {
     for (const q of queue) {
       expect(Object.keys(q).sort()).toEqual([
         "campaign",
+        "postLatestId",
         "postMissingSince",
         "priorDecision",
         "sharedFundingCount",
@@ -476,7 +477,13 @@ describe("Month 1 rows after the migration", () => {
 });
 
 describe("review card", () => {
-  const card = (sharedFundingCount: number | null, now = Date.parse("2026-10-14T10:00:00.000Z"), postMissingSince: string | null = null, xOtherWallets = 0): string =>
+  const card = (
+    sharedFundingCount: number | null,
+    now = Date.parse("2026-10-14T10:00:00.000Z"),
+    postMissingSince: string | null = null,
+    xOtherWallets = 0,
+    postLatestId: string | null = null,
+  ): string =>
     renderToStaticMarkup(
       createElement(ReviewCard, {
         item: {
@@ -489,6 +496,7 @@ describe("review card", () => {
           priorDecision: null,
           sharedFundingCount,
           postMissingSince,
+          postLatestId,
           xOtherWallets,
         },
         draft: emptyDraft(),
@@ -507,6 +515,15 @@ describe("review card", () => {
   it("a post X did not find carries the missing badge; a found one none", () => {
     expect(text(card(0, undefined, "2026-10-14T09:55:00.000Z"))).toContain("Post not found on X");
     expect(text(card(0))).not.toContain("Post not found on X");
+  });
+
+  it("an edited post carries the edited note with a link to its newest version; an unedited one none", () => {
+    const html = card(0, undefined, null, 0, "1841200000000000009");
+    expect(text(html)).toContain("Edited after submission.");
+    expect(html).toContain('href="https://x.com/i/status/1841200000000000009"');
+    expect(html).toContain('href="https://x.com/a/status/1"');
+    expect(text(card(0))).not.toContain("Edited after submission");
+    expect(card(0)).not.toContain("/i/status/");
   });
 
   it("a linked card warns with the count and no wallet address", () => {

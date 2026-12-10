@@ -6,7 +6,8 @@ import { POSTS_PER_LOOKUP, type PostAuthor, type XPort } from "./port";
  * In-memory XPort for unit tests. `identify` answers with the account set by
  * `approveAs`, or fails the way the adapter does when X does not answer.
  * `postAuthor` and `postsStatus` answer from the posts added with `addPost`;
- * a post that was never added is one X cannot find.
+ * a post that was never added is one X cannot find. `editPost` adds a newer
+ * version, which every older version then names as its latest.
  */
 export class FakeX implements XPort {
   /** every `identify` call that reached "X" */
@@ -17,6 +18,8 @@ export class FakeX implements XPort {
   readonly batches: string[][] = [];
   private account: string | null = null;
   private readonly posts = new Map<string, string>();
+  /** Every version's edit chain, oldest first; a post never edited has none. */
+  private readonly chains = new Map<string, string[]>();
   private postsDown = false;
 
   /** The X account that approves the next connections. */
@@ -34,9 +37,28 @@ export class FakeX implements XPort {
     this.posts.set(postId, authorId);
   }
 
-  /** The post is deleted on X: the next lookups answer not found. */
+  /** The post is edited on X: `newId` is its newest version, by the same author. */
+  editPost(postId: string, newId: string): void {
+    const authorId = this.posts.get(postId);
+    if (authorId === undefined) throw new Error(`no post ${postId} to edit`);
+    const chain = [...(this.chains.get(postId) ?? [postId]), newId];
+    for (const id of chain) this.chains.set(id, chain);
+    this.posts.set(newId, authorId);
+  }
+
+  /** The post is deleted on X, with every version of it: the next lookups answer not found. */
   removePost(postId: string): void {
-    this.posts.delete(postId);
+    for (const id of this.chains.get(postId) ?? [postId]) {
+      this.posts.delete(id);
+      this.chains.delete(id);
+    }
+  }
+
+  private answer(postId: string): PostAuthor {
+    const authorId = this.posts.get(postId);
+    if (authorId === undefined) return { found: false };
+    const newest = this.chains.get(postId)?.at(-1);
+    return { found: true, authorId, latestId: newest === undefined || newest === postId ? null : newest };
   }
 
   /** X stops answering post lookups: the next `postAuthor` and `postsStatus` calls throw. */
@@ -57,8 +79,7 @@ export class FakeX implements XPort {
   async postAuthor(postId: string): Promise<PostAuthor> {
     this.lookedUp.push(postId);
     if (this.postsDown) throw new AppError("X", "x post request failed", { step: "post", reason: "status", status: 503 });
-    const authorId = this.posts.get(postId);
-    return authorId === undefined ? { found: false } : { found: true, authorId };
+    return this.answer(postId);
   }
 
   async postsStatus(ids: readonly string[]): Promise<Map<string, PostAuthor>> {
@@ -66,11 +87,6 @@ export class FakeX implements XPort {
     // Refused like the adapter does: one ID X would not take fails the whole request.
     if (ids.length === 0 || ids.length > POSTS_PER_LOOKUP || ids.some((id) => !postIdSchema.safeParse(id).success)) throw new AppError("X", "x posts request failed", { step: "posts", reason: "id" });
     if (this.postsDown) throw new AppError("X", "x posts request failed", { step: "posts", reason: "status", status: 503 });
-    return new Map(
-      ids.map((id): [string, PostAuthor] => {
-        const authorId = this.posts.get(id);
-        return [id, authorId === undefined ? { found: false } : { found: true, authorId }];
-      }),
-    );
+    return new Map(ids.map((id): [string, PostAuthor] => [id, this.answer(id)]));
   }
 }

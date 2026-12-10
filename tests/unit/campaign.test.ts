@@ -58,7 +58,7 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("@/wallet/kit", () => ({ signTransaction: async () => "" }));
 // X finds every post: these tests are not about the post re-check before a PASS or an approval.
-vi.mock("@/x", () => ({ getX: () => ({ postAuthor: async () => ({ found: true, authorId: "x" }) }) }));
+vi.mock("@/x", () => ({ getX: () => ({ postAuthor: async () => ({ found: true, authorId: "x", latestId: null }) }) }));
 vi.mock("@/db/client", () => ({
   get db() {
     return world.conn;
@@ -1371,6 +1371,26 @@ describe("caps and readiness through the routes and pages", () => {
     expect(html).not.toContain('href="https://x.com/a/status/1"');
     expect(html).toContain("Post not found on X");
     expect(html).toContain('href="https://x.com/a/status/2"');
+  });
+
+  it("the funder's board flags a post edited after submission with a link to its newest version, and a removed one without it", async () => {
+    const { id, slug } = await created("40");
+    await escrowStep(id, "deploy");
+    await escrowStep(id, "fund");
+    await passedSubmission(id);
+    await conn.update(submissions).set({ postLatestId: "1841300000000000000" }).where(eq(submissions.id, "sub_1"));
+    let html = await campaignPage(slug);
+    expect(html).toContain("Edited after submission");
+    expect(html).toContain('href="https://x.com/i/status/1841300000000000000"');
+
+    await conn.update(submissions).set({ postLatestId: null }).where(eq(submissions.id, "sub_1"));
+    expect(await campaignPage(slug)).not.toContain("Edited after submission");
+
+    await conn.update(submissions).set({ status: "rejected", postLatestId: "1841300000000000000", postRemovedAt: new Date(), withdrawnAt: new Date() }).where(eq(submissions.id, "sub_1"));
+    html = await campaignPage(slug);
+    expect(html).toContain("Post removed from X");
+    expect(html).not.toContain("Edited after submission");
+    expect(html).not.toContain("/i/status/");
   });
 
   it("a funded campaign whose funder is over both caps and not ready still approves, releases and closes, and the wallet is never read", async () => {

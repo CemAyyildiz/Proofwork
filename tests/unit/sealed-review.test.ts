@@ -30,7 +30,7 @@ import { makeTestDb } from "./db";
 import type { PostAuthorReader } from "@/services/submission";
 
 /** X finds every post: these tests are not about the post re-check. */
-const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x" });
+const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x", latestId: null });
 
 const NETWORK = "Test SDF Network ; September 2015";
 const CONTRACT = resolveSubRosaDeployment("testnet").contractId;

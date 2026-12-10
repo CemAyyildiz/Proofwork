@@ -37,7 +37,7 @@ function postIdOrTail(row: { postId: string | null; workUrl: string }): string |
 
 /**
  * Asks X whether a submission's post still exists and records the answer
- * (domain/post-state.ts). Only existence is read from the answer.
+ * (domain/post-state.ts). Existence and the newest version's ID are read from the answer.
  *
  * An X error changes nothing and is thrown as a retryable X error. A removed
  * row is not asked about again. The answer is recorded by `applyPostAnswer`,
@@ -69,7 +69,7 @@ export async function checkSubmissionPost(
     throw new AppError("X", "couldn't check the post with X, try again");
   }
 
-  const state = await applyPostAnswer(row, answer.found, conn, now);
+  const state = await applyPostAnswer(row, answer, conn, now);
   if (state !== "live") log.info("post not found on X", { submission: row.shortId, state });
   return state;
 }
@@ -91,8 +91,10 @@ export interface ApplyPostAnswerOptions {
 
 /**
  * Records X's answer about a row's post (domain/post-state.ts) and returns
- * the resulting state. Writes nothing for a removed row. When the post
- * becomes removed on an in-flight row (in review, in re-review or passed,
+ * the resulting state. Writes nothing for a removed row. A found answer also
+ * records the post's newest version (`post_latest_id`), null when it was not
+ * edited after the submitted one; a not-found answer leaves it as it was.
+ * When the post becomes removed on an in-flight row (in review, in re-review or passed,
  * with no payout), the row is rejected and withdrawn, which frees the
  * wallet's place in the campaign. A row with a payout, or one already
  * rejected by a FAIL, only records the removal and keeps its place, so
@@ -102,9 +104,9 @@ export interface ApplyPostAnswerOptions {
  * there first, or the lease guard holds, nothing is written and the row's
  * current state is returned.
  */
-export async function applyPostAnswer(row: PostAnswerRow, found: boolean, conn: Db, now: Date, options: ApplyPostAnswerOptions = {}): Promise<PostState> {
+export async function applyPostAnswer(row: PostAnswerRow, answer: PostAuthor, conn: Db, now: Date, options: ApplyPostAnswerOptions = {}): Promise<PostState> {
   if (row.postRemovedAt !== null) return "removed";
-  const next = nextPostState(row, found ? "found" : "not_found", now);
+  const next = nextPostState(row, answer.found ? "found" : "not_found", now);
   const state = postStateOf(next);
   // An in-flight row of a campaign whose payout lease is live: an approval run may be appending its milestone.
   const noPayoutRun = options.skipWhilePayoutRuns
@@ -122,7 +124,11 @@ export async function applyPostAnswer(row: PostAnswerRow, found: boolean, conn: 
   );
 
   const written = await conn.transaction(async (tx) => {
-    const moved = await tx.update(submissions).set(next).where(unchangedSinceRead).returning({ id: submissions.id });
+    const moved = await tx
+      .update(submissions)
+      .set(answer.found ? { ...next, postLatestId: answer.latestId } : next)
+      .where(unchangedSinceRead)
+      .returning({ id: submissions.id });
     if (moved.length !== 1) return false;
     if (state === "removed") {
       await tx
@@ -311,7 +317,7 @@ export async function sweepPosts(
         let state: PostState;
         let withdrawn = false;
         try {
-          state = await applyPostAnswer(row, answer.found, conn, now, { skipWhilePayoutRuns: true });
+          state = await applyPostAnswer(row, answer, conn, now, { skipWhilePayoutRuns: true });
           if (state === "removed") {
             const after = (await conn.select({ withdrawnAt: submissions.withdrawnAt }).from(submissions).where(eq(submissions.id, row.id)).limit(1))[0];
             withdrawn = after?.withdrawnAt != null;

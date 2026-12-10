@@ -1,0 +1,1 @@
+ALTER TABLE "submission" ADD COLUMN "post_latest_id" text;

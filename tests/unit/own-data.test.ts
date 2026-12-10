@@ -287,6 +287,38 @@ describe("/me/submissions", () => {
   });
 });
 
+describe("/me/submissions edited flag", () => {
+  const render = async () => renderToStaticMarkup((await MySubmissionsPage()) as ReactElement);
+
+  it("notes a post edited after submission with a link to its newest version; an unedited or removed one has none", async () => {
+    const c1 = await addCampaign(1);
+    const c2 = await addCampaign(2);
+    const edited = await addSubmission(A, c1);
+    await conn.update(submissions).set({ postLatestId: "1841300000000000000" }).where(eq(submissions.id, edited));
+    await addSubmission(A, c2);
+    as(A);
+    const rows = await mySubmissions(A, conn);
+    expect(rows.map((r) => r.postLatestId).sort()).toEqual(["1841300000000000000", null]);
+    let html = await render();
+    expect(text(html).match(/Edited after submission/g)).toHaveLength(1);
+    expect(html).toContain('href="https://x.com/i/status/1841300000000000000"');
+
+    await conn.update(submissions).set({ status: "rejected", postRemovedAt: new Date(), withdrawnAt: new Date() }).where(eq(submissions.id, edited));
+    expect((await mySubmissions(A, conn)).every((r) => r.postLatestId === null)).toBe(true);
+    html = await render();
+    expect(text(html)).not.toContain("Edited after submission");
+    expect(html).not.toContain("/i/status/");
+  });
+
+  it("the data export carries the stored newest version", async () => {
+    const c = await addCampaign(1);
+    const s = await addSubmission(A, c);
+    await conn.update(submissions).set({ postLatestId: "1841300000000000000" }).where(eq(submissions.id, s));
+    const data = await ownData({ pubkey: A }, "testnet", conn);
+    expect(data.submissions.map((r) => r.postLatestId)).toEqual(["1841300000000000000"]);
+  });
+});
+
 describe("own data export", () => {
   it("holds wallet A's rows and none keyed to wallet B", async () => {
     const c = await addCampaign(1);

@@ -24,7 +24,7 @@ vi.mock("next/headers", () => ({
   }),
 }));
 // X finds every post: these tests are not about the post re-check before a PASS or an approval.
-vi.mock("@/x", () => ({ getX: () => ({ postAuthor: async () => ({ found: true, authorId: "x" }) }) }));
+vi.mock("@/x", () => ({ getX: () => ({ postAuthor: async () => ({ found: true, authorId: "x", latestId: null }) }) }));
 vi.mock("@/db/client", () => ({
   get db() {
     return world.conn;

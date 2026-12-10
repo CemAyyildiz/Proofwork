@@ -13,6 +13,8 @@ export interface ReviewItem {
   sharedFundingCount: number | null;
   /** X did not find the post at its last check, since this time (ISO); it is re-checked before a PASS. Null = found. */
   postMissingSince: string | null;
+  /** The post's newest version when it was edited on X after submission; null = not edited. */
+  postLatestId: string | null;
   /** Other wallets the submission's X account has been bound to; 0 = none. */
   xOtherWallets: number;
 }

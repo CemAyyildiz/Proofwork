@@ -14,6 +14,7 @@ import type { Payout, Submission } from "@/db/schema";
 import { isReadyToPay, type SubmissionCounts } from "@/domain/campaign-status";
 import { ordinal } from "@/domain/prizes";
 import { reasonLabel } from "@/domain/rubric";
+import { postVersionUrl } from "@/domain/submission-url";
 import { formatUsdc } from "@/lib/format";
 import { signTransaction } from "@/wallet/kit";
 import { plural } from "./campaign-phase";
@@ -42,6 +43,8 @@ export interface BoardRow {
   postRemoved: boolean;
   /** X did not find the post at its last check; one more not-found 10 minutes later removes it. */
   postMissing: boolean;
+  /** The post's newest version when X last found it edited after submission; null when it was not. */
+  postLatestId: string | null;
 }
 
 /**
@@ -752,6 +755,17 @@ function Row({
           <div className="flex items-center gap-1.5 max-md:contents">
             <ReviewChip r={r} />
             {r.postMissing && !r.postRemoved ? <Pill tone="fail">Post not found on X</Pill> : null}
+            {r.postLatestId && !r.postRemoved ? (
+              <a
+                href={postVersionUrl(r.postLatestId)}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex h-[26px] items-center gap-[7px] whitespace-nowrap rounded-full border border-line-strong bg-white/3 px-[11px] font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-muted transition-colors hover:text-text"
+              >
+                Edited after submission <span aria-hidden="true">↗</span>
+                <span className="sr-only">{` (opens the latest version of ${r.shortId} on X)`}</span>
+              </a>
+            ) : null}
             {why ? (
               <button
                 type="button"

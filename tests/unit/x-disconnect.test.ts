@@ -252,7 +252,7 @@ describe("a disconnect racing a submission", () => {
     const lookup: PostAuthorReader = async () => {
       asked();
       await gate;
-      return { found: true, authorId: X1 };
+      return { found: true, authorId: X1, latestId: null };
     };
     const submitting = createSubmission(INPUT, { pubkey: WALLET_A }, conn, trusted, noSource, lookup);
     await reached;
@@ -264,7 +264,7 @@ describe("a disconnect racing a submission", () => {
 
   it("submission first: the disconnect is refused and the submission keeps its X account", async () => {
     await bindXAccount(WALLET_A, X1, conn);
-    const s = await createSubmission(INPUT, { pubkey: WALLET_A }, conn, trusted, noSource, async () => ({ found: true, authorId: X1 }));
+    const s = await createSubmission(INPUT, { pubkey: WALLET_A }, conn, trusted, noSource, async () => ({ found: true, authorId: X1, latestId: null }));
     expect(s.xUserId).toBe(X1);
     await expect(unbindXAccount({ pubkey: WALLET_A }, conn)).rejects.toMatchObject({ code: "CONFLICT" });
     expect(await xAccountFor(WALLET_A, conn)).toMatchObject({ xUserId: X1 });
@@ -273,7 +273,7 @@ describe("a disconnect racing a submission", () => {
   it("started together: never both succeed", async () => {
     await bindXAccount(WALLET_A, X1, conn);
     const results = await Promise.allSettled([
-      createSubmission(INPUT, { pubkey: WALLET_A }, conn, trusted, noSource, async () => ({ found: true, authorId: X1 })),
+      createSubmission(INPUT, { pubkey: WALLET_A }, conn, trusted, noSource, async () => ({ found: true, authorId: X1, latestId: null })),
       unbindXAccount({ pubkey: WALLET_A }, conn),
     ]);
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);

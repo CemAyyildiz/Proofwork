@@ -13,7 +13,7 @@ import { LIMITS, openGate } from "./funder-wallet";
 import type { PostAuthorReader } from "@/services/submission";
 
 /** X finds every post: these tests are not about the post re-check. */
-const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x" });
+const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x", latestId: null });
 
 const FUNDER = "G_FUNDER";
 const actor = { pubkey: FUNDER, platformAdmin: "G_ADMIN", platformOps: "G_OPS" };

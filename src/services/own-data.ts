@@ -125,6 +125,8 @@ export interface OwnSubmission {
   campaign: { id: string; slug: string; title: string };
   workUrl: string;
   postId: string | null;
+  /** The post's newest version when X last found it edited after submission; null when it was not. */
+  postLatestId: string | null;
   xUserId: string | null;
   fundingSource: string | null;
   status: string;
@@ -292,6 +294,7 @@ async function readOwnData(conn: Db, pubkey: string, network: string, now: Date)
         campaign,
         workUrl: s.workUrl,
         postId: s.postId,
+        postLatestId: s.postLatestId,
         xUserId: s.xUserId,
         fundingSource: s.fundingSource,
         status: s.status,

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { postIdSchema } from "@/domain/submission-url";
 import { xUserIdSchema } from "@/domain/x-connect";
 import { AppError } from "@/lib/errors";
+import { log } from "@/lib/logger";
 import { POSTS_PER_LOOKUP, type PostAuthor, type XPort } from "./port";
 
 /**
@@ -44,7 +45,17 @@ import { POSTS_PER_LOOKUP, type PostAuthor, type XPort } from "./port";
  *     `errors[].type` are parsed; a not-found or not-authorized problem naming
  *     an asked ID is "not found", and an ID in neither list stays unknown
  *     (`resource-unavailable` included: it is not an answer)
- * Not exercised against X yet either: the first live sweep confirms it.
+ * Confirmed live on 2026-12-10 with one read-only call.
+ *
+ * Edit history, read from docs.x.com (edit posts) on 2026-12-10 and seen in
+ * the live reply above: every post carries `edit_history_tweet_ids` by
+ * default, the IDs of all its versions, oldest first. A lookup by a version's
+ * own ID returns that version. The docs conflict on that last point, so a
+ * returned post whose `id` was not asked but whose history holds an asked ID
+ * answers for that asked ID. Only the IDs are parsed: the newest one is
+ * checked as a post ID and becomes `latestId` when it is not the asked ID; a
+ * history that is malformed, leaves out the asked ID or ends in an ID that is
+ * not canonical is ignored and logged, never fatal to the lookup.
  *
  * Errors carry the step, the HTTP status and, on a 429, the reset time only:
  * X's bodies and the request parameters stay out of them.
@@ -62,8 +73,10 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 const tokenSchema = z.object({ access_token: z.string().min(1) });
 /** `name` and `username` are in the reply too; they are not parsed, so they cannot leave. */
 const meSchema = z.object({ data: z.object({ id: xUserIdSchema }) });
+/** The edit history is taken as it comes and checked in `editChain`, so a bad one costs the flag, not the lookup. */
+const editHistory = z.unknown().optional();
 /** `text`, `includes` and every other field of the reply are stripped here. */
-const postSchema = z.object({ data: z.object({ author_id: xUserIdSchema }) });
+const postSchema = z.object({ data: z.object({ author_id: xUserIdSchema, edit_history_tweet_ids: editHistory }) });
 
 /** X saying the post is not there to be read: missing, deleted or protected. Older replies name the twitter.com host. */
 const NOT_VISIBLE = /^https:\/\/api\.(?:x|twitter)\.com\/2\/problems\/(?:resource-not-found|not-authorized-for-resource)$/;
@@ -75,7 +88,7 @@ const noPostSchema = z.union([
 ]);
 /** The batch reply: found posts and per-ID problems. Every other field, `text` included, is stripped here. */
 const postsSchema = z.object({
-  data: z.array(z.object({ id: postIdSchema, author_id: xUserIdSchema })).optional(),
+  data: z.array(z.object({ id: postIdSchema, author_id: xUserIdSchema, edit_history_tweet_ids: editHistory })).optional(),
   errors: z.array(z.object({ resource_id: z.string().optional(), type: z.string() })).optional(),
 });
 
@@ -87,6 +100,34 @@ type Reason = "unreachable" | "status" | "body" | "id";
 
 function failed(step: Step, details: { reason: Reason; status?: number; resetAt?: number }): AppError {
   return new AppError("X", `x ${step} request failed`, { step, ...details });
+}
+
+/** An edit history as a list of strings, or undefined when X sent none or one that is not such a list (logged). */
+function editChain(raw: unknown, step: Step): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (Array.isArray(raw) && raw.every((id): id is string => typeof id === "string")) return raw;
+  log.warn("x edit history ignored", { step, reason: "shape" });
+  return undefined;
+}
+
+/**
+ * The newest version of `asked` when it was edited after it: the last ID of
+ * the chain, when the chain holds `asked` and does not end with it. A newest
+ * ID that is not canonical is ignored and logged, so the post counts as unedited.
+ */
+function latestOf(asked: string, chain: readonly string[] | undefined, step: Step): string | null {
+  if (chain === undefined || chain.length === 0) return null;
+  if (!chain.includes(asked)) {
+    log.warn("x edit history ignored", { step, reason: "unrelated" });
+    return null;
+  }
+  const newest = chain[chain.length - 1];
+  if (newest === undefined || newest === asked) return null;
+  if (!postIdSchema.safeParse(newest).success) {
+    log.warn("x edit history ignored", { step, reason: "id" });
+    return null;
+  }
+  return newest;
 }
 
 function parseJson(text: string): unknown {
@@ -158,7 +199,10 @@ export class XApi implements XPort {
     const json = parseJson(text);
     if (status === 200) {
       const post = postSchema.safeParse(json);
-      if (post.success) return { found: true, authorId: post.data.data.author_id };
+      if (post.success) {
+        const { author_id, edit_history_tweet_ids } = post.data.data;
+        return { found: true, authorId: author_id, latestId: latestOf(postId, editChain(edit_history_tweet_ids, "post"), "post") };
+      }
     }
     const problems = noPostSchema.safeParse(json);
     if (problems.success && problems.data.some((p) => NOT_VISIBLE.test(p.type))) return { found: false };
@@ -184,8 +228,17 @@ export class XApi implements XPort {
     for (const p of body.data.errors ?? []) {
       if (p.resource_id !== undefined && asked.has(p.resource_id) && NOT_VISIBLE.test(p.type)) out.set(p.resource_id, { found: false });
     }
-    for (const post of body.data.data ?? []) {
-      if (asked.has(post.id)) out.set(post.id, { found: true, authorId: post.author_id });
+    const posts = (body.data.data ?? []).map((p) => ({ id: p.id, authorId: p.author_id, chain: editChain(p.edit_history_tweet_ids, "posts") }));
+    // A newer version returned for an asked ID still answers for it (the docs conflict on which version comes back).
+    for (const post of posts) {
+      if (asked.has(post.id)) continue;
+      for (const id of post.chain ?? []) {
+        if (asked.has(id)) out.set(id, { found: true, authorId: post.authorId, latestId: latestOf(id, post.chain, "posts") });
+      }
+    }
+    // Last, so a post returned under its own asked ID wins over any other answer for it.
+    for (const post of posts) {
+      if (asked.has(post.id)) out.set(post.id, { found: true, authorId: post.authorId, latestId: latestOf(post.id, post.chain, "posts") });
     }
     return out;
   }

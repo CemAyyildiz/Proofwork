@@ -3,9 +3,9 @@
  * the post-author lookups, one post or a batch. Services depend on this
  * interface; only `api.ts` knows X's endpoints.
  *
- * The one thing that crosses it is a numeric X account ID. The access token,
- * the handle, the display name and the text of a post stay inside the adapter
- * and are dropped before a method returns.
+ * Only numeric IDs cross it: an X account ID and, for a post, the ID of its
+ * newest version. The access token, the handle, the display name and the text
+ * of a post stay inside the adapter and are dropped before a method returns.
  */
 export interface XPort {
   /** Where the contributor's browser goes to approve the connection. */
@@ -29,4 +29,9 @@ export interface XPort {
 /** The most post IDs one `postsStatus` call takes: X's own limit for a lookup by IDs. */
 export const POSTS_PER_LOOKUP = 100;
 
-export type PostAuthor = { found: true; authorId: string } | { found: false };
+/**
+ * `latestId` is the newest version of the post when it was edited after the
+ * asked version: the last ID of X's edit history, when that is not the asked
+ * ID. Null when the post was never edited or the asked ID is the newest.
+ */
+export type PostAuthor = { found: true; authorId: string; latestId: string | null } | { found: false };

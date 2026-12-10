@@ -55,6 +55,30 @@ describe("checkSubmissionPost", () => {
     expect(x.lookedUp).toEqual([POST]);
   });
 
+  it("a post edited after submission: the newest version is stored and the decision point goes on", async () => {
+    x.editPost(POST, "1234567891");
+    x.editPost(POST, "1234567892");
+    expect(await checkSubmissionPost("sub_1", reader, conn, T0)).toBe("live");
+    expect(await row()).toMatchObject({ postLatestId: "1234567892", postCheckedAt: T0, status: "pending" });
+  });
+
+  it("a post never edited, or submitted as its edited version, stores no newest version", async () => {
+    expect(await checkSubmissionPost("sub_1", reader, conn, T0)).toBe("live");
+    expect((await row())?.postLatestId).toBeNull();
+    await conn.update(submissions).set({ postId: "1234567891", workUrl: "https://x.com/u/status/1234567891" }).where(eq(submissions.id, "sub_1"));
+    x.editPost(POST, "1234567891");
+    expect(await checkSubmissionPost("sub_1", reader, conn, at(60_000))).toBe("live");
+    expect((await row())?.postLatestId).toBeNull();
+  });
+
+  it("a not-found answer keeps the newest version already stored", async () => {
+    x.editPost(POST, "1234567891");
+    await checkSubmissionPost("sub_1", reader, conn, T0);
+    x.removePost(POST);
+    expect(await checkSubmissionPost("sub_1", reader, conn, at(60_000))).toBe("missing");
+    expect((await row())?.postLatestId).toBe("1234567891");
+  });
+
   it("a first not-found marks the post missing and keeps the status", async () => {
     x.removePost(POST);
     expect(await checkSubmissionPost("sub_1", reader, conn, T0)).toBe("missing");
