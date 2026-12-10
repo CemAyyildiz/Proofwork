@@ -21,6 +21,9 @@ export function SiteFooter() {
           <Link href="/custody" className="inline-flex min-h-11 items-center rounded-sm transition-colors hover:text-white">
             Custody and fees
           </Link>
+          <Link href="/data" className="inline-flex min-h-11 items-center rounded-sm transition-colors hover:text-white">
+            Your data
+          </Link>
           <a href="https://x.com/proofworkapp" target="_blank" rel="noreferrer" className="inline-flex min-h-11 items-center rounded-sm transition-colors hover:text-white">
             @proofworkapp ↗
           </a>

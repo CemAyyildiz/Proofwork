@@ -351,13 +351,13 @@ describe("connect from the profile page", () => {
     const res = await get(connect, "/api/x/connect?slug=profile");
     const state = new URL(res.headers.get("location") ?? "").searchParams.get("state") ?? "";
     const back = await get(callback, `/api/x/callback?state=${encodeURIComponent(state)}&code=${encodeURIComponent(CODE)}`);
-    expect(back.headers.get("location")).toBe("/profile?x=connected");
+    expect(back.headers.get("location")).toBe("/profile?x=connected#x");
     expect(await conn.select().from(xAccounts)).toMatchObject([{ pubkey: WALLET_A, xUserId: "111" }]);
   });
 
   it("returns to the profile when it cannot start", async () => {
     const res = await get(connect, "/api/x/connect?slug=profile");
-    expect(res.headers.get("location")).toBe("/profile?x=signin");
+    expect(res.headers.get("location")).toBe("/profile?x=signin#x");
   });
 });
 

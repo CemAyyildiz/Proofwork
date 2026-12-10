@@ -106,6 +106,21 @@ export async function dismissPrompt(actor: { pubkey: string }, conn: Db = db): P
   await conn.insert(profiles).values({ pubkey }).onConflictDoNothing({ target: profiles.pubkey });
 }
 
+/**
+ * Erases the actor's own profile fields: name, bio, Telegram, city and
+ * country become null. The row stays, so the first-sign-in prompt does not
+ * come back, and with no name `/u/<pubkey>` is not found, as for a wallet that
+ * never saved one. Submissions, decisions and payouts are not touched.
+ */
+export async function eraseProfile(actor: { pubkey: string }, conn: Db = db): Promise<void> {
+  const pubkey = ownerOf(actor);
+  const fields = { displayName: null, bio: null, telegram: null, country: null, city: null, updatedAt: new Date() };
+  await conn
+    .insert(profiles)
+    .values({ pubkey, ...fields })
+    .onConflictDoUpdate({ target: profiles.pubkey, set: fields });
+}
+
 export interface ApprovedSubmission {
   workUrl: string;
   campaignTitle: string;

@@ -29,7 +29,7 @@ function makeLimiter(requests: number, windowSeconds: number): Limiter {
   };
 }
 
-const cache: Partial<Record<"auth" | "authIp" | "payout" | "submit" | "appeal" | "x" | "access" | "accessIp" | "admin" | "campaign" | "escrowPrepare" | "review" | "profile" | "cron", Limiter>> = {};
+const cache: Partial<Record<"auth" | "authIp" | "payout" | "submit" | "appeal" | "x" | "access" | "accessIp" | "admin" | "campaign" | "escrowPrepare" | "review" | "profile" | "account" | "cron", Limiter>> = {};
 /** Limiters are created on first use so importing this module never touches the environment. */
 export const limiters = {
   get auth(): Limiter {
@@ -80,6 +80,10 @@ export const limiters = {
   /** Saving a profile or skipping the prompt, per session wallet. */
   get profile(): Limiter {
     return (cache.profile ??= makeLimiter(20, 600));
+  },
+  /** Downloading the wallet's own data and erasing its profile, per session wallet, counted apart by key prefix. */
+  get account(): Limiter {
+    return (cache.account ??= makeLimiter(10, 60));
   },
   /** Scheduled jobs called with the cron secret, one key per job: a run every 15 minutes plus manual ones. */
   get cron(): Limiter {

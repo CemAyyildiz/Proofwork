@@ -151,8 +151,11 @@ export function WalletButton({
                   {copied === "copied" ? "Copied" : copied === "failed" ? "Copy failed" : ""}
                 </span>
               </button>
+              <Link role="menuitem" tabIndex={-1} href="/me/submissions" className={itemClass} onClick={() => setOpen(false)}>
+                My submissions
+              </Link>
               <Link role="menuitem" tabIndex={-1} href="/profile" className={itemClass} onClick={() => setOpen(false)}>
-                Profile
+                Settings
               </Link>
               <a
                 role="menuitem"

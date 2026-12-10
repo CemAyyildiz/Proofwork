@@ -3,12 +3,14 @@
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import type { XNotice } from "@/components/contributor-state";
+import { settingsCard } from "@/components/settings-section";
 import { Button, buttonClasses } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 import { PROFILE_RETURN } from "@/domain/x-connect";
 
 /**
- * The wallet's X connection on the profile page. Connected: since when, and a
+ * The wallet's X connection, the body of the settings page's X account
+ * section (the page gives it its heading). Connected: since when, and a
  * disconnect that asks once more inline before it posts. The server refuses
  * while a submission is in flight and the reason is shown here. Not connected:
  * a plain link that starts Sign in with X and comes back to this page (a link,
@@ -61,10 +63,7 @@ export function XAccountSection({
     ) : null;
 
   return (
-    <section aria-labelledby="x-account" className="max-w-[720px] space-y-4 rounded-[30px] border border-white/[0.07] bg-[#0d0d0d] p-5 sm:p-8">
-      <h2 id="x-account" className="font-display text-[1.6rem] leading-none" style={{ fontVariationSettings: '"wdth" 88, "wght" 800' }}>
-        X account
-      </h2>
+    <div className={settingsCard}>
       {connectedSince !== null ? (
         <>
           <p className="text-[14px] text-white/75">
@@ -110,6 +109,6 @@ export function XAccountSection({
         <p className="text-[14px] text-white/60">Not connected. Connecting X is not available yet.</p>
       )}
       {message}
-    </section>
+    </div>
   );
 }
