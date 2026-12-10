@@ -131,7 +131,7 @@ describe("prepareRemainderReturn / confirmRemainderReturn", () => {
 
   it("an open payout milestone is refused with the escrow:close reason and nothing is built", async () => {
     const contractId = await closed();
-    await escrow.appendMilestones(contractId, [{ description: "s1 x", amount: "0.1", receiver: "G_C1" }]);
+    await escrow.appendMilestones(contractId, [{ description: "s1 x", amount: "0.1", receiver: "G_C1" }], escrow.rolesOf(contractId));
     const withdraw = vi.spyOn(escrow, "buildWithdrawRemaining");
     await expect(prepare()).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/milestones still open: 1/) });
     expect(withdraw).not.toHaveBeenCalled();

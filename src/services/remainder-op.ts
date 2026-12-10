@@ -85,7 +85,7 @@ export const horizonTxLandedReader: TxLandedReader = (txHash) => horizonTxLanded
  * transaction (a sweep with `pnpm escrow:close`) never confirms this op.
  */
 function emptied(escrow: EscrowPort, contractId: string, landed: TxLandedReader): Verify {
-  return async (res) => (await landed(res.txHash)) && isEmptyBalance((await escrow.getEscrow(contractId)).balance);
+  return async (res) => (await landed(res.txHash)) && isEmptyBalance((await escrow.readOnChain(contractId)).balance);
 }
 
 /** Record the confirmed return on the campaign; the same hash again changes nothing. */

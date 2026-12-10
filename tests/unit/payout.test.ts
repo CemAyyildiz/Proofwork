@@ -122,10 +122,10 @@ describe("approveForPayout", () => {
     // 2 x 40 fits the 100 budget once; counting the landed milestones twice would not.
     await conn.update(campaigns).set({ rewardAmount: "40" }).where(eq(campaigns.id, CAMPAIGN));
     const append = vi.spyOn(escrow, "appendMilestones");
-    const read = escrow.getEscrow.bind(escrow);
+    const read = escrow.readOnChain.bind(escrow);
     let reads = 0;
     // Reads: initial, append verify, then the post-append re-read, which dies here.
-    vi.spyOn(escrow, "getEscrow").mockImplementation(async (id) => {
+    vi.spyOn(escrow, "readOnChain").mockImplementation(async (id) => {
       reads += 1;
       if (reads === 3) throw new Error("rpc down");
       return read(id);
@@ -188,7 +188,7 @@ describe("approveForPayout", () => {
   it("a lease held by another run is refused before any chain call", async () => {
     const { ids } = await passed(1);
     await conn.update(campaigns).set({ payoutLockToken: "lease_other", payoutLockUntil: new Date(Date.now() + 60_000) }).where(eq(campaigns.id, CAMPAIGN));
-    const read = vi.spyOn(escrow, "getEscrow");
+    const read = vi.spyOn(escrow, "readOnChain");
     await expect(approve(ids)).rejects.toMatchObject({ code: "CONFLICT", message: "payout run in progress" });
     expect(read).not.toHaveBeenCalled();
     expect((await lease()).token).toBe("lease_other");
@@ -214,7 +214,7 @@ describe("approveForPayout", () => {
 
   it("a milestone with the prefix but another receiver is not taken as appended", async () => {
     const { contractId, ids } = await passed(1);
-    await escrow.appendMilestones(contractId, [{ description: "s1 https://x.com/a/status/1", amount: "10", receiver: "G_OTHER" }]);
+    await escrow.appendMilestones(contractId, [{ description: "s1 https://x.com/a/status/1", amount: "10", receiver: "G_OTHER" }], escrow.rolesOf(contractId));
     await expect(approve(ids)).resolves.toMatchObject({ appended: 1 });
     const ms = (await escrow.getEscrow(contractId)).milestones;
     expect(ms[1]).toMatchObject({ receiver: "G_OTHER", approved: false });
@@ -395,7 +395,7 @@ describe("prepareReleaseOp: only the selected payouts", () => {
 
   it("an empty selection is refused before anything is read", async () => {
     await passed(1);
-    const read = vi.spyOn(escrow, "getEscrow");
+    const read = vi.spyOn(escrow, "readOnChain");
     await expect(prepare([])).rejects.toMatchObject({ code: "VALIDATION" });
     expect(read).not.toHaveBeenCalled();
   });
@@ -404,6 +404,73 @@ describe("prepareReleaseOp: only the selected payouts", () => {
     const { ids } = await passed(1);
     await approve(ids);
     await expect(prepareReleaseOp(CAMPAIGN, ids, { pubkey: "G_OTHER" }, escrow, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+
+  it.each([
+    ["pays another receiver", { receiver: "G_ATTACKER" }],
+    ["pays another amount", { amount: "10.0000001" }],
+    ["is another submission's", { description: "s9 https://x.com/a/status/9" }],
+  ])("refuses to build a release whose milestone on chain %s", async (_name, change) => {
+    const { contractId, ids } = await passed(1);
+    await approve(ids);
+    const m = escrow.escrows.get(contractId)?.milestones[1];
+    if (!m) throw new Error("milestone 1 expected");
+    Object.assign(m, change);
+    const build = vi.spyOn(escrow, "buildRelease");
+    await expect(prepare(ids)).rejects.toMatchObject({ code: "ESCROW", message: expect.stringMatching(/not the payout for s1/) });
+    expect(build).not.toHaveBeenCalled();
+    expect(await conn.select().from(escrowOps).where(eq(escrowOps.kind, "release"))).toEqual([]);
+  });
+
+  it("decides by the ledger, not by Trustless Work's read of it", async () => {
+    const { contractId, ids } = await passed(1);
+    await approve(ids);
+    // TW reports the payout's milestone; the ledger says it pays someone else.
+    const honest = await escrow.getEscrow(contractId);
+    vi.spyOn(escrow, "getEscrow").mockResolvedValue(honest);
+    const ledger = escrow.escrows.get(contractId)?.milestones[1];
+    if (!ledger) throw new Error("milestone 1 expected");
+    ledger.receiver = "G_ATTACKER";
+    await expect(prepare(ids)).rejects.toMatchObject({ code: "ESCROW", message: expect.stringMatching(/not the payout for s1/) });
+    // And the other way round: TW misreports, the ledger is right.
+    ledger.receiver = "G_C1";
+    vi.spyOn(escrow, "getEscrow").mockResolvedValue({ ...honest, milestones: honest.milestones.map((m) => ({ ...m, receiver: "G_ATTACKER" })) });
+    await expect(prepare(ids)).resolves.toHaveLength(1);
+  });
+
+  it("builds the release when the milestone on chain is the payout's, with the amount stored with trailing zeros", async () => {
+    const { ids } = await passed(1);
+    await approve(ids);
+    await conn.update(payouts).set({ amount: "10.0000000" }).where(eq(payouts.submissionId, "sub_1"));
+    await expect(prepare(ids)).resolves.toHaveLength(1);
+  });
+
+  it("accepts a 0.69 USDC milestone written one stroop short by the provider's conversion, and nothing further off", async () => {
+    const { contractId, ids } = await passed(1);
+    await approve(ids);
+    await conn.update(payouts).set({ amount: "0.69" }).where(eq(payouts.submissionId, "sub_1"));
+    const m = escrow.escrows.get(contractId)?.milestones[1];
+    if (!m) throw new Error("milestone 1 expected");
+    m.amount = "0.6899998";
+    await expect(prepare(ids)).rejects.toMatchObject({ code: "ESCROW" });
+    m.amount = "0.6899999";
+    await expect(prepare(ids)).resolves.toHaveLength(1);
+  });
+});
+
+describe("the append is verified by receiver and amount", () => {
+  it("a milestone that landed with another amount does not count as appended", async () => {
+    const { contractId, ids } = await passed(1);
+    const real = escrow.appendMilestones.bind(escrow);
+    vi.spyOn(escrow, "appendMilestones").mockImplementation((id, ms, roles) => real(id, ms.map((m) => ({ ...m, amount: "9" })), roles));
+    await expect(approve(ids)).rejects.toMatchObject({ code: "ESCROW", message: "effect not visible on chain" });
+    expect((await escrow.getEscrow(contractId)).milestones[1]).toMatchObject({ receiver: "G_C1", amount: "9" });
+    expect(await opsOf("append_milestones")).toMatchObject([{ status: "failed" }]);
+    expect(await payoutOf("sub_1")).toBeUndefined();
+    // A retry finds the milestone on chain and still records no payout against it.
+    vi.restoreAllMocks();
+    await expect(approve(ids)).rejects.toMatchObject({ code: "ESCROW", message: expect.stringMatching(/pays 9, not 10/) });
+    expect(await payoutOf("sub_1")).toBeUndefined();
   });
 });
 
@@ -583,8 +650,8 @@ describe("prepareClose", () => {
     const { ids } = await passed(1);
     const append = escrow.appendMilestones.bind(escrow);
     let raced: unknown = null;
-    vi.spyOn(escrow, "appendMilestones").mockImplementation(async (id, ms) => {
-      const res = await append(id, ms);
+    vi.spyOn(escrow, "appendMilestones").mockImplementation(async (id, ms, roles) => {
+      const res = await append(id, ms, roles);
       raced = await closeIt().then(() => "prepared", (e: unknown) => e);
       return res;
     });
@@ -607,7 +674,7 @@ describe("prepareClose", () => {
     await conn.update(escrowOps).set({ status: "submitted" }).where(eq(escrowOps.id, op.opId));
     await conn.insert(submissions).values({ id: "sub_r", shortId: "sr", campaignId: CAMPAIGN, contributorPubkey: "G_CR", workUrl: "https://x.com/a/status/9", status: "pending" });
     const before = await opsOf("dispute");
-    vi.spyOn(escrow, "getEscrow").mockRejectedValue(new Error("rpc down"));
+    vi.spyOn(escrow, "readOnChain").mockRejectedValue(new Error("rpc down"));
     await expect(closeIt()).rejects.toMatchObject({ code: "CONFLICT", message: "could not read chain state; retry" });
     expect(await opsOf("dispute")).toEqual(before);
   });

@@ -22,6 +22,17 @@ export interface EscrowRoles {
   disputeResolver: string;
 }
 
+/**
+ * The roles one campaign's escrow must hold, from the campaign row. The
+ * platform roles (platform, service provider, approver) are the adapter's own
+ * configured keys, so the caller does not name them.
+ */
+export interface CampaignRoles {
+  funder: string;
+  releaseSigner: string;
+  disputeResolver: string;
+}
+
 export interface DeployInput {
   engagementId: string; // campaign slug
   title: string;
@@ -63,6 +74,22 @@ export interface EscrowState {
   roles: EscrowRoles;
 }
 
+/**
+ * The escrow as its own contract stores it, read from the ledger and not from
+ * the provider (`chain-read.ts`). `balance` is its balance of the
+ * configured USDC.
+ */
+export interface OnChainEscrow extends EscrowState {
+  /** The wasm hash of the code the escrow runs. */
+  wasmHash: string;
+  /** The token contract of its trustline. */
+  token: string;
+  title: string;
+  description: string;
+  platformFee: number;
+  receiverMemo: number;
+}
+
 export interface Unsigned {
   unsignedXdr: string;
   /** which milestone this XDR acts on, when applicable */
@@ -81,7 +108,8 @@ export interface Submitted {
 
 export interface EscrowPort {
   buildDeploy(input: DeployInput): Promise<Unsigned>;
-  buildFund(contractId: string, signer: string, amount: string): Promise<Unsigned>;
+  /** `roles` must be the ones the escrow holds; a fund naming others is refused. */
+  buildFund(contractId: string, signer: string, amount: string, roles: CampaignRoles): Promise<Unsigned>;
   buildRelease(contractId: string, releaseSigner: string, milestoneIndexes: number[]): Promise<Unsigned[]>;
   buildDispute(contractId: string, signer: string, milestoneIndexes: number[]): Promise<Unsigned[]>;
   buildResolve(
@@ -96,15 +124,18 @@ export interface EscrowPort {
     distributions: Array<{ address: string; amount: string }>,
   ): Promise<Unsigned>;
 
-  /** platform-signed: append per-submission milestones after funding */
-  appendMilestones(contractId: string, milestones: MilestoneInput[]): Promise<Submitted>;
+  /** platform-signed: append per-submission milestones after funding; the update must keep `roles` */
+  appendMilestones(contractId: string, milestones: MilestoneInput[], roles: CampaignRoles): Promise<Submitted>;
   /** platform-signed: mark milestones delivered with the submission URL as evidence */
   markDelivered(contractId: string, updates: Array<{ index: number; evidence: string }>): Promise<Submitted[]>;
   /** platform-signed: approve milestones (rubric PASS + funder selection); moves no money */
   approveMilestones(contractId: string, milestoneIndexes: number[]): Promise<Submitted[]>;
 
   submit(signedXdr: string): Promise<Submitted>;
+  /** The provider's view of the escrow: for display only, never for a check that guards money. */
   getEscrow(contractId: string): Promise<EscrowState>;
+  /** The escrow as the ledger holds it, read without the provider: for every check that guards money. */
+  readOnChain(contractId: string): Promise<OnChainEscrow>;
   /**
    * True only when the network reports this transaction as successful. An
    * escrow state that matches is not enough to record a hash: another

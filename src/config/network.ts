@@ -15,6 +15,11 @@ export interface NetworkFacts {
   name: string;
   passphrase: string;
   horizonUrl: string;
+  /**
+   * Soroban RPC the server reads escrow state from (`chain-read.ts`), never
+   * through Trustless Work. SOROBAN_RPC_URL overrides it.
+   */
+  sorobanRpcUrl: string;
   usdcIssuer: string;
   /** Trustless Work Core API host. */
   twBaseUrl: string;
@@ -24,6 +29,13 @@ export interface NetworkFacts {
   friendbotUrl: string | null;
   /** Where this network's deployment is served: the base of robots.txt and sitemap.xml links. */
   siteOrigin: string;
+  /**
+   * The Trustless Work factory every escrow deploy must call, and the escrow
+   * code it may install (`src/escrow/xdr-guard.ts`). TW_DEPLOYER_CONTRACT_ID
+   * and TW_ESCROW_WASM_HASH override it, e.g. after TW ships new escrow code.
+   * Null would refuse every deploy.
+   */
+  twDeployer: { contractId: string; wasmHash: string } | null;
 }
 
 /** Where the testnet deployment is served since proofwork.online moved to mainnet. */
@@ -35,22 +47,37 @@ export const NETWORKS: Record<StellarNetwork, NetworkFacts> = {
     name: "Stellar testnet",
     passphrase: "Test SDF Network ; September 2015",
     horizonUrl: "https://horizon-testnet.stellar.org",
+    sorobanRpcUrl: "https://soroban-testnet.stellar.org",
     usdcIssuer: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
     twBaseUrl: "https://dev.api.trustlesswork.com",
     explorerSlug: "testnet",
     friendbotUrl: "https://friendbot.stellar.org",
     siteOrigin: TESTNET_ORIGIN,
+    // Read from every deploy TW built for this app on testnet, 2026-09-23 to 2026-12-08 (31c9dd13…, 5e575925…, 53fe7061…, 09ca5df3…).
+    twDeployer: {
+      contractId: "CAZZOSFFNQQSDOLPPGN5BDITMNSLZITXW4S7V5ISM5EAB2THBD7F2AHR",
+      wasmHash: "5618791548edfc44074e4b79e5d1b29f5712ff98eead12d22fb4d7f04d4edbf2",
+    },
   },
   mainnet: {
     network: "mainnet",
     name: "Stellar mainnet",
     passphrase: "Public Global Stellar Network ; September 2015",
     horizonUrl: "https://horizon.stellar.org",
+    // A public mainnet RPC (SDF runs none); it served the escrow reads of 2026-12-10. Set SOROBAN_RPC_URL to a provider of your own.
+    sorobanRpcUrl: "https://mainnet.sorobanrpc.com",
     usdcIssuer: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
     twBaseUrl: "https://api.trustlesswork.com",
     explorerSlug: "public",
     friendbotUrl: null,
     siteOrigin: "https://proofwork.online",
+    // Read from both mainnet deploys TW built for this app (funder GBZU…PNTFN), Horizon public, 2026-12-10:
+    // 279dcfed24dd1ce4784811aa952f3efbd8b6eac296393de333dff6722aff5901 (2026-11-25) and
+    // 1481eec1ba876b83224ef4a043d2c6cf925be6091c777bb4b4d988a0cae750e9 (2026-11-26).
+    twDeployer: {
+      contractId: "CB2HSK3BTB5LCNDZNBMHELPI3DLS724GKFVFQQOXZBOYU2CIPAR5QDMD",
+      wasmHash: "2ddb5ef1f8f029ea93313ed7a6886f763eda7287d8a08bacc0a427ab0aa1dc1f",
+    },
   },
 };
 

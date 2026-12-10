@@ -68,7 +68,7 @@ async function outsideTheApp(funder: string): Promise<string> {
   const d = await escrow.buildDeploy({ engagementId: "outside", title: "t", description: "d", signer: funder, roles, closeMilestone: { description: "close", amount: "0.0000001" } });
   const { contractId } = await escrow.submit(d.unsignedXdr);
   if (!contractId) throw new Error("no contract");
-  await escrow.submit((await escrow.buildFund(contractId, funder, "40")).unsignedXdr);
+  await escrow.submit((await escrow.buildFund(contractId, funder, "40", escrow.rolesOf(contractId))).unsignedXdr);
   return contractId;
 }
 
@@ -130,7 +130,7 @@ describe("returnRemainder", () => {
   it("a resolver key that is not the escrow's, and an open reward milestone, are refused", async () => {
     const contractId = await closed();
     await expect(returnRemainder({ contractId, signers: { resolver: Keypair.random() }, say }, escrow, conn)).rejects.toMatchObject({ kind: "refused" });
-    await escrow.appendMilestones(contractId, [{ description: "s1 x", amount: "10", receiver: "G_C1" }]);
+    await escrow.appendMilestones(contractId, [{ description: "s1 x", amount: "10", receiver: "G_C1" }], escrow.rolesOf(contractId));
     await expect(sweep(contractId)).rejects.toMatchObject({ kind: "refused", message: expect.stringMatching(/milestones still open: 1/) });
     expect(await balance(contractId)).toBe("100");
   });
@@ -161,9 +161,9 @@ describe("returnRemainder", () => {
 
   it("an accepted sweep whose escrow cannot be read afterwards is reported with its hash and not recorded", async () => {
     const contractId = await closed();
-    const real = escrow.getEscrow.bind(escrow);
+    const real = escrow.readOnChain.bind(escrow);
     let reads = 0;
-    vi.spyOn(escrow, "getEscrow").mockImplementation(async (id) => {
+    vi.spyOn(escrow, "readOnChain").mockImplementation(async (id) => {
       reads += 1;
       if (reads > 1) throw new Error("read timed out");
       return real(id);

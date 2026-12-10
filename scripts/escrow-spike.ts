@@ -1,6 +1,8 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { Asset, BASE_FEE, Horizon, Keypair, Networks, Operation, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
 import { z } from "zod";
+import { NETWORKS } from "../src/config/network";
+import { sorobanEscrowReader } from "../src/escrow/chain-read";
 import { TrustlessWorkAdapter } from "../src/escrow/trustless-work/adapter";
 import { TrustlessWorkClient } from "../src/escrow/trustless-work/client";
 import type { DecisionRecord } from "../src/ledger/canonical";
@@ -96,13 +98,14 @@ async function main(): Promise<void> {
   process.stdout.write(`  funder USDC before: ${await usdcBalance(funder.publicKey())}\n`);
 
   const client = new TrustlessWorkClient(env.TW_BASE_URL, env.TW_API_KEY);
-  const escrow = new TrustlessWorkAdapter({ client, usdcIssuer: env.USDC_ISSUER, platformAdmin: admin, platformOps: ops, networkPassphrase: Networks.TESTNET });
+  const escrow = new TrustlessWorkAdapter({ client, usdcIssuer: env.USDC_ISSUER, platformAdmin: admin, platformOps: ops, networkPassphrase: Networks.TESTNET, deployer: NETWORKS.testnet.twDeployer, chain: sorobanEscrowReader(NETWORKS.testnet.sorobanRpcUrl, new Asset("USDC", env.USDC_ISSUER).contractId(Networks.TESTNET)) });
   const roles = {
     funder: funder.publicKey(),
     platformAdmin: admin.publicKey(),
     platformOps: ops.publicKey(),
     disputeResolver: resolver.publicKey(),
   };
+  const campaignRoles = { funder: roles.funder, releaseSigner: roles.funder, disputeResolver: roles.disputeResolver };
 
   // 1. deploy with the close milestone only
   const deploy = await escrow.buildDeploy({
@@ -119,14 +122,14 @@ async function main(): Promise<void> {
   record("1 deploy", deployed.txHash, contractId);
 
   // 2. fund
-  const fund = await escrow.buildFund(contractId, funder.publicKey(), FUND);
+  const fund = await escrow.buildFund(contractId, funder.publicKey(), FUND, campaignRoles);
   record("2 fund", (await escrow.submit(signWith(funder, fund.unsignedXdr))).txHash, `${FUND} USDC`);
   process.stdout.write(`  escrow balance after fund: ${(await escrow.getEscrow(contractId)).balance}\n`);
 
   // 3. append a milestone AFTER funding — the assumption AD-2 rests on
   const appended = await escrow.appendMilestones(contractId, [
     { description: "spike submission https://x.com/example/status/1", amount: REWARD, receiver: contributor.publicKey() },
-  ]);
+  ], campaignRoles);
   record("3 append milestone post-funding", appended.txHash, "AD-2 confirmed");
   const afterAppend = await escrow.getEscrow(contractId);
   process.stdout.write(`  milestones: ${afterAppend.milestones.length}\n`);

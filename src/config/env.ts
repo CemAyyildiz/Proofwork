@@ -2,6 +2,7 @@ import "server-only";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
 import { assertPositiveAmount, fromStroops, toStroops } from "@/escrow/amount";
+import { isKnownEscrowCode } from "@/escrow/codes";
 import { NETWORKS } from "./network";
 import { publicEnv } from "./public-env";
 
@@ -109,9 +110,18 @@ const schema = z.object({
   STELLAR_NETWORK: z.enum(["testnet", "mainnet"]),
   /** These three default to the facts of STELLAR_NETWORK (`network.ts`), see `load`. */
   HORIZON_URL: optional(z.string().url()),
+  SOROBAN_RPC_URL: optional(z.string().url()),
   USDC_ISSUER: optional(publicKey),
   TW_BASE_URL: optional(z.string().url()),
   TW_API_KEY: z.string().min(16),
+  /** The Trustless Work factory and escrow code a deploy may use. Both or neither; default to the network's (`network.ts`). */
+  TW_DEPLOYER_CONTRACT_ID: optional(z.string().refine((v) => StrKey.isValidContract(v), "must be a Stellar contract id (C...)")),
+  TW_ESCROW_WASM_HASH: optional(
+    z
+      .string()
+      .regex(/^[0-9a-f]{64}$/, "must be 64 lowercase hex characters")
+      .refine(isKnownEscrowCode, "must be escrow code the app knows the argument shapes of (src/escrow/codes.ts)"),
+  ),
 
   PLATFORM_ADMIN_SECRET: secretSeed,
   PLATFORM_OPS_SECRET: secretSeed,
@@ -172,7 +182,14 @@ const schema = z.object({
 });
 
 type Parsed = z.infer<typeof schema>;
-export type Env = Omit<Parsed, "HORIZON_URL" | "USDC_ISSUER" | "TW_BASE_URL"> & { HORIZON_URL: string; USDC_ISSUER: string; TW_BASE_URL: string };
+export type Env = Omit<Parsed, "HORIZON_URL" | "SOROBAN_RPC_URL" | "USDC_ISSUER" | "TW_BASE_URL" | "TW_DEPLOYER_CONTRACT_ID" | "TW_ESCROW_WASM_HASH"> & {
+  HORIZON_URL: string;
+  SOROBAN_RPC_URL: string;
+  USDC_ISSUER: string;
+  TW_BASE_URL: string;
+  /** Null when the network has no pinned factory and none is set: deploys are refused. */
+  TW_DEPLOYER: { contractId: string; wasmHash: string } | null;
+};
 
 type Source = Record<string, string | undefined>;
 
@@ -198,11 +215,17 @@ function load(): Env {
     throw new Error(`Invalid environment:\n${issues}`);
   }
   const facts = NETWORKS[parsed.data.STELLAR_NETWORK];
+  const { TW_DEPLOYER_CONTRACT_ID: deployer, TW_ESCROW_WASM_HASH: wasmHash, ...rest } = parsed.data;
+  if ((deployer === undefined) !== (wasmHash === undefined)) {
+    throw new Error("Invalid environment: set TW_DEPLOYER_CONTRACT_ID and TW_ESCROW_WASM_HASH together, or neither");
+  }
   const env: Env = {
-    ...parsed.data,
+    ...rest,
     HORIZON_URL: parsed.data.HORIZON_URL ?? facts.horizonUrl,
+    SOROBAN_RPC_URL: parsed.data.SOROBAN_RPC_URL ?? facts.sorobanRpcUrl,
     USDC_ISSUER: parsed.data.USDC_ISSUER ?? facts.usdcIssuer,
     TW_BASE_URL: parsed.data.TW_BASE_URL ?? facts.twBaseUrl,
+    TW_DEPLOYER: deployer !== undefined && wasmHash !== undefined ? { contractId: deployer, wasmHash } : facts.twDeployer,
   };
   // The browser bundle signs and links for the network it was built with; the server must sign for the same one.
   if (env.STELLAR_NETWORK !== publicEnv.network) {
@@ -215,6 +238,7 @@ function load(): Env {
     if (env.USDC_ISSUER !== facts.usdcIssuer) throw new Error("Invalid environment: USDC_ISSUER must be Circle's mainnet issuer on mainnet");
     // Compared by host, so a trailing slash or another path cannot slip a testnet host through.
     if (sameHost(env.HORIZON_URL, NETWORKS.testnet.horizonUrl)) throw new Error("Invalid environment: HORIZON_URL is the testnet Horizon on mainnet");
+    if (sameHost(env.SOROBAN_RPC_URL, NETWORKS.testnet.sorobanRpcUrl)) throw new Error("Invalid environment: SOROBAN_RPC_URL is the testnet RPC on mainnet");
     if (sameHost(env.TW_BASE_URL, NETWORKS.testnet.twBaseUrl)) throw new Error("Invalid environment: TW_BASE_URL is the Trustless Work testnet host on mainnet");
     // Custody (AD-3): the remainder goes back through Proofwork's own resolver key, so mainnet pins it.
     if (!env.DEFAULT_DISPUTE_RESOLVER_PUBKEY) throw new Error("Invalid environment: DEFAULT_DISPUTE_RESOLVER_PUBKEY is required on mainnet");

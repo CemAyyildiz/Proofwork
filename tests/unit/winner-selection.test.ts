@@ -173,10 +173,10 @@ describe("approveWinners", () => {
 
   it("a place whose milestone landed before its payout was recorded is still held", async () => {
     const { contractId } = await contest(2);
-    const read = escrow.getEscrow.bind(escrow);
+    const read = escrow.readOnChain.bind(escrow);
     let reads = 0;
     // Reads: initial, append verify, then the post-append re-read, which dies here.
-    vi.spyOn(escrow, "getEscrow").mockImplementation(async (id) => {
+    vi.spyOn(escrow, "readOnChain").mockImplementation(async (id) => {
       reads += 1;
       if (reads === 3) throw new Error("rpc down");
       return read(id);
@@ -262,5 +262,29 @@ describe("approveWinners re-checks the posts", () => {
     expect(s2?.withdrawnAt).toBeInstanceOf(Date);
     // The remaining winner is still given its place.
     await expect(approveWinners(CAMPAIGN, [w(1, 1)], { pubkey: FUNDER }, escrow, conn, reader)).resolves.toMatchObject({ appended: 1 });
+  });
+});
+
+describe("a budget Trustless Work funded a stroop short", () => {
+  /** A one-prize 0.41 USDC contest whose fund landed as `landed` (TW: 0.41 * 10^7 = 4099999.9999999995). */
+  async function fundedAs(landed: string): Promise<string> {
+    await conn.update(campaigns).set({ prizes: ["0.41"], budget: "0.41", rewardAmount: "0.41" }).where(eq(campaigns.id, CAMPAIGN));
+    const real = escrow.buildFund.bind(escrow);
+    vi.spyOn(escrow, "buildFund").mockImplementation((id, signer, _amount, roles) => real(id, signer, landed, roles));
+    return (await contest(1)).contractId;
+  }
+
+  it("still pays its last prize at 4099999 stroops: TW floors that milestone the same way", async () => {
+    await fundedAs("0.4099999");
+    await expect(award([w(1, 1)])).resolves.toMatchObject({ appended: 1 });
+    expect(await payoutOf("sub_1")).toMatchObject({ status: "approved" });
+  });
+
+  it("two stroops short cannot cover it", async () => {
+    const contractId = await fundedAs("0.4099999");
+    const state = escrow.escrows.get(contractId);
+    if (!state) throw new Error("no escrow");
+    state.balance = "0.4099998";
+    await expect(award([w(1, 1)])).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/cannot cover/) });
   });
 });

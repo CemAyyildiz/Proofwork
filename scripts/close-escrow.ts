@@ -1,4 +1,4 @@
-import { Keypair, StrKey } from "@stellar/stellar-sdk";
+import { Asset, Keypair, StrKey } from "@stellar/stellar-sdk";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { z } from "zod";
@@ -6,6 +6,8 @@ import { NETWORKS } from "../src/config/network";
 import { publicEnv } from "../src/config/public-env";
 import * as schema from "../src/db/schema";
 import { databaseTarget } from "../src/domain/role-grant-args";
+import { sorobanEscrowReader } from "../src/escrow/chain-read";
+import { isKnownEscrowCode } from "../src/escrow/codes";
 import { horizonTxLanded } from "../src/escrow/horizon";
 import { TrustlessWorkAdapter } from "../src/escrow/trustless-work/adapter";
 import { TrustlessWorkClient } from "../src/escrow/trustless-work/client";
@@ -39,6 +41,10 @@ const optional = <T extends z.ZodTypeAny>(inner: T) => z.preprocess((v) => (type
 const envSchema = z.object({
   TW_BASE_URL: z.string().url().default(NETWORKS[publicEnv.network].twBaseUrl),
   HORIZON_URL: z.string().url().default(NETWORKS[publicEnv.network].horizonUrl),
+  SOROBAN_RPC_URL: z.string().url().default(NETWORKS[publicEnv.network].sorobanRpcUrl),
+  /** As in the app (`src/config/env.ts`): both or neither, defaulting to the network's pinned factory and code. */
+  TW_DEPLOYER_CONTRACT_ID: optional(z.string().refine((v) => StrKey.isValidContract(v), "must be a Stellar contract id (C...)")),
+  TW_ESCROW_WASM_HASH: optional(z.string().refine(isKnownEscrowCode, "must be escrow code the app knows (src/escrow/codes.ts)")),
   TW_API_KEY: z.string().min(16),
   USDC_ISSUER: z.string().default(publicEnv.usdcIssuer),
   DISPUTE_RESOLVER_SECRET: optional(seed),
@@ -73,6 +79,13 @@ async function main(): Promise<void> {
   if (!parsed.success) exit(2, `close failed: invalid environment\n${z.prettifyError(parsed.error)}`);
   const env = parsed.data;
   const { contractId, mode } = args.data;
+  if ((env.TW_DEPLOYER_CONTRACT_ID === undefined) !== (env.TW_ESCROW_WASM_HASH === undefined)) {
+    exit(2, "close failed: set TW_DEPLOYER_CONTRACT_ID and TW_ESCROW_WASM_HASH together, or neither");
+  }
+  const deployer =
+    env.TW_DEPLOYER_CONTRACT_ID !== undefined && env.TW_ESCROW_WASM_HASH !== undefined
+      ? { contractId: env.TW_DEPLOYER_CONTRACT_ID, wasmHash: env.TW_ESCROW_WASM_HASH }
+      : NETWORKS[publicEnv.network].twDeployer;
 
   const escrow = new TrustlessWorkAdapter({
     client: new TrustlessWorkClient(env.TW_BASE_URL, env.TW_API_KEY),
@@ -82,6 +95,9 @@ async function main(): Promise<void> {
     platformAdmin: Keypair.random(),
     platformOps: Keypair.random(),
     networkPassphrase: publicEnv.networkPassphrase,
+    deployer,
+    // Escrow state and the code it runs come from the ledger, as in the app (`src/escrow/index.ts`).
+    chain: sorobanEscrowReader(env.SOROBAN_RPC_URL, new Asset("USDC", env.USDC_ISSUER).contractId(publicEnv.networkPassphrase)),
     // Nothing is recorded until Horizon reports the sweep's own transaction as successful.
     txLanded: horizonTxLanded(env.HORIZON_URL),
   });

@@ -4,7 +4,7 @@ import { db, type Db } from "@/db/client";
 import { campaigns, decisions, escrowOps, payouts, sealedReviews, submissions, type Campaign, type Decision, type EscrowOp, type Payout, type Submission } from "@/db/schema";
 import { deadlinePassed } from "@/domain/campaign-status";
 import { prizeFor } from "@/domain/prizes";
-import { addAmounts, toStroops } from "@/escrow/amount";
+import { addAmounts, isTwAmount, toStroops } from "@/escrow/amount";
 import type { EscrowMilestone, EscrowPort } from "@/escrow/port";
 import { AppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
@@ -13,7 +13,7 @@ import { blockedContributor, blockState, walletBlocked } from "./moderation";
 import { approveKeyParts, deliverKeyParts } from "./op-keys";
 import { checkSubmissionPost, postDeleted, postRefusal } from "./post-check";
 import { xPostAuthorReader, type PostAuthorReader } from "./submission";
-import { campaignOwnedBy, closeInFlight, findOp, prepareOp, recordServerOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
+import { campaignOwnedBy, campaignRoles, closeInFlight, findOp, prepareOp, recordServerOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
 
 /**
  * Payout pipeline (architecture §3.1), per approved submission:
@@ -119,7 +119,7 @@ function milestoneOf(milestones: EscrowMilestone[], s: Submission): EscrowMilest
 }
 
 async function readMilestone(escrow: EscrowPort, contractId: string, s: Submission): Promise<EscrowMilestone | undefined> {
-  return milestoneOf((await escrow.getEscrow(contractId)).milestones, s);
+  return milestoneOf((await escrow.readOnChain(contractId)).milestones, s);
 }
 
 /** Pipeline order; `failed` ranks below every step so any confirmed step supersedes it. */
@@ -290,7 +290,7 @@ async function approvePicks(
 
     // Chain first: only submissions without their own milestone need one.
     await renew();
-    const state = await escrow.getEscrow(contractId);
+    const state = await escrow.readOnChain(contractId);
 
     // X before any chain write: a post deleted since its PASS cannot win or be paid. An X error refuses with nothing changed.
     // A pick with a payout row or its milestone on chain is resumed as it is: refusing it would strand that milestone.
@@ -322,7 +322,7 @@ async function approvePicks(
         if (holder !== undefined && holder !== r.submission.id) {
           throw AppError.conflict(`place ${place} is already given to ${shortIdOf.get(holder) ?? "another submission"}`);
         }
-        if (own && toStroops(own.amount) !== toStroops(amountFor(r.submission.id))) {
+        if (own && !isTwAmount(toStroops(own.amount), amountFor(r.submission.id))) {
           throw AppError.conflict(`the milestone for ${r.submission.shortId} on chain pays ${own.amount}, not the prize for place ${place}`);
         }
       }
@@ -338,7 +338,9 @@ async function approvePicks(
         .filter((m, i) => i !== 0 && !m.released && !m.resolved)
         .reduce((acc, m) => addAmounts(acc, m.amount), "0");
       const needed = missing.reduce((acc, r) => addAmounts(acc, amountFor(r.submission.id)), "0");
-      if (toStroops(committed) + toStroops(needed) > toStroops(state.balance)) {
+      // A budget TW floored by a stroop when it funded (`twStroops`) still pays its last prize: TW floors that milestone the same way.
+      const total = addAmounts(committed, needed);
+      if (toStroops(total) > toStroops(state.balance) && !isTwAmount(toStroops(state.balance), total)) {
         throw AppError.conflict(`escrow balance ${state.balance} cannot cover ${needed} more in rewards`);
       }
       await renew();
@@ -355,10 +357,15 @@ async function approvePicks(
                 amount: amountFor(r.submission.id),
                 receiver: r.submission.contributorPubkey,
               })),
+              campaignRoles(c),
             ),
+          // Each milestone landed as asked: this submission's, paying its contributor (milestoneOf) exactly its amount.
           verify: async () => {
-            const { milestones } = await escrow.getEscrow(contractId);
-            return missing.every((r) => milestoneOf(milestones, r.submission) !== undefined);
+            const { milestones } = await escrow.readOnChain(contractId);
+            return missing.every((r) => {
+              const m = milestoneOf(milestones, r.submission);
+              return m !== undefined && m.receiver === r.submission.contributorPubkey && isTwAmount(toStroops(m.amount), amountFor(r.submission.id));
+            });
           },
         },
         conn,
@@ -368,11 +375,15 @@ async function approvePicks(
 
     // Every payout points at its own milestone as the chain reports it now.
     await renew();
-    const after = await escrow.getEscrow(contractId);
+    const after = await escrow.readOnChain(contractId);
     const plan: Array<{ row: FunderSubmissionRow; milestone: EscrowMilestone; payoutId: string }> = [];
     for (const r of run) {
       const m = milestoneOf(after.milestones, r.submission);
       if (!m) throw new AppError("ESCROW", `milestone for ${r.submission.shortId} not visible on chain`);
+      // A payout is recorded only against a milestone that pays exactly its amount.
+      if (!isTwAmount(toStroops(m.amount), amountFor(r.submission.id))) {
+        throw new AppError("ESCROW", `the milestone for ${r.submission.shortId} on chain pays ${m.amount}, not ${amountFor(r.submission.id)}`);
+      }
       const [p] = await conn
         .insert(payouts)
         .values({
@@ -458,12 +469,12 @@ async function approvePicks(
 
 /** A release is visible once the milestone reads back as released and the op's own transaction landed. */
 function releaseVisible(escrow: EscrowPort, contractId: string, idx: number): Verify {
-  return async (res) => (await escrow.getEscrow(contractId)).milestones[idx]?.released === true && (await escrow.txSucceeded(res.txHash));
+  return async (res) => (await escrow.readOnChain(contractId)).milestones[idx]?.released === true && (await escrow.txSucceeded(res.txHash));
 }
 
 /** A close is visible once the close milestone (index 0) reads back as disputed. */
 async function closeOnChain(escrow: EscrowPort, contractId: string): Promise<boolean> {
-  return (await escrow.getEscrow(contractId)).milestones[0]?.disputed === true;
+  return (await escrow.readOnChain(contractId)).milestones[0]?.disputed === true;
 }
 
 /** A close is confirmed only under the hash of its own transaction, once that landed. */
@@ -513,6 +524,30 @@ function closeConfirmed(campaignId: string, conn: Db): OnConfirmed {
 }
 
 /**
+ * A release goes by milestone index, so before one is built the escrow is
+ * read on chain and the milestone at that index must be this submission's:
+ * its description starts `<shortId> `, it pays the submission's contributor
+ * and exactly the payout's amount. Anything else is refused and nothing is
+ * built.
+ */
+async function assertReleaseTarget(escrow: EscrowPort, contractId: string, idx: number, s: Submission, amount: string): Promise<void> {
+  const m = (await escrow.readOnChain(contractId)).milestones[idx];
+  const wrong = !m
+    ? "missing"
+    : m.receiver !== s.contributorPubkey
+      ? "receiver"
+      : !isTwAmount(toStroops(m.amount), amount)
+        ? "amount"
+        : !m.description.startsWith(`${s.shortId} `)
+          ? "description"
+          : null;
+  if (wrong) {
+    log.error("release refused: milestone on chain is not the payout's", { contractId, milestoneIndex: idx, shortId: s.shortId, check: wrong });
+    throw new AppError("ESCROW", `milestone ${idx} on chain is not the payout for ${s.shortId}; nothing was built`);
+  }
+}
+
+/**
  * Build the funder's next release transaction among the selected
  * submissions. One at a time on purpose: every envelope carries the funder
  * account's sequence number, so two prepared together cannot both be
@@ -535,7 +570,7 @@ export async function prepareReleaseOp(
   const kind = "release" as const;
   const wanted: Payout["status"] = "approved";
   const rows = await conn
-    .select({ p: payouts })
+    .select({ p: payouts, s: submissions })
     .from(payouts)
     .innerJoin(submissions, eq(submissions.id, payouts.submissionId))
     .where(and(eq(submissions.campaignId, campaignId), inArray(submissions.id, selected), eq(payouts.status, wanted)))
@@ -543,7 +578,7 @@ export async function prepareReleaseOp(
     .limit(1);
   const contractId = c.escrowContractId;
   const out: PreparedOp[] = [];
-  for (const { p } of rows) {
+  for (const { p, s } of rows) {
     if (p.milestoneIndex === null) continue;
     const idx = p.milestoneIndex;
     out.push(
@@ -553,6 +588,7 @@ export async function prepareReleaseOp(
           kind,
           keyParts: [kind, campaignId, idx],
           build: async () => {
+            await assertReleaseTarget(escrow, contractId, idx, s, p.amount);
             const built = await escrow.buildRelease(contractId, c.releaseSignerPubkey ?? c.funderPubkey, [idx]);
             const u = built[0];
             if (!u) throw new AppError("ESCROW", "provider returned no transaction");

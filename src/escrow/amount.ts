@@ -52,6 +52,28 @@ export function toApiAmount(s: string): number {
   return Number(stroops) / 10 ** DECIMALS;
 }
 
+/**
+ * The stroops Trustless Work may write on chain for decimal `s` sent through
+ * `toApiAmount`. Its API takes amounts as JSON numbers and converts them to
+ * stroops itself; the conversion is not published (TW's API docs only say
+ * "multiply by 10^7", trustlesswork-skill `api/trustlines.md`, and the API
+ * source is closed). Where `n * 10^7` is not an exact integer in floating
+ * point (0.41 → 4099999.9999999995, about one 7-decimal amount in nine) a
+ * floor, ceil or round of it is accepted, which is the exact value or one
+ * stroop off it, and nothing else. Seen on
+ * chain: 0.6 → 6000000 (mainnet fund da4b63c8…), 0.0000001 → 1.
+ */
+export function twStroops(s: string): bigint[] {
+  const exact = toStroops(s);
+  const f = toApiAmount(s) * 10 ** DECIMALS;
+  return [...new Set([exact, BigInt(Math.floor(f)), BigInt(Math.ceil(f))])];
+}
+
+/** True when `stroops` on chain is what Trustless Work writes for decimal `s` (see `twStroops`). */
+export function isTwAmount(stroops: bigint, s: string): boolean {
+  return twStroops(s).includes(stroops);
+}
+
 export function fromApiAmount(n: number): string {
   if (!Number.isFinite(n) || n < 0) throw new AppError("ESCROW", `provider returned invalid amount ${n}`);
   return fromStroops(BigInt(Math.round(n * 10 ** DECIMALS)));

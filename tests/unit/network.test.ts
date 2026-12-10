@@ -98,6 +98,27 @@ describe("server environment per network", () => {
     ]);
   });
 
+  it("pins the Trustless Work deployer of each network, overridable with both values or neither", async () => {
+    expect((await load("testnet", undefined)).env.TW_DEPLOYER).toEqual(NETWORKS.testnet.twDeployer);
+    expect((await load("mainnet", "mainnet")).env.TW_DEPLOYER).toEqual({
+      contractId: "CB2HSK3BTB5LCNDZNBMHELPI3DLS724GKFVFQQOXZBOYU2CIPAR5QDMD",
+      wasmHash: "2ddb5ef1f8f029ea93313ed7a6886f763eda7287d8a08bacc0a427ab0aa1dc1f",
+    });
+    const pin = { TW_DEPLOYER_CONTRACT_ID: "CAZZOSFFNQQSDOLPPGN5BDITMNSLZITXW4S7V5ISM5EAB2THBD7F2AHR", TW_ESCROW_WASM_HASH: "5618791548edfc44074e4b79e5d1b29f5712ff98eead12d22fb4d7f04d4edbf2" };
+    expect((await load("mainnet", "mainnet", pin)).env.TW_DEPLOYER).toEqual({ contractId: pin.TW_DEPLOYER_CONTRACT_ID, wasmHash: pin.TW_ESCROW_WASM_HASH });
+    await expect(load("mainnet", "mainnet", { TW_DEPLOYER_CONTRACT_ID: pin.TW_DEPLOYER_CONTRACT_ID })).rejects.toThrow(/together, or neither/);
+    await expect(load("testnet", undefined, { ...pin, TW_ESCROW_WASM_HASH: "AB".repeat(32) })).rejects.toThrow(/TW_ESCROW_WASM_HASH/);
+    // Code whose argument shapes the guard does not know is refused at load, not at the first deploy.
+    await expect(load("testnet", undefined, { ...pin, TW_ESCROW_WASM_HASH: "ab".repeat(32) })).rejects.toThrow(/TW_ESCROW_WASM_HASH: must be escrow code the app knows/);
+  });
+
+  it("reads escrows from the network's Soroban RPC, overridable but never the testnet one on mainnet", async () => {
+    expect((await load("testnet", undefined)).env.SOROBAN_RPC_URL).toBe("https://soroban-testnet.stellar.org");
+    expect((await load("mainnet", "mainnet")).env.SOROBAN_RPC_URL).toBe("https://mainnet.sorobanrpc.com");
+    expect((await load("mainnet", "mainnet", { SOROBAN_RPC_URL: "https://rpc.example.org" })).env.SOROBAN_RPC_URL).toBe("https://rpc.example.org");
+    await expect(load("mainnet", "mainnet", { SOROBAN_RPC_URL: "https://soroban-testnet.stellar.org/" })).rejects.toThrow(/SOROBAN_RPC_URL is the testnet RPC on mainnet/);
+  });
+
   it("refuses a server network that differs from the one the bundle was built for", async () => {
     await expect(load("mainnet", undefined)).rejects.toThrow(/STELLAR_NETWORK is mainnet but the app was built for testnet/);
     await expect(load("testnet", "mainnet")).rejects.toThrow(/STELLAR_NETWORK is testnet but the app was built for mainnet/);

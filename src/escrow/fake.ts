@@ -1,14 +1,19 @@
 import { Account, Keypair, Networks, Operation, TransactionBuilder } from "@stellar/stellar-sdk";
 import { addAmounts, subAmounts, toStroops } from "./amount";
 import type {
+  CampaignRoles,
   DeployInput,
   EscrowMilestone,
   EscrowPort,
   EscrowState,
   MilestoneInput,
+  OnChainEscrow,
   Submitted,
   Unsigned,
 } from "./port";
+
+const FAKE_ESCROW_CODE = "fa".repeat(32);
+const FAKE_TOKEN = "CFAKEUSDC";
 
 /**
  * In-memory EscrowPort for unit tests. Models the v1 multi-release rules the
@@ -62,6 +67,12 @@ export class FakeEscrow implements EscrowPort {
     return s;
   }
 
+  /** The campaign roles an escrow holds, for a test that writes to it directly. */
+  rolesOf(contractId: string): CampaignRoles {
+    const r = this.state(contractId).roles;
+    return { funder: r.funder, releaseSigner: r.releaseSigner ?? r.funder, disputeResolver: r.disputeResolver };
+  }
+
   /** False makes `buildDeploy` withhold the contract id, as for a deploy transaction it cannot be read from. */
   predictDeploy = true;
 
@@ -82,7 +93,8 @@ export class FakeEscrow implements EscrowPort {
     return this.predictDeploy ? { ...unsigned, contractId } : unsigned;
   }
 
-  async buildFund(contractId: string, _signer: string, amount: string): Promise<Unsigned> {
+  async buildFund(contractId: string, _signer: string, amount: string, roles: CampaignRoles): Promise<Unsigned> {
+    assertCampaignRoles(this.state(contractId).roles, roles);
     return this.defer(() => {
       const s = this.state(contractId);
       s.balance = addAmounts(s.balance, amount);
@@ -155,8 +167,9 @@ export class FakeEscrow implements EscrowPort {
     });
   }
 
-  async appendMilestones(contractId: string, milestones: MilestoneInput[]): Promise<Submitted> {
+  async appendMilestones(contractId: string, milestones: MilestoneInput[], roles: CampaignRoles): Promise<Submitted> {
     const s = this.state(contractId);
+    assertCampaignRoles(s.roles, roles);
     for (const m of milestones) {
       if (m.receiver === s.roles.disputeResolver) throw new Error("receiver cannot be the dispute resolver");
       s.milestones.push(blank(s.milestones.length, m.description, m.amount, m.receiver));
@@ -204,6 +217,12 @@ export class FakeEscrow implements EscrowPort {
     return structuredClone(this.state(contractId));
   }
 
+  /** The same state: the fake has one ledger. Tests that need the two reads to differ spy on one of them. */
+  async readOnChain(contractId: string): Promise<OnChainEscrow> {
+    const s = structuredClone(this.state(contractId));
+    return { ...s, wasmHash: FAKE_ESCROW_CODE, token: FAKE_TOKEN, title: "", description: "", platformFee: 0, receiverMemo: 0 };
+  }
+
   async txSucceeded(txHash: string): Promise<boolean> {
     return this.landed.has(txHash);
   }
@@ -212,6 +231,13 @@ export class FakeEscrow implements EscrowPort {
     const m = s.milestones[i];
     if (!m) throw new Error(`milestone ${i} not found`);
     return m;
+  }
+}
+
+/** The real adapter refuses a fund or update naming roles the escrow does not hold; so does the fake. */
+function assertCampaignRoles(held: EscrowState["roles"], want: CampaignRoles): void {
+  if (held.funder !== want.funder || (held.releaseSigner ?? held.funder) !== want.releaseSigner || held.disputeResolver !== want.disputeResolver) {
+    throw new Error("escrow roles are not the campaign's");
   }
 }
 

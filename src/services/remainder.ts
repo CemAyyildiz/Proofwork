@@ -101,7 +101,7 @@ export async function checkRemainder(
   conn: Db | null,
 ): Promise<RemainderCheck> {
   const say = input.say ?? (() => undefined);
-  const before = await escrow.getEscrow(input.contractId);
+  const before = await escrow.readOnChain(input.contractId);
   if (before.roles.disputeResolver !== input.resolver) throw refuse(`${input.resolverName ?? "the configured resolver key"} is not this escrow's dispute resolver`);
   const funder = before.roles.funder;
   const open = before.milestones.filter((m, i) => i !== 0 && !(m.released || m.resolved || m.disputed));
@@ -168,7 +168,7 @@ export async function returnRemainder(
   }
   let after: string;
   try {
-    after = (await escrow.getEscrow(contractId)).balance;
+    after = (await escrow.readOnChain(contractId)).balance;
   } catch (e) {
     // The reply is all there was to go on: a failed submit stays a failed submit, an accepted one may have landed.
     if (submitError) throw submitError;
@@ -209,7 +209,7 @@ export async function returnRemainder(
  * that never landed.
  */
 export async function recordSweep(input: { contractId: string; txHash: string; say: Say }, escrow: EscrowPort, conn: Db): Promise<Campaign> {
-  const state = await escrow.getEscrow(input.contractId);
+  const state = await escrow.readOnChain(input.contractId);
   if (!empty(state.balance)) throw refuse(`the escrow still holds ${state.balance} USDC: there is no sweep to record`);
   if (!(await escrow.txSucceeded(input.txHash))) throw refuse(`Horizon does not report ${input.txHash} as a successful transaction; nothing was recorded`);
   const campaign = await campaignOfSweep(input.contractId, state.roles.funder, conn);

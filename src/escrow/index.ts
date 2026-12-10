@@ -1,8 +1,9 @@
 import "server-only";
-import { Keypair } from "@stellar/stellar-sdk";
+import { Asset, Keypair } from "@stellar/stellar-sdk";
 import { env } from "@/config/env";
 import { NETWORKS } from "@/config/network";
 import { HorizonDecisionLedger } from "@/ledger/decision-ledger";
+import { sorobanEscrowReader } from "./chain-read";
 import { horizonTxLanded } from "./horizon";
 import type { EscrowPort } from "./port";
 import { TrustlessWorkAdapter } from "./trustless-work/adapter";
@@ -35,6 +36,8 @@ function wire(): Wiring {
       platformAdmin,
       platformOps,
       networkPassphrase,
+      deployer: env.TW_DEPLOYER,
+      chain: sorobanEscrowReader(env.SOROBAN_RPC_URL, new Asset("USDC", env.USDC_ISSUER).contractId(networkPassphrase)),
       txLanded: horizonTxLanded(env.HORIZON_URL),
     }),
     ledger,

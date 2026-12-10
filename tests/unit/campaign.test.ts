@@ -538,7 +538,7 @@ describe("abandoning a deployed campaign that was never funded", () => {
   it("is refused with a try-again message when the escrow cannot be read, and the failure is logged", async () => {
     const c = await deployed("50");
     const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
-    const read = vi.spyOn(escrow, "getEscrow").mockRejectedValue(new Error("trustless work unreachable"));
+    const read = vi.spyOn(escrow, "readOnChain").mockRejectedValue(new Error("trustless work unreachable"));
     await expect(abandonCampaign(c.id, actor, escrow, conn)).rejects.toMatchObject({ code: "ESCROW", message: "couldn't read the escrow, try again" });
     expect(read).toHaveBeenCalledTimes(1);
     expect(warn).toHaveBeenCalledWith("escrow read failed before abandon", { campaignId: c.id, err: "trustless work unreachable" });
@@ -552,9 +552,9 @@ describe("abandoning a deployed campaign that was never funded", () => {
   it("is refused when a fund is sent while the escrow is being read, and the campaign stays open", async () => {
     const c = await deployed("50");
     const f = await prepareFund(c.id, actor, escrow, openGate().account, conn);
-    const read = escrow.getEscrow.bind(escrow);
+    const read = escrow.readOnChain.bind(escrow);
     // The funder's fund goes out between the app's own checks and its write.
-    vi.spyOn(escrow, "getEscrow").mockImplementation(async (id) => {
+    vi.spyOn(escrow, "readOnChain").mockImplementation(async (id) => {
       await conn.update(escrowOps).set({ status: "submitted" }).where(eq(escrowOps.id, f.opId));
       return read(id);
     });
@@ -1155,7 +1155,7 @@ describe("caps and readiness through the routes and pages", () => {
     const { id } = await created("50");
     await escrowStep(id, "deploy");
     vi.spyOn((await import("@/lib/logger")).log, "warn").mockImplementation(() => undefined);
-    const read = vi.spyOn(escrow, "getEscrow").mockRejectedValue(new Error("trustless work unreachable"));
+    const read = vi.spyOn(escrow, "readOnChain").mockRejectedValue(new Error("trustless work unreachable"));
     const down = await escrowCall(id, { action: "abandon" });
     expect(down.status).toBe(502);
     expect(await down.json()).toMatchObject({ error: "ESCROW", message: "couldn't read the escrow, try again" });
@@ -1758,5 +1758,28 @@ describe("slugify", () => {
         expect(returnSlugSchema.safeParse(slug).success).toBe(true);
       }
     }
+  });
+});
+
+describe("a fund Trustless Work converted a stroop short", () => {
+  /** A 0.41 USDC campaign whose fund lands as `landed`: TW sends 0.41 * 10^7 = 4099999.9999999995, the contract takes the integer. */
+  async function fundedAs(landed: string): Promise<Campaign> {
+    const c = await createCampaign(createCampaignSchema.parse({ ...base, prizes: ["0.41"], budget: "0.41" }), actor, LIMITS, conn);
+    await deploy(c);
+    const real = escrow.buildFund.bind(escrow);
+    vi.spyOn(escrow, "buildFund").mockImplementation((id, signer, _amount, roles) => real(id, signer, landed, roles));
+    return c;
+  }
+
+  it("is confirmed: 4099999 stroops is the 0.41 USDC fund asked for", async () => {
+    const c = await fundedAs("0.4099999");
+    await fund(c);
+    expect((await campaignRow(c.id)).fundedAt).toBeInstanceOf(Date);
+  });
+
+  it("two stroops short is not", async () => {
+    const c = await fundedAs("0.4099998");
+    await expect(fund(c)).rejects.toMatchObject({ code: "ESCROW", message: "effect not visible on chain" });
+    expect((await campaignRow(c.id)).fundedAt).toBeNull();
   });
 });

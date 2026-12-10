@@ -1,22 +1,22 @@
 import { Address, Asset, FeeBumpTransaction, type Keypair, type Transaction, TransactionBuilder } from "@stellar/stellar-sdk";
 import { AppError } from "@/lib/errors";
+import { type ChainRoles, type DeployerPin, type Distribution, type EscrowCall, type ExpectedMilestone, guardEscrowXdr } from "../xdr-guard";
 import type {
+  CampaignRoles,
   DeployInput,
+  EscrowMilestone,
   EscrowPort,
   EscrowState,
   MilestoneInput,
+  OnChainEscrow,
   Submitted,
   Unsigned,
 } from "../port";
-import { fromApiAmount, toApiAmount } from "../amount";
+import { fromApiAmount, toApiAmount, twStroops } from "../amount";
+import type { EscrowChainReader } from "../chain-read";
 import type { TxLandedReader } from "../horizon";
-import {
-  TrustlessWorkClient,
-  type TwEscrowRead,
-  type TwMilestoneRead,
-  type TwMilestoneWrite,
-  type TwRoles,
-} from "./client";
+import { cutText } from "../text";
+import { TrustlessWorkClient, type TwEscrowRead, type TwMilestoneWrite, type TwRoles } from "./client";
 
 export interface TrustlessWorkAdapterOptions {
   client: TrustlessWorkClient;
@@ -28,19 +28,18 @@ export interface TrustlessWorkAdapterOptions {
   networkPassphrase: string;
   /** Horizon's word on a transaction (`horizonTxLanded`). Without it `txSucceeded` refuses to answer. */
   txLanded?: TxLandedReader;
+  /** The factory a deploy must call and the escrow code it may install. Without it deploys are refused. */
+  deployer?: DeployerPin | null;
+  /** Reads an escrow from the ledger, not from TW (`sorobanEscrowReader`): the source of every check that guards money. */
+  chain: EscrowChainReader;
 }
 
 /**
- * Ceiling on the fee a server key pays for one provider-built transaction.
- * A Soroban milestone call costs well under 1 XLM; the cap only stops an
- * envelope built to drain the platform account through its fee.
- */
-const MAX_SERVER_FEE_STROOPS = 100_000_000n; // 10 XLM
-
-/**
  * Trustless Work v1 multi-release implementation of EscrowPort (AD-1, AD-2).
- * Server keys sign only the two operations that move no money. Transaction
- * hashes are derived from the signed XDR, never trusted from the API body.
+ * Server keys sign only the operations that move no money. Every transaction
+ * TW builds is read by `guardEscrowXdr` before a server key signs it or it is
+ * handed to a wallet. Transaction hashes are derived from the signed XDR,
+ * never trusted from the API body.
  */
 export class TrustlessWorkAdapter implements EscrowPort {
   private readonly client: TrustlessWorkClient;
@@ -49,6 +48,12 @@ export class TrustlessWorkAdapter implements EscrowPort {
   private readonly ops: Keypair;
   private readonly passphrase: string;
   private readonly txLanded: TxLandedReader | undefined;
+  private readonly deployer: DeployerPin | null;
+  /** USDC's Stellar Asset Contract on this network: the escrow's trustline and the token a fund moves. */
+  private readonly usdcToken: string;
+  private readonly chain: EscrowChainReader;
+  /** The code each escrow runs, by contract id. It cannot change after deploy (`codes.ts`), so it is read once. */
+  private readonly codes = new Map<string, string>();
 
   constructor(o: TrustlessWorkAdapterOptions) {
     this.client = o.client;
@@ -57,6 +62,30 @@ export class TrustlessWorkAdapter implements EscrowPort {
     this.ops = o.platformOps;
     this.passphrase = o.networkPassphrase;
     this.txLanded = o.txLanded;
+    this.deployer = o.deployer ?? null;
+    this.usdcToken = new Asset("USDC", o.usdcIssuer).contractId(o.networkPassphrase);
+    this.chain = o.chain;
+  }
+
+  /**
+   * The code `call` runs against, whose argument shapes the guard reads it
+   * by: for a deploy the pinned code it must install, otherwise the code the
+   * escrow's own contract instance runs on chain.
+   */
+  private async escrowCodeFor(call: EscrowCall): Promise<string> {
+    if (call.kind === "deploy") return call.deployer.wasmHash;
+    return this.codes.get(call.contractId) ?? (await this.readOnChain(call.contractId)).wasmHash;
+  }
+
+  /** The provider's XDR, handed on only once it is exactly `call`. */
+  private async guarded(unsignedXdr: string, call: EscrowCall): Promise<string> {
+    guardEscrowXdr(unsignedXdr, this.passphrase, call, await this.escrowCodeFor(call));
+    return unsignedXdr;
+  }
+
+  /** Every role of a campaign's escrow, as the contract stores them: the campaign's from its row, the platform's from config. */
+  private chainRolesFor(r: CampaignRoles): ChainRoles {
+    return chainRoles(toTwRoles({ ...r, platformAdmin: this.admin.publicKey(), platformOps: this.ops.publicKey() }));
   }
 
   async buildDeploy(input: DeployInput): Promise<Unsigned> {
@@ -66,36 +95,54 @@ export class TrustlessWorkAdapter implements EscrowPort {
     }
     const roles = toTwRoles(r);
     assertRoleSeparation(roles);
-    const res = await this.client.deploy({
+    const deployer = this.deployer;
+    if (!deployer) throw new AppError("ESCROW", "no Trustless Work deployer is pinned for this network; deploys are refused");
+    const close = {
+      description: cutText(input.closeMilestone.description, 500),
+      amount: toApiAmount(input.closeMilestone.amount),
+      receiver: r.funder,
+    };
+    const body = {
       signer: input.signer,
-      engagementId: input.engagementId.slice(0, 100),
-      title: input.title.slice(0, 100),
-      description: input.description.slice(0, 500),
+      engagementId: cutText(input.engagementId, 100),
+      title: cutText(input.title, 100),
+      description: cutText(input.description, 500),
       roles,
       platformFee: 0,
-      milestones: [
-        {
-          description: input.closeMilestone.description.slice(0, 500),
-          amount: toApiAmount(input.closeMilestone.amount),
-          receiver: r.funder,
-        },
-      ],
+      milestones: [close],
       trustline: { address: this.usdcIssuer, symbol: "USDC" },
+    };
+    const res = await this.client.deploy(body);
+    const unsignedXdr = await this.guarded(res.unsignedTransaction, {
+      kind: "deploy",
+      source: input.signer,
+      deployer,
+      escrow: {
+        engagementId: body.engagementId,
+        title: body.title,
+        description: body.description,
+        roles: chainRoles(roles),
+        platformFee: 0,
+        receiverMemo: 0,
+        trustline: this.usdcToken,
+        milestones: [{ description: close.description, amount: twStroops(input.closeMilestone.amount), receiver: close.receiver, evidence: "", flags: {} }],
+      },
     });
-    const contractId = deployedContractId(res.unsignedTransaction, this.passphrase);
-    return contractId ? { unsignedXdr: res.unsignedTransaction, contractId } : { unsignedXdr: res.unsignedTransaction };
+    const contractId = deployedContractId(unsignedXdr, this.passphrase);
+    return contractId ? { unsignedXdr, contractId } : { unsignedXdr };
   }
 
   /**
    * The funder's budget goes only into an escrow configured the way this
    * deployment deploys them: the platform keys in their roles, USDC as the
-   * asset and no platform fee. The campaign-specific roles are the caller's
-   * check (`prepareFund`).
+   * asset and no platform fee, as read from the ledger. The fund must name
+   * the campaign's roles (`roles`).
    */
-  async buildFund(contractId: string, signer: string, amount: string): Promise<Unsigned> {
-    this.assertPlatformConfig(await this.client.getEscrow(contractId));
+  async buildFund(contractId: string, signer: string, amount: string, roles: CampaignRoles): Promise<Unsigned> {
+    this.assertPlatformConfig(await this.readOnChain(contractId));
     const res = await this.client.fund({ contractId, signer, amount: toApiAmount(amount) });
-    return { unsignedXdr: res.unsignedTransaction };
+    const call: EscrowCall = { kind: "fund", source: signer, contractId, amount: twStroops(amount), token: this.usdcToken, roles: this.chainRolesFor(roles) };
+    return { unsignedXdr: await this.guarded(res.unsignedTransaction, call) };
   }
 
 
@@ -103,7 +150,7 @@ export class TrustlessWorkAdapter implements EscrowPort {
     const out: Unsigned[] = [];
     for (const i of milestoneIndexes) {
       const res = await this.client.releaseMilestoneFunds({ contractId, releaseSigner, milestoneIndex: String(i) });
-      out.push({ unsignedXdr: res.unsignedTransaction, milestoneIndex: i });
+      out.push({ unsignedXdr: await this.guarded(res.unsignedTransaction, { kind: "release", source: releaseSigner, contractId, index: i }), milestoneIndex: i });
     }
     return out;
   }
@@ -112,7 +159,7 @@ export class TrustlessWorkAdapter implements EscrowPort {
     const out: Unsigned[] = [];
     for (const i of milestoneIndexes) {
       const res = await this.client.disputeMilestone({ contractId, signer, milestoneIndex: String(i) });
-      out.push({ unsignedXdr: res.unsignedTransaction, milestoneIndex: i });
+      out.push({ unsignedXdr: await this.guarded(res.unsignedTransaction, { kind: "dispute", source: signer, contractId, index: i }), milestoneIndex: i });
     }
     return out;
   }
@@ -129,7 +176,8 @@ export class TrustlessWorkAdapter implements EscrowPort {
       milestoneIndex: String(milestoneIndex),
       distributions: distributions.map((d) => ({ address: d.address, amount: toApiAmount(d.amount) })),
     });
-    return { unsignedXdr: res.unsignedTransaction, milestoneIndex };
+    const call: EscrowCall = { kind: "resolve", source: disputeResolver, contractId, index: milestoneIndex, distributions: inStroops(distributions) };
+    return { unsignedXdr: await this.guarded(res.unsignedTransaction, call), milestoneIndex };
   }
 
   async buildWithdrawRemaining(
@@ -142,18 +190,20 @@ export class TrustlessWorkAdapter implements EscrowPort {
       disputeResolver,
       distributions: distributions.map((d) => ({ address: d.address, amount: toApiAmount(d.amount) })),
     });
-    return { unsignedXdr: res.unsignedTransaction };
+    const call: EscrowCall = { kind: "withdraw_remaining", source: disputeResolver, contractId, distributions: inStroops(distributions) };
+    return { unsignedXdr: await this.guarded(res.unsignedTransaction, call) };
   }
 
   /**
    * v1 has no append endpoint: update-escrow takes the full desired state.
    * After funding the contract accepts only appended milestones, so we read
-   * the current escrow, echo it back unchanged and add the new entries.
+   * the current escrow from the ledger, echo it back unchanged and add the
+   * new entries.
    */
-  async appendMilestones(contractId: string, milestones: MilestoneInput[]): Promise<Submitted> {
+  async appendMilestones(contractId: string, milestones: MilestoneInput[], roles: CampaignRoles): Promise<Submitted> {
     if (milestones.length === 0) throw new AppError("VALIDATION", "no milestones to append");
-    const current = await this.client.getEscrow(contractId);
-    if (current.roles.platformAddress !== this.admin.publicKey()) {
+    const current = await this.readOnChain(contractId);
+    if (current.roles.platformAdmin !== this.admin.publicKey()) {
       throw new AppError("ESCROW", "escrow platformAddress is not the configured platform admin key");
     }
     for (const m of milestones) {
@@ -163,41 +213,60 @@ export class TrustlessWorkAdapter implements EscrowPort {
     }
     const existing: TwMilestoneWrite[] = current.milestones.map(echoMilestone);
     const appended: TwMilestoneWrite[] = milestones.map((m) => ({
-      description: m.description.slice(0, 500),
+      description: cutText(m.description, 500),
       amount: toApiAmount(m.amount),
       receiver: m.receiver,
     }));
     if (existing.length + appended.length > 50) throw new AppError("VALIDATION", "escrow cannot exceed 50 milestones");
 
-    const res = await this.client.updateEscrow({
-      signer: this.admin.publicKey(),
+    const escrow = {
+      engagementId: current.engagementId,
+      title: current.title,
+      description: current.description,
+      roles: toTwRoles(current.roles),
+      platformFee: current.platformFee,
+      milestones: [...existing, ...appended],
+      trustline: { address: this.usdcIssuer, symbol: "USDC" },
+      receiverMemo: current.receiverMemo,
+    };
+    const res = await this.client.updateEscrow({ signer: this.admin.publicKey(), contractId, escrow });
+    // The milestones already on the ledger, then exactly the ones asked for, unflagged.
+    const expected: ExpectedMilestone[] = [
+      ...current.milestones.map(expectedExisting),
+      ...milestones.map((m, i) => ({ description: appended[i]?.description ?? "", amount: twStroops(m.amount), receiver: m.receiver, evidence: "", flags: {} })),
+    ];
+    return this.signAndSubmit(res.unsignedTransaction, this.admin, {
+      kind: "append_milestones",
+      source: this.admin.publicKey(),
       contractId,
       escrow: {
-        engagementId: current.engagementId,
-        title: current.title ?? "",
-        description: current.description ?? "",
-        roles: current.roles,
-        platformFee: Number(current.platformFee ?? 0),
-        milestones: [...existing, ...appended],
-        trustline: { address: current.trustline?.address ?? this.usdcIssuer, symbol: "USDC" },
-        ...(current.receiverMemo !== undefined ? { receiverMemo: current.receiverMemo } : {}),
+        engagementId: escrow.engagementId,
+        title: escrow.title,
+        description: escrow.description,
+        // The campaign's roles, not the ones TW read back: an update may not move any.
+        roles: this.chainRolesFor(roles),
+        // `buildFund` funds only a fee-free escrow, so a funded one never has another fee.
+        platformFee: 0,
+        receiverMemo: current.receiverMemo,
+        trustline: this.usdcToken,
+        milestones: expected,
       },
     });
-    return this.signAndSubmit(res.unsignedTransaction, this.admin, contractId);
   }
 
   async markDelivered(contractId: string, updates: Array<{ index: number; evidence: string }>): Promise<Submitted[]> {
     if (updates.length === 0) throw new AppError("VALIDATION", "no milestones to mark");
     const out: Submitted[] = [];
     for (const u of updates) {
+      const change = { status: "completed", evidence: cutText(u.evidence, 500) };
       const res = await this.client.changeMilestoneStatus({
         contractId,
         serviceProvider: this.ops.publicKey(),
         milestoneIndex: String(u.index),
-        newStatus: "completed",
-        newEvidence: u.evidence.slice(0, 500),
+        newStatus: change.status,
+        newEvidence: change.evidence,
       });
-      out.push(await this.signAndSubmit(res.unsignedTransaction, this.ops, contractId));
+      out.push(await this.signAndSubmit(res.unsignedTransaction, this.ops, { kind: "mark_delivered", source: this.ops.publicKey(), contractId, index: u.index, ...change }));
     }
     return out;
   }
@@ -207,7 +276,7 @@ export class TrustlessWorkAdapter implements EscrowPort {
     const out: Submitted[] = [];
     for (const i of milestoneIndexes) {
       const res = await this.client.approveMilestone({ contractId, approver: this.ops.publicKey(), milestoneIndex: String(i) });
-      out.push(await this.signAndSubmit(res.unsignedTransaction, this.ops, contractId));
+      out.push(await this.signAndSubmit(res.unsignedTransaction, this.ops, { kind: "approve", source: this.ops.publicKey(), contractId, index: i }));
     }
     return out;
   }
@@ -228,31 +297,37 @@ export class TrustlessWorkAdapter implements EscrowPort {
     return toState(await this.client.getEscrow(contractId));
   }
 
+  async readOnChain(contractId: string): Promise<OnChainEscrow> {
+    const e = await this.chain(contractId);
+    if (e.contractId !== contractId) throw new AppError("ESCROW", "the ledger read answered for another escrow", { contractId });
+    this.codes.set(contractId, e.wasmHash);
+    return e;
+  }
+
   async txSucceeded(txHash: string): Promise<boolean> {
     if (!this.txLanded) throw new AppError("ESCROW", "no transaction reader configured; cannot confirm a transaction landed");
     return this.txLanded(txHash);
   }
 
   /**
-   * A server key signs only what it was asked for: one contract call on this
-   * escrow, from its own account, at a bounded fee. The provider builds the
-   * XDR, so it is read before it is signed, never signed blindly.
+   * A server key signs only what it was asked for: the one call `call`
+   * describes, from its own account, at a bounded fee. The provider builds
+   * the XDR, so it is read before it is signed, never signed blindly.
    */
-  private async signAndSubmit(unsignedXdr: string, signer: Keypair, contractId: string): Promise<Submitted> {
-    const tx = signableCall(unsignedXdr, this.passphrase, signer.publicKey(), contractId);
+  private async signAndSubmit(unsignedXdr: string, signer: Keypair, call: EscrowCall): Promise<Submitted> {
+    if (call.source !== signer.publicKey()) throw new AppError("INTERNAL", "server call described for another key");
+    const tx = signableCall(unsignedXdr, this.passphrase, call, await this.escrowCodeFor(call));
     tx.sign(signer);
     return this.submit(tx.toXDR());
   }
 
-  private assertPlatformConfig(e: TwEscrowRead): void {
+  private assertPlatformConfig(e: OnChainEscrow): void {
     const wrong: string[] = [];
-    if (e.roles.platformAddress !== this.admin.publicKey()) wrong.push("platformAddress");
-    if (e.roles.serviceProvider !== this.ops.publicKey()) wrong.push("serviceProvider");
+    if (e.roles.platformAdmin !== this.admin.publicKey()) wrong.push("platformAddress");
+    if (e.roles.platformOps !== this.ops.publicKey()) wrong.push("serviceProvider");
     if (e.roles.approver !== this.ops.publicKey()) wrong.push("approver");
-    const usdc = new Asset("USDC", this.usdcIssuer);
-    const trustline = e.trustline?.address;
-    if (trustline !== this.usdcIssuer && trustline !== usdc.contractId(this.passphrase)) wrong.push("trustline");
-    if (e.platformFee === undefined || Number(e.platformFee) !== 0) wrong.push("platformFee");
+    if (e.token !== this.usdcToken) wrong.push("trustline");
+    if (e.platformFee !== 0) wrong.push("platformFee");
     if (wrong.length > 0) {
       throw new AppError("ESCROW", `escrow is not configured as this deployment deploys it (${wrong.join(", ")}); nothing was built`, {
         contractId: e.contractId,
@@ -262,24 +337,42 @@ export class TrustlessWorkAdapter implements EscrowPort {
   }
 }
 
-function refuseSigning(reason: string): AppError {
-  return new AppError("ESCROW", `refused to sign the provider transaction: ${reason}`);
+/** The provider's envelope, parsed and checked by `guardEscrowXdr` as exactly `call` on `escrowCode`, ready for `call.source` to sign. */
+export function signableCall(unsignedXdr: string, passphrase: string, call: EscrowCall, escrowCode: string): Transaction {
+  return guardEscrowXdr(unsignedXdr, passphrase, call, escrowCode);
 }
 
-/** The provider's envelope, parsed and checked as one invocation of `contractId` by `signer`. */
-export function signableCall(unsignedXdr: string, passphrase: string, signer: string, contractId: string): Transaction {
-  const tx = TransactionBuilder.fromXDR(unsignedXdr, passphrase);
-  if (tx instanceof FeeBumpTransaction) throw refuseSigning("fee-bump envelope");
-  if (tx.source !== signer) throw refuseSigning("source account is not the signing key");
-  if (BigInt(tx.fee) > MAX_SERVER_FEE_STROOPS) throw refuseSigning(`fee ${tx.fee} stroops is over the cap`);
-  const [op, ...rest] = tx.operations;
-  if (!op || rest.length > 0) throw refuseSigning("expected exactly one operation");
-  if (op.type !== "invokeHostFunction") throw refuseSigning(`operation is ${op.type}, not a contract call`);
-  if (op.source !== undefined && op.source !== signer) throw refuseSigning("operation source is not the signing key");
-  if (op.func.switch().name !== "hostFunctionTypeInvokeContract") throw refuseSigning("host function is not a contract call");
-  const target = Address.fromScAddress(op.func.invokeContract().contractAddress()).toString();
-  if (target !== contractId) throw refuseSigning("transaction calls another contract");
-  return tx;
+/** USDC amounts in stroops, as the contract receives them. */
+function inStroops(distributions: Array<{ address: string; amount: string }>): Distribution[] {
+  return distributions.map((d) => ({ address: d.address, amount: twStroops(d.amount) }));
+}
+
+/** Role names as the contract stores them (`platform`, not `platformAddress`). */
+function chainRoles(r: TwRoles): ChainRoles {
+  return {
+    approver: r.approver,
+    service_provider: r.serviceProvider,
+    platform: r.platformAddress,
+    release_signer: r.releaseSigner,
+    dispute_resolver: r.disputeResolver,
+  };
+}
+
+/**
+ * A milestone already on the escrow, as the ledger holds it and as it must
+ * appear unchanged in an update. TW converts the echoed amount from a float
+ * again, so a milestone that landed as 4099999 may come back as 4099998
+ * (`twStroops`).
+ */
+function expectedExisting(m: EscrowMilestone): ExpectedMilestone {
+  return {
+    description: m.description,
+    amount: twStroops(m.amount),
+    receiver: m.receiver,
+    status: m.status,
+    evidence: m.evidence,
+    flags: { approved: m.approved, disputed: m.disputed, released: m.released, resolved: m.resolved },
+  };
 }
 
 /**
@@ -338,22 +431,15 @@ function assertRoleSeparation(r: TwRoles): void {
   }
 }
 
-function echoMilestone(m: TwMilestoneRead): TwMilestoneWrite {
-  const flags = m.flags
-    ? {
-        ...(m.flags.approved !== undefined ? { approved: m.flags.approved } : {}),
-        ...(m.flags.released !== undefined ? { released: m.flags.released } : {}),
-        ...(m.flags.disputed !== undefined ? { disputed: m.flags.disputed } : {}),
-        ...(m.flags.resolved !== undefined ? { resolved: m.flags.resolved } : {}),
-      }
-    : undefined;
+/** A milestone on the ledger, as TW's update-escrow takes it back. */
+function echoMilestone(m: EscrowMilestone): TwMilestoneWrite {
   return {
     description: m.description,
-    amount: typeof m.amount === "string" ? Number(m.amount) : m.amount,
+    amount: toApiAmount(m.amount),
     receiver: m.receiver,
-    ...(m.status !== undefined ? { status: m.status } : {}),
-    ...(m.evidence !== undefined ? { evidence: m.evidence } : {}),
-    ...(flags ? { flags } : {}),
+    status: m.status,
+    evidence: m.evidence,
+    flags: { approved: m.approved, released: m.released, disputed: m.disputed, resolved: m.resolved },
   };
 }
 

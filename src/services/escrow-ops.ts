@@ -1,8 +1,8 @@
 import "server-only";
 import { and, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
 import { db, type Db } from "@/db/client";
-import { campaigns, escrowOps, type EscrowOp } from "@/db/schema";
-import type { EscrowPort, Submitted } from "@/escrow/port";
+import { campaigns, escrowOps, type Campaign, type EscrowOp } from "@/db/schema";
+import type { CampaignRoles, EscrowPort, Submitted } from "@/escrow/port";
 import { AppError, isAppError, isUniqueViolation } from "@/lib/errors";
 import { idempotencyKey, newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
@@ -423,4 +423,9 @@ export async function campaignOwnedBy(campaignId: string, funderPubkey: string, 
   if (!c) throw AppError.notFound("campaign");
   if (c.funderPubkey !== funderPubkey) throw AppError.forbidden("not the funder of this campaign");
   return c;
+}
+
+/** The roles this campaign's escrow was deployed with, by its row (`prepareDeploy`). */
+export function campaignRoles(c: Pick<Campaign, "funderPubkey" | "releaseSignerPubkey" | "disputeResolverPubkey">): CampaignRoles {
+  return { funder: c.funderPubkey, releaseSigner: c.releaseSignerPubkey ?? c.funderPubkey, disputeResolver: c.disputeResolverPubkey };
 }

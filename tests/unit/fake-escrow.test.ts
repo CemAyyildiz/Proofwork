@@ -27,13 +27,13 @@ describe("FakeEscrow models the v1 campaign lifecycle", () => {
     const e = new FakeEscrow();
     const contractId = await deployed(e);
 
-    await e.submit((await e.buildFund(contractId, roles.funder, "100")).unsignedXdr);
+    await e.submit((await e.buildFund(contractId, roles.funder, "100", e.rolesOf(contractId))).unsignedXdr);
     expect((await e.getEscrow(contractId)).balance).toBe("100");
 
     await e.appendMilestones(contractId, [
       { description: "s1", amount: "10", receiver: "G_C1" },
       { description: "s2", amount: "10", receiver: "G_C2" },
-    ]);
+    ], e.rolesOf(contractId));
     await e.markDelivered(contractId, [
       { index: 1, evidence: "https://x.com/a/status/1" },
       { index: 2, evidence: "https://x.com/b/status/2" },
@@ -55,10 +55,18 @@ describe("FakeEscrow models the v1 campaign lifecycle", () => {
     expect((await e.getEscrow(contractId)).balance).toBe("0");
   });
 
+  it("refuses a fund or append naming roles the escrow does not hold", async () => {
+    const e = new FakeEscrow();
+    const contractId = await deployed(e);
+    const other = { ...e.rolesOf(contractId), releaseSigner: "G_SOMEONE_ELSE" };
+    await expect(e.buildFund(contractId, roles.funder, "1", other)).rejects.toThrow(/roles/);
+    await expect(e.appendMilestones(contractId, [{ description: "x", amount: "1", receiver: "G_C1" }], other)).rejects.toThrow(/roles/);
+  });
+
   it("refuses a receiver that is the dispute resolver and a resolver raising a dispute", async () => {
     const e = new FakeEscrow();
     const contractId = await deployed(e);
-    await expect(e.appendMilestones(contractId, [{ description: "x", amount: "1", receiver: roles.disputeResolver }])).rejects.toThrow(
+    await expect(e.appendMilestones(contractId, [{ description: "x", amount: "1", receiver: roles.disputeResolver }], e.rolesOf(contractId))).rejects.toThrow(
       /dispute resolver/,
     );
     const d = await e.buildDispute(contractId, roles.disputeResolver, [0]);

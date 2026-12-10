@@ -1260,7 +1260,7 @@ describe("POST /api/campaigns/[id]/remainder", () => {
 
   it("answers 400 for a campaign id that is not an id, before anything is read", async () => {
     signIn(Keypair.random().publicKey());
-    const read = vi.spyOn(escrow, "getEscrow");
+    const read = vi.spyOn(escrow, "readOnChain");
     for (const id of ["a b", "x".repeat(65), "../admin"]) {
       const res = await remainderCall(id, { action: "prepare" });
       expect(res.status).toBe(400);

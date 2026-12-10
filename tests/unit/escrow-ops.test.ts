@@ -61,7 +61,7 @@ async function funded(): Promise<string> {
 /** A funded campaign with milestone 1 approved on chain and an approved payout row. */
 async function releasable(): Promise<{ contractId: string; payoutId: string }> {
   const contractId = await funded();
-  await escrow.appendMilestones(contractId, [{ description: "s1", amount: "10", receiver: "G_C1" }]);
+  await escrow.appendMilestones(contractId, [{ description: "s1 https://x.com/a/status/1", amount: "10", receiver: "G_C1" }], escrow.rolesOf(contractId));
   await escrow.approveMilestones(contractId, [1]);
   await conn.insert(submissions).values({ id: "sub_1", shortId: "s1", campaignId: CAMPAIGN, contributorPubkey: "G_C1", workUrl: "https://x.com/a/status/1", status: "decided" });
   await conn.insert(payouts).values({ id: "pay_1", submissionId: "sub_1", milestoneIndex: 1, amount: "10", status: "approved" });
@@ -416,7 +416,7 @@ describe("prepare reconciles stale and failed rows from chain state", () => {
 
   it("reconciled release marks the payout released with the prepared hash, and the next prepare moves on", async () => {
     const { contractId, payoutId } = await releasable();
-    await escrow.appendMilestones(contractId, [{ description: "s2", amount: "10", receiver: "G_C2" }]);
+    await escrow.appendMilestones(contractId, [{ description: "s2 https://x.com/a/status/2", amount: "10", receiver: "G_C2" }], escrow.rolesOf(contractId));
     await escrow.approveMilestones(contractId, [2]);
     await conn.insert(submissions).values({ id: "sub_2", shortId: "s2", campaignId: CAMPAIGN, contributorPubkey: "G_C2", workUrl: "https://x.com/a/status/2", status: "decided" });
     await conn.insert(payouts).values({ id: "pay_2", submissionId: "sub_2", milestoneIndex: 2, amount: "10", status: "approved" });

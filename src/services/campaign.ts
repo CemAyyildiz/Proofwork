@@ -8,13 +8,14 @@ import { campaigns, escrowOps, type Campaign, type EscrowOp } from "@/db/schema"
 import type { SubmissionCounts } from "@/domain/campaign-status";
 import { largestPrize, prizeSum, prizesSchema } from "@/domain/prizes";
 import { assessFunding, describeMissing, type FundingReadiness, type FundingStep } from "@/domain/funding-readiness";
-import { assertPositiveAmount, fromStroops, toStroops } from "@/escrow/amount";
+import { assertPositiveAmount, fromStroops, isTwAmount, toStroops } from "@/escrow/amount";
 import type { EscrowPort, Submitted } from "@/escrow/port";
+import { cutText } from "@/escrow/text";
 import { AppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
 import { readFunderAccount, type FunderAccount } from "@/wallet/onboarding";
-import { campaignOwnedBy, findOp, OpUnresolved, prepareOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
+import { campaignOwnedBy, campaignRoles, findOp, OpUnresolved, prepareOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
 import { assertNotBlocked } from "./moderation";
 import { countSubmissionsByCampaign } from "./submission-counts";
 import { publicEnv } from "@/config/public-env";
@@ -220,7 +221,7 @@ function deployVisible(escrow: EscrowPort, slug: string): Verify {
         { txHash: res.txHash },
       );
     }
-    return (await escrow.getEscrow(contractId)).engagementId === slug;
+    return (await escrow.readOnChain(contractId)).engagementId === slug;
   };
 }
 
@@ -228,7 +229,9 @@ function deployVisible(escrow: EscrowPort, slug: string): Verify {
 function fundVisible(escrow: EscrowPort, contractId: string | null, budget: string): Verify {
   return async (res: Submitted) => {
     if (!contractId) return false;
-    if (toStroops((await escrow.getEscrow(contractId)).balance) < toStroops(budget)) return false;
+    // TW may floor an inexact budget by a stroop (`twStroops`); that fund is the one asked for.
+    const balance = toStroops((await escrow.readOnChain(contractId)).balance);
+    if (balance < toStroops(budget) && !isTwAmount(balance, budget)) return false;
     return escrow.txSucceeded(res.txHash);
   };
 }
@@ -240,7 +243,7 @@ function fundVisible(escrow: EscrowPort, contractId: string | null, budget: stri
  * funder. The adapter checks the platform roles, asset and fee itself.
  */
 async function assertEscrowMatches(escrow: EscrowPort, contractId: string, c: Campaign): Promise<void> {
-  const e = await escrow.getEscrow(contractId);
+  const e = await escrow.readOnChain(contractId);
   const wrong: string[] = [];
   if (e.engagementId !== c.slug) wrong.push("engagementId");
   if ((e.roles.releaseSigner ?? e.roles.funder) !== (c.releaseSignerPubkey ?? c.funderPubkey)) wrong.push("releaseSigner");
@@ -351,7 +354,7 @@ export async function prepareDeploy(
         return escrow.buildDeploy({
           engagementId: c.slug,
           title: c.title,
-          description: c.brief.slice(0, 500),
+          description: cutText(c.brief, 500),
           signer: c.funderPubkey,
           roles: {
             funder: c.funderPubkey,
@@ -439,7 +442,7 @@ export async function prepareFund(
         assertBeforeDeadline(c);
         await assertEscrowMatches(escrow, contractId, c);
         await assertReady(actor.pubkey, c.budget, "fund", account);
-        return escrow.buildFund(contractId, c.funderPubkey, c.budget);
+        return escrow.buildFund(contractId, c.funderPubkey, c.budget, campaignRoles(c));
       },
       verify: fundVisible(escrow, contractId, c.budget),
       onConfirmed: fundConfirmed(campaignId, conn),
@@ -480,7 +483,7 @@ export async function abandonCampaign(campaignId: string, actor: { pubkey: strin
   if (await fundSubmitted(campaignId, conn)) throw AppError.conflict("a fund transaction was sent for this campaign; finish funding it, then close it");
   let balance: string;
   try {
-    balance = (await escrow.getEscrow(c.escrowContractId)).balance;
+    balance = (await escrow.readOnChain(c.escrowContractId)).balance;
   } catch (e) {
     // Without the read nothing says the escrow is empty, so the campaign stays open.
     log.warn("escrow read failed before abandon", { campaignId, err: e instanceof Error ? e.message : String(e) });
