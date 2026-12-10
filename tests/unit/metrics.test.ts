@@ -279,8 +279,8 @@ describe("the account backfill in migration 0016", () => {
     await run();
     const rows = await conn.select().from(accounts);
     expect(rows).toHaveLength(2);
-    expect(rows.find((r) => r.pubkey === a)).toEqual({ pubkey: a, firstSeenAt: ago(10), lastSeenAt: ago(1) });
-    expect(rows.find((r) => r.pubkey === b)).toEqual({ pubkey: b, firstSeenAt: ago(3), lastSeenAt: ago(3) });
+    expect(rows.find((r) => r.pubkey === a)).toEqual({ pubkey: a, firstSeenAt: ago(10), lastSeenAt: ago(1), blockedAt: null, blockedReason: null, blockedBy: null });
+    expect(rows.find((r) => r.pubkey === b)).toEqual({ pubkey: b, firstSeenAt: ago(3), lastSeenAt: ago(3), blockedAt: null, blockedReason: null, blockedBy: null });
 
     // The account count equals the old "Users" figure: distinct wallets with a used nonce.
     const [old] = await conn.select({ n: countDistinct(authNonces.pubkey) }).from(authNonces).where(isNotNull(authNonces.usedAt));

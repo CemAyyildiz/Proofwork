@@ -124,6 +124,7 @@ const X_NOTICES: Partial<Record<XOutcome, XNotice>> = {
   x_failed: { tone: "fail", text: "X did not answer. Try again in a moment." },
   unavailable: { tone: "fail", text: "X sign-in is not available right now." },
   rate_limited: { tone: "fail", text: "Too many attempts. Try again in a few minutes." },
+  blocked: { tone: "fail", text: "This wallet is blocked, so it cannot connect an X account. Nothing was saved." },
 };
 
 /**
@@ -148,6 +149,7 @@ const X_EXPLORE_NOTICES: Partial<Record<XOutcome, XNotice>> = {
   signin: { tone: "muted", text: "Connect your wallet on the campaign page first, then connect your X account." },
   x_failed: { tone: "fail", text: "The X sign-in did not go through. Open the campaign and try again in a moment." },
   rate_limited: { tone: "fail", text: "Too many attempts. Try again in a few minutes." },
+  blocked: { tone: "fail", text: "This wallet is blocked, so it cannot connect an X account. Nothing was saved." },
 };
 
 /**

@@ -15,6 +15,7 @@ import { campaignFor } from "./campaign";
 import { xConfig } from "@/config/env";
 import { testnetFallback } from "@/config/network";
 import { publicEnv } from "@/config/public-env";
+import { db } from "@/db/client";
 import { allEqual, ordinal, prizeSum } from "@/domain/prizes";
 import { PASS_THRESHOLD } from "@/domain/rubric";
 import { xOutcomeSchema } from "@/domain/x-connect";
@@ -24,6 +25,7 @@ import { currentUser } from "@/lib/current-user";
 import { formatDateShort, formatRelative, formatUsdc, truncateMiddle } from "@/lib/format";
 import { log } from "@/lib/logger";
 import { campaignFacts, campaignPayouts } from "@/services/public-directory";
+import { blockState } from "@/services/moderation";
 import { mySubmission, payoutCount, type PublicCampaign } from "@/services/submission";
 import { xAccountFor } from "@/services/x-account";
 
@@ -69,6 +71,7 @@ export default async function ContributorCampaignPage({
 
   const user = await currentUser();
   const mine = user ? await mySubmission(c.id, user.pubkey) : null;
+  const block = user ? await blockState(user.pubkey, db) : null;
   // A winner campaign's pass without a place is not selected once every place is given.
   const placesLeft = mine && c.prizes ? c.prizes.length - (await payoutCount(c.id)) : null;
   const stage = stageOf(c);
@@ -89,7 +92,7 @@ export default async function ContributorCampaignPage({
   // The fee example in the payouts list: the 1st prize on a winner campaign.
   const sample = c.prizes?.[0] ?? c.rewardAmount;
   // The next thing a contributor does here, for the phone's bottom bar.
-  const next = !user ? "Connect a wallet to submit" : xAvailable && !xConnected ? "Connect X to submit" : "Submit your post";
+  const next = !user ? "Connect a wallet to submit" : block ? "This wallet is blocked" : xAvailable && !xConnected ? "Connect X to submit" : "Submit your post";
 
   return (
     <div className="bg-canvas">
@@ -110,7 +113,7 @@ export default async function ContributorCampaignPage({
           >
             <StickyTicket>
               <Ticket c={c} stage={stage} money={money}>
-                <SubmissionPanel c={c} stage={stage} signedIn={user !== null} pubkey={user?.pubkey ?? null} mine={mine} xConnected={xConnected} xAvailable={xAvailable} xNote={notice} placesLeft={placesLeft} />
+                <SubmissionPanel c={c} stage={stage} signedIn={user !== null} pubkey={user?.pubkey ?? null} mine={mine} xConnected={xConnected} xAvailable={xAvailable} xNote={notice} placesLeft={placesLeft} blocked={block ? { reason: block.reason } : null} />
               </Ticket>
             </StickyTicket>
           </aside>

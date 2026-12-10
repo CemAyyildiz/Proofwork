@@ -44,6 +44,7 @@ export function SubmissionPanel({
   xAvailable,
   xNote,
   placesLeft = null,
+  blocked = null,
 }: {
   c: PublicCampaign;
   stage: Stage;
@@ -56,6 +57,8 @@ export function SubmissionPanel({
   xNote: XNotice | null;
   /** Winner campaign: places no payout holds yet. Null on a per-post campaign. */
   placesLeft?: number | null;
+  /** The signed-in wallet's block by ops: it cannot submit or appeal, and the panel says why. Null = not blocked. */
+  blocked?: { reason: string } | null;
 }) {
   // Only a withdrawn row (an in-flight post removed from X) gives the place back. A removed post
   // that was paid or failed keeps its timeline, without the link.
@@ -64,7 +67,7 @@ export function SubmissionPanel({
     return (
       <>
         <PanelTitle>Your submission</PanelTitle>
-        <Timeline mine={mine} campaign={c} placesLeft={placesLeft} />
+        <Timeline mine={mine} campaign={c} placesLeft={placesLeft} blocked={blocked !== null} />
       </>
     );
   }
@@ -137,6 +140,20 @@ export function SubmissionPanel({
       </>
     );
   }
+  if (blocked) {
+    return (
+      <>
+        {removed}
+        <PanelTitle>Submissions</PanelTitle>
+        <BlockedNotice reason={blocked.reason} />
+        {xNote ? (
+          <p role="status" className="mt-3 text-[13px] text-white/60">
+            {xNote.text}
+          </p>
+        ) : null}
+      </>
+    );
+  }
   return (
     <>
       {removed}
@@ -157,6 +174,19 @@ export function SubmissionPanel({
   );
 }
 
+/** Why the signed-in wallet cannot submit: ops blocked it, with the reason they gave. */
+function BlockedNotice({ reason }: { reason: string }) {
+  return (
+    <div role="status" className="mt-4 rounded-2xl bg-white/[0.06] p-4 text-sm leading-relaxed text-white/70">
+      <p>This wallet is blocked, so it cannot submit, connect X or request a re-review.</p>
+      <p className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere]">
+        <span className="text-white/55">Reason: </span>
+        {reason}
+      </p>
+    </div>
+  );
+}
+
 /** Why the wallet's submission is gone: its post was deleted on X. */
 function RemovedNotice({ at }: { at: Date }) {
   return (
@@ -174,11 +204,14 @@ export function Timeline({
   mine,
   campaign: c,
   placesLeft = null,
+  blocked = false,
 }: {
   mine: MySubmission;
   campaign: Pick<PublicCampaign, "open" | "prizes" | "closedAt" | "deadlineAt">;
   /** Winner campaign: places no payout holds yet; unknown counts as every place free. */
   placesLeft?: number | null;
+  /** The wallet is blocked: no re-review is offered, and the step says why. */
+  blocked?: boolean;
 }) {
   const s = mine.submission;
   const view = timelineView(mine, c.open);
@@ -226,7 +259,13 @@ export function Timeline({
             <Link href={`/verify/${d.id}`} className="mt-2.5 inline-flex rounded-sm text-[13.5px] font-semibold text-accent hover:underline">
               Verify decision on-chain →
             </Link>
-            {isLast && !pass && canAppeal && !s.postRemovedAt ? <AppealButton submissionId={s.id} /> : null}
+            {isLast && !pass && canAppeal && !s.postRemovedAt ? (
+              blocked ? (
+                <StepNote>This wallet is blocked, so it cannot request a re-review.</StepNote>
+              ) : (
+                <AppealButton submissionId={s.id} />
+              )
+            ) : null}
           </StepRow>
         );
       })}

@@ -23,21 +23,23 @@ import { AppError } from "@/lib/errors";
 /**
  * Everything Proofwork stores keyed to one wallet, for that wallet to
  * download. Every read is filtered on the wallet's own key: its profile,
- * account row, last sign-out, X binding and link history, submissions with
- * their decisions and payouts, funder requests, role grants and their log,
- * the campaigns it funds (public fields), and the decisions and sealed-review
- * assignments it made as a reviewer. The only other wallets' data in it is
- * what `/verify` already shows publicly for a decision (the reviewer's wallet,
- * the record and its hash). The operator wallet that decided a request or
- * changed a role is left out. Sign-in challenges are not exported. All reads
- * share one read-only snapshot, so the parts agree with each other.
+ * account row with any block and its reason, last sign-out, X binding and
+ * link history, submissions with their decisions and payouts, funder
+ * requests, role grants and the log of role changes and blocks, the campaigns
+ * it funds (public fields), and the decisions and sealed-review assignments
+ * it made as a reviewer. The only other wallets' data in it is what `/verify`
+ * already shows publicly for a decision (the reviewer's wallet, the record
+ * and its hash). The operator wallet that decided a request, changed a role
+ * or blocked the wallet is left out. Sign-in challenges are not exported. All
+ * reads share one read-only snapshot, so the parts agree with each other.
  */
 export interface OwnData {
   format: "proofwork-own-data/1";
   exportedAt: Date;
   network: string;
   pubkey: string;
-  account: { firstSeenAt: Date; lastSeenAt: Date } | null;
+  /** `blockedAt` and `blockedReason` are set while ops block the wallet; the ops wallet that did it is left out. */
+  account: { firstSeenAt: Date | null; lastSeenAt: Date | null; blockedAt: Date | null; blockedReason: string | null } | null;
   profile: {
     displayName: string | null;
     bio: string | null;
@@ -54,8 +56,8 @@ export interface OwnData {
   sessionsRevokedBefore: Date | null;
   funderRequests: Array<{ id: string; team: string; note: string; status: string; createdAt: Date; decidedAt: Date | null }>;
   roleGrants: Array<{ role: string; campaignId: string | null; grantedAt: Date }>;
-  /** Grants and revocations of this wallet's roles, without the operator who made them. */
-  roleLog: Array<{ id: string; role: string; action: string; via: string; campaignId: string | null; requestId: string | null; at: Date }>;
+  /** Grants and revocations of this wallet's roles, and blocks of the wallet with their reason, without the operator who made them. */
+  roleLog: Array<{ id: string; role: string | null; action: string; via: string; campaignId: string | null; requestId: string | null; reason: string | null; at: Date }>;
   fundedCampaigns: Array<{
     id: string;
     slug: string;
@@ -157,7 +159,7 @@ export async function ownData(actor: { pubkey: string }, network: string, conn: 
 
 async function readOwnData(conn: Db, pubkey: string, network: string, now: Date): Promise<OwnData> {
   const [account] = await conn
-    .select({ firstSeenAt: accounts.firstSeenAt, lastSeenAt: accounts.lastSeenAt })
+    .select({ firstSeenAt: accounts.firstSeenAt, lastSeenAt: accounts.lastSeenAt, blockedAt: accounts.blockedAt, blockedReason: accounts.blockedReason })
     .from(accounts)
     .where(eq(accounts.pubkey, pubkey))
     .limit(1);
@@ -226,6 +228,7 @@ async function readOwnData(conn: Db, pubkey: string, network: string, now: Date)
       via: accessLog.via,
       campaignId: accessLog.campaignId,
       requestId: accessLog.requestId,
+      reason: accessLog.reason,
       at: accessLog.at,
     })
     .from(accessLog)

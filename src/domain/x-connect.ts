@@ -25,6 +25,7 @@ export const X_OUTCOMES = [
   "x_failed",
   "unavailable",
   "rate_limited",
+  "blocked",
 ] as const;
 
 export type XOutcome = (typeof X_OUTCOMES)[number];

@@ -63,7 +63,7 @@ export const roleName = pgEnum("role_name", ["funder", "reviewer", "ops"]);
 
 export const funderRequestStatus = pgEnum("funder_request_status", ["pending", "approved", "rejected"]);
 
-export const accessAction = pgEnum("access_action", ["grant", "revoke"]);
+export const accessAction = pgEnum("access_action", ["grant", "revoke", "block", "unblock"]);
 
 export const accessVia = pgEnum("access_via", ["admin", "script"]);
 
@@ -290,15 +290,27 @@ export const authNonces = pgTable("auth_nonce", {
 });
 
 /**
- * A registered account: one row per wallet that has completed a sign-in,
- * written at every successful verify. The wallet public key is the only
- * account key; `first_seen_at` is set once, `last_seen_at` moves on each
- * sign-in. Migration 0016 backfilled it from used `auth_nonce` rows.
+ * An account: one row per wallet that has completed a sign-in, written at
+ * every successful verify, or blocked by ops before it ever signed in. The
+ * wallet public key is the only account key; `first_seen_at` is set at the
+ * first sign-in, `last_seen_at` moves on each one. Both are null on a row a
+ * block created, and only a row with `first_seen_at` counts as registered.
+ * Migration 0016 backfilled it from used `auth_nonce` rows.
  */
 export const accounts = pgTable("account", {
   pubkey: text("pubkey").primaryKey(),
-  firstSeenAt: timestamp("first_seen_at", { withTimezone: true }).notNull(),
-  lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull(),
+  firstSeenAt: timestamp("first_seen_at", { withTimezone: true }),
+  lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
+  /**
+   * Set by an ops wallet (services/moderation.ts): the wallet can still sign
+   * in and read, but cannot submit, connect X, request funder access or
+   * appeal. The three are set and cleared together. Null = not blocked.
+   */
+  blockedAt: timestamp("blocked_at", { withTimezone: true }),
+  /** Why, as ops wrote it. The wallet sees it on the campaign page and in its own data. */
+  blockedReason: text("blocked_reason"),
+  /** The ops wallet that blocked it. */
+  blockedBy: text("blocked_by"),
 });
 
 /** Logout invalidates every session token issued before `revokedBefore` (tokens are stateless HMAC). */
@@ -345,18 +357,22 @@ export const funderRequests = pgTable(
 );
 
 /**
- * History of role changes: one row per grant or revocation that changed
- * `role_grant`, written in the same transaction by `changeRole`
- * (services/access.ts). Append-only: no code updates or deletes a row.
- * `actor_pubkey` is the ops wallet that acted; null when `via` is "script".
+ * History of role changes and wallet blocks: one row per grant or revocation
+ * that changed `role_grant`, written in the same transaction by `changeRole`
+ * (services/access.ts), and one per block or unblock that changed `account`,
+ * written by services/moderation.ts. Append-only: no code updates or deletes
+ * a row. `actor_pubkey` is the ops wallet that acted; null when `via` is "script".
  */
 export const accessLog = pgTable(
   "access_log",
   {
     id: id(),
     pubkey: text("pubkey").notNull(),
-    role: roleName("role").notNull(),
+    /** The changed role; null on a block or unblock, which changes none. */
+    role: roleName("role"),
     action: accessAction("action").notNull(),
+    /** The reason ops gave for a block; null on every other entry. */
+    reason: text("reason"),
     actorPubkey: text("actor_pubkey"),
     via: accessVia("via").notNull(),
     /** scope of the changed grant; null = global */

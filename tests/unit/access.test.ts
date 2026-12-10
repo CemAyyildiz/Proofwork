@@ -1528,9 +1528,9 @@ describe("where roles are written", () => {
     );
   });
 
-  it("no code updates or deletes an access-log entry, and only the role-change function writes one", () => {
+  it("no code updates or deletes an access-log entry, and only the role-change and block functions write one", () => {
     expect(filesMatching(/\.(update|delete)\(\s*(schema\.)?accessLog\s*\)/)).toEqual([]);
     expect(filesMatching(/(delete\s+from|update|truncate(\s+table)?)\s+"?access_log\b/i)).toEqual([]);
-    expect(filesMatching(/\.insert\(\s*(schema\.)?accessLog\s*\)/)).toEqual(["src/services/access.ts"]);
+    expect(filesMatching(/\.insert\(\s*(schema\.)?accessLog\s*\)/)).toEqual(["src/services/access.ts", "src/services/moderation.ts"]);
   });
 });

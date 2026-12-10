@@ -12,6 +12,7 @@ import { getX } from "@/x";
 import type { PostAuthor } from "@/x/port";
 import { rolesFor } from "./auth";
 import { closeInFlight } from "./escrow-ops";
+import { assertNotBlocked } from "./moderation";
 import { xAccountFor } from "./x-account";
 
 /** Answers whether a wallet can receive USDC. Injected so unit tests need no network. */
@@ -161,7 +162,8 @@ async function xAccountEntered(campaignId: string, xUserId: string, conn: Db): P
  * Accepts a submission into the review queue, or refuses it. The post must
  * have been written by the X account connected to the submitting wallet: X is
  * asked for the post's author by post ID, and nothing is accepted unverified.
- * This gate decides acceptance only; no review outcome follows from it.
+ * This gate decides acceptance only; no review outcome follows from it. A
+ * blocked wallet is refused before anything else is read.
  */
 export async function createSubmission(
   input: { campaignSlug: string; workUrl: string },
@@ -172,6 +174,7 @@ export async function createSubmission(
   postAuthor: PostAuthorReader = xPostAuthorReader,
   xAccount: XAccountReader = xAccountFor,
 ): Promise<Submission> {
+  await assertNotBlocked(actor.pubkey, conn);
   const c = (await conn.select().from(campaigns).where(eq(campaigns.slug, input.campaignSlug)).limit(1))[0];
   if (!c) throw AppError.notFound("campaign");
   if (!isOpen(c)) throw AppError.conflict("campaign is not accepting submissions");
@@ -242,6 +245,8 @@ export async function createSubmission(
       // The binding is held while the row is stored: a disconnect either
       // finished first and this finds no X account, or it waits and then sees
       // this submission in flight.
+      // Again here, so a block that landed while X was asked is not missed.
+      await assertNotBlocked(actor.pubkey, tx);
       const held = await xAccount(actor.pubkey, tx, true);
       if (!held) throw AppError.conflict("connect your X account first");
       if (held.xUserId !== account.xUserId) throw AppError.conflict("your X account changed while submitting, try again");

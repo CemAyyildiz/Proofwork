@@ -1,6 +1,6 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { publicEnv } from "@/config/public-env";
 import { db, type Db } from "@/db/client";
 import { accounts, authNonces, profiles, roleGrants, sessionRevocations } from "@/db/schema";
@@ -64,7 +64,8 @@ export async function consumeChallenge(
 
 /**
  * Registers the wallet as an account, or moves its last-seen time on a repeat
- * sign-in. Called only after the challenge is consumed; a failure here must
+ * sign-in. A row a block created before any sign-in gets its first-seen time
+ * here. Called only after the challenge is consumed; a failure here must
  * fail the sign-in, so it is never caught on the way.
  */
 export async function recordSignIn(pubkey: string, conn: Db = db, now: Date = new Date()): Promise<void> {
@@ -72,7 +73,7 @@ export async function recordSignIn(pubkey: string, conn: Db = db, now: Date = ne
   await conn
     .insert(accounts)
     .values({ pubkey: pk, firstSeenAt: now, lastSeenAt: now })
-    .onConflictDoUpdate({ target: accounts.pubkey, set: { lastSeenAt: now } });
+    .onConflictDoUpdate({ target: accounts.pubkey, set: { firstSeenAt: sql`coalesce(${accounts.firstSeenAt}, ${now.toISOString()}::timestamptz)`, lastSeenAt: now } });
 }
 
 /** True when the wallet has no profile row yet: it was never asked for a profile, so the client sends it to the prompt once. */

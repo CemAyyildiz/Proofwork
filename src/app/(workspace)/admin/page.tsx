@@ -1,5 +1,6 @@
 import { notFound } from "next/navigation";
 import { AdminAccess } from "@/components/admin-access";
+import { BlockedWallets } from "@/components/blocked-wallets";
 import { SignedOut } from "@/components/signed-out";
 import { HashChip } from "@/components/ui/hash-chip";
 import { StagePill, stepOwner } from "@/components/workspace/campaign-phase";
@@ -15,6 +16,7 @@ import { currentUser } from "@/lib/current-user";
 import { isAppError } from "@/lib/errors";
 import { formatDateShort, formatTimestamp } from "@/lib/format";
 import { accessOverview, awaitingReturn, campaignsOverview, LOG_LIMIT, PENDING_LIMIT, type CampaignOverviewRow } from "@/services/access";
+import { BLOCKED_LIMIT, blockedWallets } from "@/services/moderation";
 
 export const dynamic = "force-dynamic";
 
@@ -27,8 +29,8 @@ async function opsOnly<T>(read: Promise<T>): Promise<T | null> {
 }
 
 /**
- * Operator page: every campaign and whose step it waits on, and funder
- * access. A wallet that is the dispute resolver of a closed campaign sees
+ * Operator page: every campaign and whose step it waits on, funder access
+ * and blocked wallets. A wallet that is the dispute resolver of a closed campaign sees
  * only the campaigns whose remainder waits on it.
  */
 export default async function AdminPage() {
@@ -38,6 +40,7 @@ export default async function AdminPage() {
   // The services decide who may read what. A wallet with nothing here gets the same page as a wrong URL.
   const access = await opsOnly(accessOverview(user, db));
   const overview = await opsOnly(campaignsOverview(user, db, now));
+  const blocked = await opsOnly(blockedWallets(user, db));
   const awaiting = await awaitingReturn(user, db);
   const ops = access !== null && overview !== null;
   if (!ops && awaiting.length === 0) notFound();
@@ -116,9 +119,23 @@ export default async function AdminPage() {
           <AdminAccess
             pending={access.pending.map((r) => ({ id: r.id, pubkey: r.pubkey, team: r.team, note: r.note, requestedAt: formatDateShort(r.createdAt) }))}
             funders={access.funders.map((f) => ({ pubkey: f.pubkey, team: f.team, grantedAt: formatDateShort(f.grantedAt) }))}
-            log={access.log.map((e) => ({ id: e.id, pubkey: e.pubkey, role: e.role, action: e.action, actor: e.actorPubkey, via: e.via, campaignId: e.campaignId, at: formatTimestamp(e.at) }))}
+            log={access.log.map((e) => ({ id: e.id, pubkey: e.pubkey, role: e.role, action: e.action, reason: e.reason, actor: e.actorPubkey, via: e.via, campaignId: e.campaignId, at: formatTimestamp(e.at) }))}
             pendingCut={access.pendingCut ? PENDING_LIMIT : null}
             logCut={access.logCut ? LOG_LIMIT : null}
+          />
+        </Section>
+      ) : null}
+
+      {blocked ? (
+        <Section
+          id="blocked"
+          title="Blocked wallets"
+          count={blocked.wallets.length}
+          description="A blocked wallet can sign in and read, but cannot submit, connect X, request funder access or appeal. Its past decisions and payouts stay, and so do its roles. Every block and unblock is written to the access log."
+        >
+          <BlockedWallets
+            blocked={blocked.wallets.map((b) => ({ pubkey: b.pubkey, reason: b.reason, blockedAt: formatTimestamp(b.blockedAt), blockedBy: b.blockedBy }))}
+            cut={blocked.cut ? BLOCKED_LIMIT : null}
           />
         </Section>
       ) : null}

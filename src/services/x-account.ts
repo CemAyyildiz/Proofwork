@@ -11,6 +11,7 @@ import { AppError, isAppError, isUniqueViolation } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
 import type { XPort } from "@/x/port";
+import { assertNotBlocked, isBlockedError } from "./moderation";
 
 /**
  * Connecting an X account to a wallet, and disconnecting it. One X account per
@@ -32,7 +33,8 @@ function conflict(reason: XConflict): AppError {
 /**
  * Binds the pair, or does nothing when exactly this pair is already bound.
  * Throws CONFLICT with `details.reason` when either side is bound elsewhere;
- * the database decides, so two racing binds cannot both win.
+ * the database decides, so two racing binds cannot both win. A blocked wallet
+ * is refused (FORBIDDEN) inside the binding's transaction.
  */
 export async function bindXAccount(pubkey: string, xUserId: string, conn: Db = db): Promise<void> {
   const pk = pubkeySchema.parse(pubkey);
@@ -40,6 +42,7 @@ export async function bindXAccount(pubkey: string, xUserId: string, conn: Db = d
   try {
     // The history row opens with the binding or not at all.
     await conn.transaction(async (tx) => {
+      await assertNotBlocked(pk, tx);
       const [bound] = await tx.insert(xAccounts).values({ pubkey: pk, xUserId: id }).returning({ connectedAt: xAccounts.connectedAt });
       await tx.insert(xAccountLinks).values({ id: newId("xln"), pubkey: pk, xUserId: id, linkedAt: bound?.connectedAt ?? new Date() });
     });
@@ -296,8 +299,9 @@ export interface FinishInput {
 
 /**
  * Step 2: X sent the contributor back. Binds only when the flow state holds
- * for the session wallet and X names the account; X is not called otherwise.
- * `slug` is null when no cookie of ours says where the flow started.
+ * for the session wallet, the wallet is not blocked and X names the account;
+ * X is not called otherwise. `slug` is null when no cookie of ours says where
+ * the flow started.
  */
 export async function finishConnect(input: FinishInput): Promise<{ slug: string | null; outcome: XOutcome }> {
   const slug = flowSlug(input.flowToken);
@@ -314,6 +318,13 @@ export async function finishConnect(input: FinishInput): Promise<{ slug: string 
   }
   if (input.query.code === undefined) return done("retry");
   if (!input.x) return done("unavailable");
+  try {
+    await assertNotBlocked(input.pubkey, input.conn ?? db);
+  } catch (e) {
+    if (!isBlockedError(e)) throw e;
+    log.info("x account bind", { wallet: input.pubkey, outcome: "blocked" });
+    return done("blocked");
+  }
 
   let xUserId: string;
   try {
@@ -328,8 +339,10 @@ export async function finishConnect(input: FinishInput): Promise<{ slug: string 
   try {
     await bindXAccount(input.pubkey, xUserId, input.conn);
   } catch (e) {
-    if (!isAppError(e) || e.code !== "CONFLICT") throw e;
-    outcome = e.details?.["reason"] === "x_taken" ? "taken" : "wallet_bound";
+    // Blocked while X answered: the check inside the bind caught it.
+    if (isBlockedError(e)) outcome = "blocked";
+    else if (!isAppError(e) || e.code !== "CONFLICT") throw e;
+    else outcome = e.details?.["reason"] === "x_taken" ? "taken" : "wallet_bound";
   }
   // The wallet and what happened; the X account ID stays out of the logs.
   log.info("x account bind", { wallet: input.pubkey, outcome });

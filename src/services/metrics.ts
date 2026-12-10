@@ -145,7 +145,9 @@ export async function metricsOverview(actor: { pubkey: string }, conn: Db, now: 
 
   const [signIns] = await conn
     .select({ users: count(), active1d: activeSince(1), active7d: activeSince(7), active30d: activeSince(30) })
-    .from(accounts);
+    .from(accounts)
+    // A row a block created for a wallet that never signed in is not a user.
+    .where(isNotNull(accounts.firstSeenAt));
   const [x] = await conn.select({ n: count() }).from(xAccounts);
   const [contributors] = await conn.select({ n: countDistinct(submissions.contributorPubkey) }).from(submissions);
   const [approved] = await conn.select({ n: countDistinct(decisions.submissionId) }).from(decisions).where(eq(decisions.outcome, "PASS"));
@@ -169,7 +171,7 @@ export async function metricsOverview(actor: { pubkey: string }, conn: Db, now: 
   const freshPerWeek = await conn.select({ week: firstWeek, n: count() }).from(firsts).groupBy(firstWeek);
 
   // Countries and display names, per user (an account), whether or not it has a profile row.
-  const users = conn.select({ pubkey: accounts.pubkey }).from(accounts).as("users");
+  const users = conn.select({ pubkey: accounts.pubkey }).from(accounts).where(isNotNull(accounts.firstSeenAt)).as("users");
   const byCountry = await conn
     .select({ country: profiles.country, users: count(), named: count(profiles.displayName) })
     .from(users)

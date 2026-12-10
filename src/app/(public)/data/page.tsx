@@ -75,6 +75,12 @@ const ROWS: Row[] = [
     erase: "Not erasable.",
   },
   {
+    what: "A block by the operator: when, the reason and the operator's wallet, kept in the change log with its lifting",
+    why: "To stop a wallet that abuses campaigns from submitting, connecting X, requesting funder access or appealing. Its past decisions and payouts stay.",
+    who: "You (the campaign page and your data download show the reason) and the operator.",
+    erase: "Not erasable. The operator can lift the block.",
+  },
+  {
     what: "Rate-limit counters keyed by your wallet or IP address",
     why: "To stop abuse of sign-in and every write.",
     who: "Not shown to anyone; they only count requests.",

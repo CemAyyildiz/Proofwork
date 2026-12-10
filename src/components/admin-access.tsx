@@ -24,10 +24,13 @@ export interface FunderAccessRow {
 export interface AccessLogRow {
   id: string;
   pubkey: string;
-  role: string;
+  /** Null on a block or unblock, which changes no role. */
+  role: string | null;
   /** Campaign the changed grant was scoped to; null for a global grant. */
   campaignId: string | null;
-  action: "grant" | "revoke";
+  action: "grant" | "revoke" | "block" | "unblock";
+  /** The reason given for a block; null otherwise. */
+  reason: string | null;
   /** The ops wallet that acted; null when the change came from the script. */
   actor: string | null;
   via: "admin" | "script";
@@ -210,7 +213,7 @@ export function AdminAccess({
       <section className="space-y-4">
         <h3 className={h3}>Access log</h3>
         {log.length === 0 ? (
-          <p className={empty}>No role has been granted or revoked yet.</p>
+          <p className={empty}>No role has been granted or revoked and no wallet blocked yet.</p>
         ) : (
           <div className={table}>
             <table className="w-full text-sm">
@@ -221,6 +224,7 @@ export function AdminAccess({
                   <th className={th}>Role</th>
                   <th className={th}>Action</th>
                   <th className={th}>By</th>
+                  <th className={th}>Reason</th>
                 </tr>
               </thead>
               <tbody>
@@ -231,13 +235,14 @@ export function AdminAccess({
                       <Wallet pubkey={e.pubkey} />
                     </td>
                     <td className={td}>
-                      {e.role}
+                      {e.role ?? <span className="text-white/25">—</span>}
                       {e.campaignId ? <span className="text-white/60"> · campaign {e.campaignId}</span> : null}
                     </td>
                     <td className={td}>
-                      <Pill tone={e.action === "grant" ? "pass" : "fail"}>{e.action}</Pill>
+                      <Pill tone={e.action === "grant" || e.action === "unblock" ? "pass" : "fail"}>{e.action}</Pill>
                     </td>
                     <td className={td}>{e.via === "script" || e.actor === null ? "script" : <Wallet pubkey={e.actor} />}</td>
+                    <td className={`${tdWrap} min-w-[14rem] whitespace-pre-wrap break-words text-white/75`}>{e.reason ?? <span className="text-white/25">—</span>}</td>
                   </tr>
                 ))}
               </tbody>

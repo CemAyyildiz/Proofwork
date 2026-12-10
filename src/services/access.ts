@@ -6,6 +6,7 @@ import { campaignStage, fullyPaidOut, NO_SUBMISSIONS, nextStep, type CampaignSta
 import { AppError, isUniqueViolation } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import type { Role } from "./auth";
+import { assertNotBlocked } from "./moderation";
 import { countSubmissionsByCampaign } from "./submission-counts";
 
 /**
@@ -93,10 +94,11 @@ export type FunderRequestInput = z.infer<typeof funderRequestSchema>;
 
 /**
  * Stores a pending request for the caller's wallet. Refused when the wallet
- * already has funder access or already has a pending request; the partial
- * unique index refuses the second of two concurrent posts.
+ * is blocked, already has funder access or already has a pending request; the
+ * partial unique index refuses the second of two concurrent posts.
  */
 export async function requestFunderAccess(input: FunderRequestInput, actor: { pubkey: string }, conn: Db): Promise<FunderRequest> {
+  await assertNotBlocked(actor.pubkey, conn);
   if (await holdsGlobalRole(actor.pubkey, "funder", conn)) throw AppError.conflict("this wallet already has funder access");
   try {
     const [row] = await conn

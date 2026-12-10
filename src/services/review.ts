@@ -26,6 +26,7 @@ import { log } from "@/lib/logger";
 import { canManageCampaign } from "./access";
 import { requireRole, rolesFor } from "./auth";
 import { closeInFlight } from "./escrow-ops";
+import { assertNotBlocked } from "./moderation";
 import { checkSubmissionPost, postRefusal } from "./post-check";
 import { xPostAuthorReader, type PostAuthorReader } from "./submission";
 
@@ -490,8 +491,9 @@ async function claimDecision(
   return resumed;
 }
 
-/** Contributor asks for the one re-review the SOW allows. */
+/** Contributor asks for the one re-review the SOW allows. A blocked wallet cannot. */
 export async function requestAppeal(submissionId: string, actor: { pubkey: string }, conn: Db = db): Promise<void> {
+  await assertNotBlocked(actor.pubkey, conn);
   const row = (
     await conn
       .select({ s: submissions, closedAt: campaigns.closedAt })

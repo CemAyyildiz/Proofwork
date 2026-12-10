@@ -151,14 +151,14 @@ describe("account registration", () => {
     expect((await signInVia(kp)).status).toBe(200);
     const [first] = await conn.select().from(accounts);
     expect(first?.pubkey).toBe(kp.publicKey());
-    expect(first?.firstSeenAt.getTime()).toBe(first?.lastSeenAt.getTime());
+    expect(first?.firstSeenAt?.getTime()).toBe(first?.lastSeenAt?.getTime());
 
     await new Promise((r) => setTimeout(r, 5));
     expect((await signInVia(kp)).status).toBe(200);
     const rows = await conn.select().from(accounts);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.firstSeenAt).toEqual(first?.firstSeenAt);
-    expect(rows[0]?.lastSeenAt.getTime()).toBeGreaterThan(first?.lastSeenAt.getTime() ?? Infinity);
+    expect(rows[0]?.lastSeenAt?.getTime()).toBeGreaterThan(first?.lastSeenAt?.getTime() ?? Infinity);
   });
 
   it("sets first = last on insert and moves only last afterwards", async () => {
@@ -167,7 +167,7 @@ describe("account registration", () => {
     const t2 = new Date("2026-12-09T10:00:00Z");
     await recordSignIn(pk, conn, t1);
     await recordSignIn(pk, conn, t2);
-    expect(await conn.select().from(accounts)).toEqual([{ pubkey: pk, firstSeenAt: t1, lastSeenAt: t2 }]);
+    expect(await conn.select().from(accounts)).toEqual([{ pubkey: pk, firstSeenAt: t1, lastSeenAt: t2, blockedAt: null, blockedReason: null, blockedBy: null }]);
     await expect(recordSignIn("not-a-key", conn, t2)).rejects.toThrow();
   });
 

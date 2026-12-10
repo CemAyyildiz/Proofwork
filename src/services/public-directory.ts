@@ -118,7 +118,8 @@ export async function publicTotals(conn: Db = db): Promise<PublicTotals> {
     .select({ n: sql<number>`count(*)::int` })
     .from(campaigns)
     .where(and(isNotNull(campaigns.fundedAt), isNull(campaigns.unlistedAt)));
-  const [registered] = await conn.select({ n: sql<number>`count(*)::int` }).from(accounts);
+  // A row a block created for a wallet that never signed in is not registered.
+  const [registered] = await conn.select({ n: sql<number>`count(*)::int` }).from(accounts).where(isNotNull(accounts.firstSeenAt));
   const [linked] = await conn.select({ n: sql<number>`count(*)::int` }).from(xAccounts);
   return {
     paidAmount: paid?.amount ?? "0",
