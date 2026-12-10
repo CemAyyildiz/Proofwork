@@ -1,21 +1,17 @@
 "use client";
 
 import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
-import { explorerFor } from "@/config/network";
 import { truncateMiddle } from "@/lib/format";
 import { sha256Hex } from "@/components/hash-check";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 import { useReducedMotion } from "@/components/use-reduced-motion";
 import { useSeen } from "@/components/e/motion";
-import { SPIKE_RECORD } from "./evidence";
-
-/** The figures on this page come from a recorded testnet run, so its links stay on testnet on any deployment. */
-const evidenceExplorer = explorerFor("testnet");
+import type { LandingEvidence } from "./evidence";
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** JSON with keys, strings and literals coloured. Display only: the hashed bytes are `SPIKE_RECORD.canonicalJson`. */
+/** JSON with keys, strings and literals coloured. Display only: the hashed bytes are `record.canonicalJson`. */
 function highlight(json: string): ReactNode[] {
   const out: ReactNode[] = [];
   const re = /("(?:[^"\\]|\\.)*")(\s*:)?|\b(true|false|null|-?\d+(?:\.\d+)?)\b/g;
@@ -33,10 +29,11 @@ function highlight(json: string): ReactNode[] {
 }
 
 /**
- * Hashes the real spike001 decision record in the browser when the section
- * enters view, and compares it with the memo of the real testnet transaction.
+ * Hashes a real decision record in the browser when the section enters view,
+ * and compares it with the memo of the transaction that carries it: the
+ * recorded run on testnet, the latest decision on mainnet.
  */
-export function VerifyPlayground() {
+export function VerifyPlayground({ record }: { record: LandingEvidence["record"] }) {
   const reduce = useReducedMotion();
   const [ref, seen] = useSeen<HTMLDivElement>();
   const [hex, setHex] = useState<string | null>(null);
@@ -50,7 +47,7 @@ export function VerifyPlayground() {
     setBusy(true);
     setHex(null);
     setShown(0);
-    const h = await sha256Hex(SPIKE_RECORD.canonicalJson);
+    const h = await sha256Hex(record.canonicalJson);
     if (!live()) return;
     setHex(h);
     if (reduce) setShown(h.length);
@@ -76,12 +73,12 @@ export function VerifyPlayground() {
   }, [seen]);
 
   const done = hex !== null && shown >= hex.length;
-  const match = done && hex === SPIKE_RECORD.memoHash;
+  const match = done && hex === record.memoHash;
 
   return (
     <div ref={ref}>
       <pre className="relative max-h-[150px] overflow-hidden whitespace-pre-wrap break-all rounded-2xl bg-white/[0.05] p-4 font-mono text-xs leading-[1.7] text-white/60 after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:h-14 after:bg-linear-180 after:from-transparent after:to-[#111]">
-        {highlight(SPIKE_RECORD.canonicalJson)}
+        {highlight(record.canonicalJson)}
       </pre>
       <div className="mt-4 grid gap-2.5">
         <HashRow label="Computed in your browser" state={done ? (match ? "match" : "mismatch") : "idle"}>
@@ -90,12 +87,12 @@ export function VerifyPlayground() {
         <HashRow
           label={
             <>
-              Memo on Stellar <span className="normal-case tracking-normal">(tx {truncateMiddle(SPIKE_RECORD.txHash, 6, 6)})</span>
+              Memo on Stellar <span className="normal-case tracking-normal">(tx {truncateMiddle(record.txHash, 6, 6)})</span>
             </>
           }
           state="idle"
         >
-          {SPIKE_RECORD.memoHash}
+          {record.memoHash}
         </HashRow>
       </div>
       <div className="mt-[18px] flex flex-wrap items-center gap-x-4 gap-y-3">
@@ -103,7 +100,7 @@ export function VerifyPlayground() {
           Recompute SHA-256
         </Button>
         <a
-          href={evidenceExplorer.tx(SPIKE_RECORD.txHash)}
+          href={record.href}
           target="_blank"
           rel="noreferrer"
           className="rounded-sm text-sm text-white/60 underline decoration-white/25 underline-offset-4 hover:text-white"

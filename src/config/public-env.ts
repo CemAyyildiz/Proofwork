@@ -27,6 +27,8 @@ export const publicEnv = {
   /** Null on mainnet: accounts there are funded by their owners. */
   friendbotUrl: facts.friendbotUrl,
   usdcIssuer: facts.usdcIssuer,
+  /** "https://proofwork.online" on mainnet, the testnet host on testnet. */
+  siteOrigin: facts.siteOrigin,
   explorerTxUrl: explorer.tx,
   explorerAccountUrl: explorer.account,
   explorerContractUrl: explorer.contract,

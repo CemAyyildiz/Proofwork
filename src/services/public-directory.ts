@@ -1,7 +1,9 @@
 import "server-only";
-import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { db, type Db } from "@/db/client";
-import { accounts, campaigns, decisions, funderRequests, payouts, submissions, xAccounts } from "@/db/schema";
+import { accounts, campaigns, decisions, escrowOps, funderRequests, payouts, submissions, xAccounts } from "@/db/schema";
+import { idempotencyKey } from "@/lib/ids";
+import { approveKeyParts, deliverKeyParts } from "./op-keys";
 import { listPublicCampaigns, type PublicCampaign } from "./submission";
 import { countSubmissionsByCampaign } from "./submission-counts";
 
@@ -143,6 +145,82 @@ export async function latestDecisionId(conn: Db = db): Promise<string | null> {
     .orderBy(desc(decisions.decidedAt))
     .limit(1);
   return row?.id ?? null;
+}
+
+/** At most this many transactions go on the landing's belt. */
+const EVIDENCE_TXS = 12;
+
+export interface DecisionEvidence {
+  id: string;
+  canonicalJson: string;
+  /** SHA-256 of `canonicalJson`, the memo of `txHash`. */
+  decisionHash: string;
+  txHash: string;
+  /** The decided submission's own transactions (its milestone's deliver, approve and release, and the decisions on it), newest first. */
+  txs: Array<{ label: string; hash: string }>;
+}
+
+/**
+ * The newest decision already written to Stellar, with its record and the
+ * transactions of the submission it decided: what the mainnet landing lets a
+ * visitor check. Null before the first one.
+ *
+ * The milestone append is left out: one append carries a batch of
+ * submissions and its key cannot be traced back to one of them.
+ */
+export async function latestDecisionEvidence(conn: Db = db): Promise<DecisionEvidence | null> {
+  const onChain = and(isNotNull(decisions.txHash), ne(decisions.txHash, ""));
+  const [row] = await conn
+    .select({
+      id: decisions.id,
+      canonicalJson: decisions.canonicalJson,
+      decisionHash: decisions.decisionHash,
+      txHash: decisions.txHash,
+      submissionId: decisions.submissionId,
+      campaignId: campaigns.id,
+    })
+    .from(decisions)
+    .innerJoin(submissions, eq(submissions.id, decisions.submissionId))
+    .innerJoin(campaigns, eq(campaigns.id, submissions.campaignId))
+    .where(and(onChain, isNull(campaigns.unlistedAt)))
+    .orderBy(desc(decisions.decidedAt), desc(decisions.id))
+    .limit(1);
+  if (!row?.txHash) return null;
+  const [ops, paid, decided] = await Promise.all([
+    conn
+      .select({ kind: escrowOps.kind, txHash: escrowOps.txHash, at: escrowOps.updatedAt })
+      .from(escrowOps)
+      .where(
+        and(
+          eq(escrowOps.campaignId, row.campaignId),
+          eq(escrowOps.status, "confirmed"),
+          isNotNull(escrowOps.txHash),
+          ne(escrowOps.txHash, ""),
+          inArray(escrowOps.idempotencyKey, [idempotencyKey(deliverKeyParts(row.campaignId, row.submissionId)), idempotencyKey(approveKeyParts(row.campaignId, row.submissionId))]),
+        ),
+      ),
+    conn
+      .select({ txHash: payouts.releaseTxHash, at: payouts.releasedAt })
+      .from(payouts)
+      .where(and(eq(payouts.submissionId, row.submissionId), eq(payouts.status, "released"), isNotNull(payouts.releaseTxHash), ne(payouts.releaseTxHash, ""))),
+    conn
+      .select({ ledgerKey: decisions.ledgerKey, txHash: decisions.txHash, at: decisions.decidedAt })
+      .from(decisions)
+      .where(and(eq(decisions.submissionId, row.submissionId), onChain)),
+  ]);
+  const txs = [
+    ...ops.map((o) => ({ label: o.kind === "approve" ? "Approve" : "Mark delivered", hash: o.txHash, at: o.at })),
+    ...paid.map((p) => ({ label: "Release", hash: p.txHash, at: p.at })),
+    ...decided.map((d) => ({ label: `Decision ${d.ledgerKey}`, hash: d.txHash, at: d.at })),
+  ].flatMap((t) => (t.hash ? [{ label: t.label, hash: t.hash, at: t.at?.getTime() ?? 0 }] : []));
+  txs.sort((a, b) => b.at - a.at);
+  return {
+    id: row.id,
+    canonicalJson: row.canonicalJson,
+    decisionHash: row.decisionHash,
+    txHash: row.txHash,
+    txs: txs.slice(0, EVIDENCE_TXS).map(({ label, hash }) => ({ label, hash })),
+  };
 }
 
 /** Team name and submission counts of one campaign, for its public page. */

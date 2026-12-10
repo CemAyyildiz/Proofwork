@@ -22,7 +22,12 @@ export interface NetworkFacts {
   explorerSlug: "testnet" | "public";
   /** Friendbot creates accounts on testnet only. */
   friendbotUrl: string | null;
+  /** Where this network's deployment is served: the base of robots.txt and sitemap.xml links. */
+  siteOrigin: string;
 }
+
+/** Where the testnet deployment is served since proofwork.online moved to mainnet. */
+export const TESTNET_ORIGIN = "https://testnet.proofwork.online";
 
 export const NETWORKS: Record<StellarNetwork, NetworkFacts> = {
   testnet: {
@@ -34,6 +39,7 @@ export const NETWORKS: Record<StellarNetwork, NetworkFacts> = {
     twBaseUrl: "https://dev.api.trustlesswork.com",
     explorerSlug: "testnet",
     friendbotUrl: "https://friendbot.stellar.org",
+    siteOrigin: TESTNET_ORIGIN,
   },
   mainnet: {
     network: "mainnet",
@@ -44,6 +50,7 @@ export const NETWORKS: Record<StellarNetwork, NetworkFacts> = {
     twBaseUrl: "https://api.trustlesswork.com",
     explorerSlug: "public",
     friendbotUrl: null,
+    siteOrigin: "https://proofwork.online",
   },
 };
 
@@ -54,9 +61,6 @@ export function parseNetwork(value: string | undefined): StellarNetwork {
   if (v === "mainnet") return "mainnet";
   throw new Error(`Invalid NEXT_PUBLIC_STELLAR_NETWORK "${v}": use "testnet" or "mainnet"`);
 }
-
-/** Where the testnet deployment is served since proofwork.online moved to mainnet. */
-export const TESTNET_ORIGIN = "https://testnet.proofwork.online";
 
 /**
  * Links shared before the mainnet launch (campaign pages, decision receipts in
@@ -74,7 +78,7 @@ export interface Explorer {
   contract: (contractId: string) => string;
 }
 
-/** stellar.expert links for one network. Recorded testnet evidence keeps its testnet links on any deployment. */
+/** stellar.expert links for one network. */
 export function explorerFor(network: StellarNetwork): Explorer {
   const base = `https://stellar.expert/explorer/${NETWORKS[network].explorerSlug}`;
   return {

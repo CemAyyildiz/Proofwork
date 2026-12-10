@@ -8,7 +8,7 @@ import { BountyCard, type BountyCardData } from "./bounty-card";
 import { MoneyFlow } from "./money-flow";
 import { amount, netOfFee } from "./amount";
 import { Odometer } from "./odometer";
-import { EVIDENCE_TXS } from "@/components/landing/evidence";
+import type { LandingEvidence } from "@/components/landing/evidence";
 import { RubricPlayground } from "@/components/landing/rubric-playground";
 import { VerifyPlayground } from "@/components/landing/verify-playground";
 import { canHoverFine, useMediaQuery, useReducedMotion } from "@/components/use-reduced-motion";
@@ -29,6 +29,8 @@ export interface HomeData {
   network: string;
   /** The proof page of the newest decision on this network, or null before the first one. */
   latestDecision: string | null;
+  /** The record and transactions the landing lets anyone check, from this network only; null hides that part. */
+  evidence: LandingEvidence | null;
   /** Null when the totals could not be read: the ledger is left out rather than showing zeros. */
   totals: { paid: string; payouts: number; decisions: number; campaigns: number; registered: number; xVerified: number; paidContributors: number } | null;
   payouts: HomePayout[];
@@ -741,16 +743,22 @@ function OpenRun({ data }: { data: HomeData }) {
 
 /* ───────────────────────────── 5. check it yourself: the rubric and a real hash ───────────────────────────── */
 
-function CheckIt({ network, latest }: { network: string; latest: string | null }) {
+function CheckIt({ network, latest, evidence }: { network: string; latest: string | null; evidence: LandingEvidence | null }) {
   return (
     <section id="verify" aria-labelledby="verify-title" className="scroll-mt-0 overflow-hidden bg-paper pb-16 pt-24 text-black">
       <div className="mx-auto max-w-6xl px-6">
         <p className="font-mono text-xs uppercase tracking-[0.2em] text-black/60">Don&rsquo;t trust us</p>
         <h2 id="verify-title" className={`mt-3 max-w-4xl text-[clamp(2.6rem,6vw,5.5rem)] leading-[0.9] ${FONT}`} style={{ fontVariationSettings: axes(82, 850) }}>
-          Try the rubric. Then check the proof.
+          {evidence ? "Try the rubric. Then check the proof." : "Try the rubric."}
         </h2>
         <p className="mt-5 max-w-xl text-black/70">
-          Both run the real thing: the same pass rule the reviewer uses, and a live <span className="whitespace-nowrap">SHA-256</span> over a decision record that is actually on Stellar.
+          {evidence ? (
+            <>
+              Both run the real thing: the same pass rule the reviewer uses, and a live <span className="whitespace-nowrap">SHA-256</span> over a decision record that is actually on Stellar.
+            </>
+          ) : (
+            "It runs the real thing: the same pass rule the reviewer uses."
+          )}
         </p>
         {latest ? (
           <Link
@@ -760,7 +768,7 @@ function CheckIt({ network, latest }: { network: string; latest: string | null }
             Check the latest {network} decision <ArrowRight className="size-4" />
           </Link>
         ) : null}
-        <div className="mt-12 grid items-start gap-6 lg:grid-cols-[1.05fr_0.95fr]">
+        <div className={`mt-12 grid items-start gap-6 ${evidence ? "lg:grid-cols-[1.05fr_0.95fr]" : ""}`}>
           <div className="rounded-[30px] bg-white p-6 shadow-[0_30px_80px_-50px_rgba(0,0,0,0.5)] md:p-8">
             <h3 className={`text-2xl ${FONT}`} style={{ fontVariationSettings: axes(90, 800) }}>
               Six questions, {PASS_THRESHOLD} to pass
@@ -768,32 +776,42 @@ function CheckIt({ network, latest }: { network: string; latest: string | null }
             <p className="mb-6 mt-2 max-w-md text-[15px] text-black/65">Flip any answer. A person makes this call for every post, and the outcome and the reason go on chain.</p>
             <RubricPlayground />
           </div>
-          <div data-surface="dark" className="rounded-[30px] bg-[#111] p-6 text-white md:p-8">
-            <h3 className={`text-2xl ${FONT}`} style={{ fontVariationSettings: axes(90, 800) }}>
-              Don&rsquo;t trust us. Check.
-            </h3>
-            <p className="mb-6 mt-2 max-w-md text-[15px] text-white/60">
-              A real decision record from the testnet run. Your browser hashes it; compare with the memo on the transaction.
-            </p>
-            <VerifyPlayground />
+          {evidence ? (
+            <div data-surface="dark" className="rounded-[30px] bg-[#111] p-6 text-white md:p-8">
+              <h3 className={`text-2xl ${FONT}`} style={{ fontVariationSettings: axes(90, 800) }}>
+                Don&rsquo;t trust us. Check.
+              </h3>
+              <p className="mb-6 mt-2 max-w-md text-[15px] text-white/60">{evidence.intro}</p>
+              <VerifyPlayground record={evidence.record} />
+            </div>
+          ) : null}
+        </div>
+      </div>
+      {evidence && evidence.txs.length > 0 ? (
+        <div className="mt-16 overflow-hidden [mask-image:linear-gradient(90deg,transparent,#000_8%,#000_92%,transparent)]">
+          <div className="flex w-max animate-marquee gap-3 hover:[animation-play-state:paused]">
+            {[0, 1].map((copy) => (
+              <ul key={copy} aria-label={copy === 0 ? evidence.listLabel : undefined} aria-hidden={copy === 1 || undefined} className="flex gap-3">
+                {evidence.txs.map((tx, i) => (
+                  <li key={`${i}:${tx.hash}`}>
+                    <a
+                      href={tx.href}
+                      target="_blank"
+                      rel="noreferrer"
+                      tabIndex={copy === 1 ? -1 : undefined}
+                      className="flex items-center gap-2.5 whitespace-nowrap rounded-full bg-black px-4 py-2 font-mono text-[12px] text-white/65 hover:text-white"
+                    >
+                      <span aria-hidden="true" className="size-1.5 rounded-full bg-accent" />
+                      <b className="font-medium uppercase tracking-[0.08em] text-white">{tx.label}</b>
+                      <span title={tx.hash}>{truncateMiddle(tx.hash, 10, 6)}</span>
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            ))}
           </div>
         </div>
-      </div>
-      <div className="mt-16 overflow-hidden [mask-image:linear-gradient(90deg,transparent,#000_8%,#000_92%,transparent)]">
-        <div className="flex w-max animate-marquee gap-3 hover:[animation-play-state:paused]">
-          {[0, 1].map((copy) => (
-            <ul key={copy} aria-label={copy === 0 ? "Transactions from the recorded testnet run" : undefined} aria-hidden={copy === 1 || undefined} className="flex gap-3">
-              {EVIDENCE_TXS.map((tx) => (
-                <li key={tx.label} className="flex items-center gap-2.5 whitespace-nowrap rounded-full bg-black px-4 py-2 font-mono text-[12px] text-white/65">
-                  <span aria-hidden="true" className="size-1.5 rounded-full bg-accent" />
-                  <b className="font-medium uppercase tracking-[0.08em] text-white">{tx.label}</b>
-                  <span title={tx.hash}>{truncateMiddle(tx.hash, 10, 6)}</span>
-                </li>
-              ))}
-            </ul>
-          ))}
-        </div>
-      </div>
+      ) : null}
     </section>
   );
 }
@@ -916,7 +934,7 @@ export function Home({ data }: { data: HomeData }) {
       <Story data={data} />
       {data.totals ? <Ledger data={data} totals={data.totals} /> : null}
       <OpenRun data={data} />
-      <CheckIt network={data.network} latest={data.latestDecision} />
+      <CheckIt network={data.network} latest={data.latestDecision} evidence={data.evidence} />
       <Custody />
       <Close data={data} />
     </div>

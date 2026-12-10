@@ -1,8 +1,10 @@
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
-import { accounts, campaigns, decisions, funderRequests, payouts, submissions, xAccounts } from "@/db/schema";
-import { campaignFacts, campaignPayouts, latestDecisionId, publicDirectory, publicTotals, recentPayouts } from "@/services/public-directory";
+import { accounts, campaigns, decisions, escrowOps, funderRequests, payouts, submissions, xAccounts } from "@/db/schema";
+import { campaignFacts, campaignPayouts, latestDecisionEvidence, latestDecisionId, publicDirectory, publicTotals, recentPayouts } from "@/services/public-directory";
+import { idempotencyKey } from "@/lib/ids";
+import { approveKeyParts, deliverKeyParts } from "@/services/op-keys";
 import { makeTestDb } from "./db";
 
 vi.mock("server-only", () => ({}));
@@ -187,6 +189,64 @@ describe("latestDecisionId", () => {
     await at("d_new", 2_000);
     await at("d_unsent", 3_000);
     expect(await latestDecisionId(conn)).toBe("d_new");
+  });
+});
+
+describe("latestDecisionEvidence", () => {
+  it("is null before any decision is on chain", async () => {
+    expect(await latestDecisionEvidence(conn)).toBeNull();
+    await addCampaign("c_a", FUNDER);
+    await addDecision("d_unsent", await addSubmission("c_a", "decided"), null);
+    expect(await latestDecisionEvidence(conn)).toBeNull();
+  });
+
+  it("returns the newest on-chain record with the decided submission's own transactions, newest first", async () => {
+    await addCampaign("c_a", FUNDER);
+    const s1 = await addSubmission("c_a", "paid");
+    const s2 = await addSubmission("c_a", "paid");
+    await addDecision("d_a", s1, "d".repeat(64));
+    await addDecision("d_other", s2, "e".repeat(64));
+    await conn.update(decisions).set({ canonicalJson: '{"v":1}', decidedAt: new Date(1_000) }).where(eq(decisions.id, "d_a"));
+    await conn.update(decisions).set({ decidedAt: new Date(500) }).where(eq(decisions.id, "d_other"));
+    const op = (id: string, key: string, kind: typeof escrowOps.$inferInsert.kind, status: typeof escrowOps.$inferInsert.status, txHash: string | null, ms: number) =>
+      conn.insert(escrowOps).values({ id, campaignId: "c_a", kind, idempotencyKey: key, payload: {}, status, txHash, updatedAt: new Date(ms) });
+    const deliver = idempotencyKey(deliverKeyParts("c_a", s1));
+    const approve = idempotencyKey(approveKeyParts("c_a", s1));
+    await op("o_deliver", deliver, "mark_delivered", "confirmed", "1".repeat(64), 2_000);
+    await op("o_approve", approve, "approve", "confirmed", "2".repeat(64), 3_000);
+    // Campaign-wide, another submission's, or not confirmed: left out.
+    await op("o_deploy", "k_deploy", "deploy", "confirmed", "9".repeat(64), 100);
+    await op("o_other", idempotencyKey(approveKeyParts("c_a", s2)), "approve", "confirmed", "8".repeat(64), 5_000);
+    await op("o_failed", idempotencyKey(["deliver", "c_a", s2]), "mark_delivered", "failed", "7".repeat(64), 6_000);
+    await conn.insert(payouts).values({ id: "p1", submissionId: s1, amount: "5", status: "released", releaseTxHash: "3".repeat(64), releasedAt: new Date(4_000) });
+
+    const ev = await latestDecisionEvidence(conn);
+    expect(ev).toEqual({
+      id: "d_a",
+      canonicalJson: '{"v":1}',
+      decisionHash: "d_a",
+      txHash: "d".repeat(64),
+      txs: [
+        { label: "Release", hash: "3".repeat(64) },
+        { label: "Approve", hash: "2".repeat(64) },
+        { label: "Mark delivered", hash: "1".repeat(64) },
+        { label: "Decision pw:d_a", hash: "d".repeat(64) },
+      ],
+    });
+  });
+
+  it("picks the same decision every time when two share a time", async () => {
+    await addCampaign("c_a", FUNDER);
+    await addDecision("d_1", await addSubmission("c_a", "decided"), "a".repeat(64));
+    await addDecision("d_2", await addSubmission("c_a", "decided"), "b".repeat(64));
+    await conn.update(decisions).set({ decidedAt: new Date(1_000) });
+    expect((await latestDecisionEvidence(conn))?.id).toBe("d_2");
+  });
+
+  it("leaves out decisions of unlisted campaigns", async () => {
+    await addCampaign("c_hidden", FUNDER, { unlistedAt: new Date() });
+    await addDecision("d_hidden", await addSubmission("c_hidden", "decided"), HASH);
+    expect(await latestDecisionEvidence(conn)).toBeNull();
   });
 });
 

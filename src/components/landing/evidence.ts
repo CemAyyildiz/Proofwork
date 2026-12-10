@@ -1,7 +1,10 @@
+import { explorerFor, type StellarNetwork } from "@/config/network";
+
 /**
  * Real testnet values from the Month 1 escrow cycle in README.md (run 2026-09-23).
  * Copied, not imported, so the landing never reads repo docs at runtime.
  * tests/unit/landing.test.ts keeps these equal to the README.
+ * Shown on the testnet deployment only: mainnet shows its own latest decision.
  */
 export const SPIKE_CONTRACT = "CCDKBF7H5NOMNHBLYP7DFMAPBUA4YJ2DMOLETHIDNKKMLAX2PZC33WBF";
 
@@ -32,3 +35,45 @@ export const EVIDENCE_TXS: ReadonlyArray<{ label: string; hash: string }> = [
   { label: "Return remainder", hash: "650cb074d28ee51bd5b58b37fcccf8ccb361449f6937c97bde6dd966c58935dd" },
   { label: "Decision pw:spike001", hash: SPIKE_RECORD.txHash },
 ];
+
+/** What the landing's "Don't trust us. Check." card hashes, and the transactions on the belt under it. */
+export interface LandingEvidence {
+  record: { canonicalJson: string; memoHash: string; txHash: string; href: string };
+  /** The sentence above the card: where the record comes from. */
+  intro: string;
+  /** Accessible name of the transaction belt. */
+  listLabel: string;
+  txs: ReadonlyArray<{ label: string; hash: string; href: string }>;
+}
+
+/** A decision on chain as the database holds it (services/public-directory `latestDecisionEvidence`). */
+export interface ChainDecision {
+  canonicalJson: string;
+  decisionHash: string;
+  txHash: string;
+  txs: ReadonlyArray<{ label: string; hash: string }>;
+}
+
+/**
+ * The evidence the landing shows on `network`. Testnet shows the recorded
+ * spike run; mainnet shows its own latest decision, with mainnet links, or
+ * nothing before the first one. Never testnet evidence on mainnet.
+ */
+export function landingEvidence(network: StellarNetwork, latest: ChainDecision | null): LandingEvidence | null {
+  const explorer = explorerFor(network);
+  if (network === "testnet") {
+    return {
+      record: { canonicalJson: SPIKE_RECORD.canonicalJson, memoHash: SPIKE_RECORD.memoHash, txHash: SPIKE_RECORD.txHash, href: explorer.tx(SPIKE_RECORD.txHash) },
+      intro: "A real decision record from the recorded testnet run. Your browser hashes it; compare with the memo on the transaction.",
+      listLabel: "Transactions from the recorded testnet run",
+      txs: EVIDENCE_TXS.map((t) => ({ ...t, href: explorer.tx(t.hash) })),
+    };
+  }
+  if (!latest) return null;
+  return {
+    record: { canonicalJson: latest.canonicalJson, memoHash: latest.decisionHash, txHash: latest.txHash, href: explorer.tx(latest.txHash) },
+    intro: "The latest decision record on Stellar mainnet. Your browser hashes it; compare with the memo on the transaction.",
+    listLabel: "Transactions behind the latest decision",
+    txs: latest.txs.map((t) => ({ ...t, href: explorer.tx(t.hash) })),
+  };
+}

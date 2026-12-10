@@ -450,9 +450,9 @@ function Ticket({ c, stage, money, children }: { c: PublicCampaign; stage: Stage
             <div className="col-span-2">
               <dt className="font-mono text-[10px] uppercase tracking-wider text-white/55">The rest</dt>
               <dd className="mt-1 font-semibold">
-                {/* The escrow takes its 0.3% protocol fee from the remainder return too (README, "The close is manual"). */}
+                {/* The amount that left the escrow: the fee on a remainder return is not verified on mainnet, so no net figure is shown. */}
                 {stage === "closed" && c.remainderTxHash && toStroops(money.left) > 0n
-                  ? `${amount(money.left)} USDC returned to the funder, ${amount(netOfFee(money.left))} after the 0.3% fee`
+                  ? `${amount(money.left)} USDC returned to the funder`
                   : stage === "closed"
                   ? `${amount(money.left)} USDC · ${remainderLine(c, money)}`
                   : `${amount(money.left)} USDC still in escrow, returned to the funder after they close`}
