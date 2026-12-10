@@ -58,12 +58,19 @@ describe("a protected or suspended author (not visible)", () => {
     expect(postStateOf(later)).toBe("hidden");
   });
 
-  it("missing and then not visible: hidden, and the earlier not-found no longer counts toward a removal", () => {
-    const hidden = nextPostState(MISSING, "not_visible", at(POST_RECHECK_MS));
-    expect(hidden).toEqual({ postCheckedAt: at(POST_RECHECK_MS), postMissingAt: null, postHiddenAt: at(POST_RECHECK_MS), postRemovedAt: null });
-    const missing = nextPostState(hidden, "not_found", at(2 * POST_RECHECK_MS));
-    expect(missing).toEqual({ postCheckedAt: at(2 * POST_RECHECK_MS), postMissingAt: at(2 * POST_RECHECK_MS), postHiddenAt: null, postRemovedAt: null });
-    expect(postStateOf(missing)).toBe("missing");
+  it("missing and then not visible: hidden, and the earlier not-found still counts, so alternating answers complete a deletion", () => {
+    const hidden = nextPostState(MISSING, "not_visible", at(POST_RECHECK_MS / 2));
+    expect(hidden).toEqual({ postCheckedAt: at(POST_RECHECK_MS / 2), postMissingAt: T0, postHiddenAt: at(POST_RECHECK_MS / 2), postRemovedAt: null });
+    expect(postStateOf(hidden)).toBe("hidden");
+    const removed = nextPostState(hidden, "not_found", at(POST_RECHECK_MS));
+    expect(removed).toEqual({ postCheckedAt: at(POST_RECHECK_MS), postMissingAt: T0, postHiddenAt: null, postRemovedAt: at(POST_RECHECK_MS) });
+    expect(postStateOf(removed)).toBe("removed");
+  });
+
+  it("hidden with no not-found before it: a not-found starts the 10 minutes", () => {
+    const hidden = nextPostState(LIVE, "not_visible", T0);
+    const missing = nextPostState(hidden, "not_found", at(POST_RECHECK_MS));
+    expect(missing).toEqual({ postCheckedAt: at(POST_RECHECK_MS), postMissingAt: at(POST_RECHECK_MS), postHiddenAt: null, postRemovedAt: null });
   });
 
   it("hidden and found again: live", () => {

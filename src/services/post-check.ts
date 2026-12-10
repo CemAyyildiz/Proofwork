@@ -209,8 +209,8 @@ type DueRow = PostAnswerRow & Pick<Submission, "shortId" | "postId" | "workUrl">
 
 /**
  * The rows due for a look-up at `now`, least recently checked first, at most
- * one sweep's worth. Removed rows never are; hidden rows are, at least
- * hourly. In-flight rows of a campaign whose payout lease is live wait for
+ * one sweep's worth. Removed rows never are; a hidden row keeps the cadence
+ * of a live one. In-flight rows of a campaign whose payout lease is live wait for
  * the next run: an approval run may be appending their milestones.
  */
 async function duePosts(conn: Db, now: Date): Promise<DueRow[]> {
@@ -241,12 +241,15 @@ async function duePosts(conn: Db, now: Date): Promise<DueRow[]> {
         isNull(submissions.postRemovedAt),
         or(notInArray(submissions.status, [...IN_FLIGHT]), isNull(campaigns.payoutLockUntil), lte(campaigns.payoutLockUntil, now)),
         or(
-          // In flight on a campaign still open: at least hourly.
-          and(inArray(submissions.status, [...IN_FLIGHT]), isNull(campaigns.closedAt), isNull(submissions.postMissingAt), checkedBefore(ago(SWEEP_IN_FLIGHT_AFTER_MS))),
-          // Not found once: every run, so the second answer comes 10 to 25 minutes later.
-          isNotNull(submissions.postMissingAt),
-          // Hidden (protected or suspended author): at least hourly, whatever the row's status, until X answers otherwise.
-          and(isNotNull(submissions.postHiddenAt), checkedBefore(ago(SWEEP_IN_FLIGHT_AFTER_MS))),
+          // In flight on a campaign still open, hidden ones included: at least hourly.
+          and(
+            inArray(submissions.status, [...IN_FLIGHT]),
+            isNull(campaigns.closedAt),
+            or(isNull(submissions.postMissingAt), isNotNull(submissions.postHiddenAt)),
+            checkedBefore(ago(SWEEP_IN_FLIGHT_AFTER_MS)),
+          ),
+          // Not found once and not hidden since: every run, so the second answer comes 10 to 25 minutes later.
+          and(isNotNull(submissions.postMissingAt), isNull(submissions.postHiddenAt)),
           // Shown publicly with a decision: daily for 30 days after the latest one, weekly after that.
           and(decided(ago(SWEEP_RECENT_DECISION_MS)), checkedBefore(ago(SWEEP_RECENT_AFTER_MS))),
           and(decided(), checkedBefore(ago(SWEEP_OLD_AFTER_MS))),

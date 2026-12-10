@@ -9,17 +9,23 @@ import { requireOps } from "./access";
 import { revokeSessionsIn } from "./sessions";
 
 /**
- * Ops blocking a wallet. A blocked wallet can still sign in and read; every
- * service that acts for a wallet refuses it through `assertNotBlocked`:
- * submitting, connecting X, requesting funder access, appealing, reviewing
- * (sealed rounds included), creating, deploying and funding a campaign,
- * approving payouts, returning a remainder, and ops work (role changes,
- * funder-request decisions, blocks). A funder-request approval and a role
- * grant refuse a blocked target wallet too, and an approval refuses a pick
- * whose contributor is blocked. Its past decisions and payouts stay as they
- * are, and its roles are left to the access tools. Every block and unblock
- * writes an access-log entry in the same transaction, and a block also ends
- * the wallet's sessions there.
+ * Ops blocking a wallet. A blocked wallet can still sign in and read. A block
+ * stops new actions, through `assertNotBlocked`: submitting, connecting X,
+ * requesting funder access, appealing, deciding (sealed rounds included),
+ * creating a campaign, building a new deploy, fund or remainder-return
+ * transaction, sending a deploy or remainder return still unsent, approving
+ * a pick that needs a new milestone, and ops work (role changes,
+ * funder-request decisions, blocks). A role grant and a funder-request
+ * approval refuse a blocked target wallet too, and an approval refuses a new
+ * pick whose contributor is blocked.
+ *
+ * It never stops what is already on chain or owed: a transaction already sent
+ * is still reconciled, a resumed approval still finishes its milestones, and
+ * confirming a fund, closing a campaign and releasing approved milestones are
+ * not checked, so escrowed money is never stranded. Its past decisions and
+ * payouts stay as they are, and its roles are left to the access tools. Every
+ * block and unblock writes an access-log entry in the same transaction, and a
+ * block also ends the wallet's sessions there.
  *
  * `services/access.ts` calls `assertNotBlocked` and runs in scripts too, so
  * this module does not import "server-only" and every function takes its
@@ -57,9 +63,14 @@ export async function blockState(pubkey: string, conn: Db): Promise<BlockState |
   return row?.blockedAt ? { blockedAt: row.blockedAt, reason: row.reason ?? "" } : null;
 }
 
+/** The refusal of a blocked wallet's own action. */
+export function walletBlocked(): AppError {
+  return new AppError("FORBIDDEN", "this wallet is blocked", { reason: "blocked" });
+}
+
 /** Refuses (FORBIDDEN, `details.reason` "blocked") a blocked wallet. The one check every refused action goes through. */
 export async function assertNotBlocked(pubkey: string, conn: Db): Promise<void> {
-  if (await blockState(pubkey, conn)) throw new AppError("FORBIDDEN", "this wallet is blocked", { reason: "blocked" });
+  if (await blockState(pubkey, conn)) throw walletBlocked();
 }
 
 /** The refusal of an approval pick whose contributor is blocked, naming the submission. */

@@ -5,12 +5,14 @@
  *   live ──not found──▶ missing ──found──▶ live
  *     │                    └──not found ≥ POST_RECHECK_MS later──▶ removed (final)
  *     └──not visible──▶ hidden ──found──▶ live
- *                          └──not found──▶ missing (the 10 minutes start again)
+ *                          └──not found──▶ missing, or removed when the first not-found is ≥ POST_RECHECK_MS old
  *
  * "Not visible" is X refusing to show the post because its author is
- * protected or suspended. It is not a deletion: from any state but removed it
- * leads to hidden, and only not-found answers lead to removed. An X error is
- * not an answer and never reaches this function.
+ * protected (or, where X answers the same, suspended). It is not a deletion:
+ * from any state but removed it leads to hidden, and only not-found answers
+ * lead to removed. It keeps the time of a first not-found, so X alternating
+ * between the two answers still completes a deletion. An X error is not an
+ * answer and never reaches this function.
  */
 
 /** What reviewers and funders read, and the refusal says, while X answers that the post's author is protected or suspended. */
@@ -45,8 +47,8 @@ export function postStateOf(row: PostColumns): PostState {
 export function nextPostState(row: PostColumns, answer: PostAnswer, now: Date): PostColumns {
   if (row.postRemovedAt !== null) return row;
   if (answer === "found") return { postCheckedAt: now, postMissingAt: null, postHiddenAt: null, postRemovedAt: null };
-  // Hidden since the first such answer; a not-found before it no longer counts toward a removal.
-  if (answer === "not_visible") return { postCheckedAt: now, postMissingAt: null, postHiddenAt: row.postHiddenAt ?? now, postRemovedAt: null };
+  // Hidden since the first such answer; a not-found before it still counts toward a removal.
+  if (answer === "not_visible") return { postCheckedAt: now, postMissingAt: row.postMissingAt, postHiddenAt: row.postHiddenAt ?? now, postRemovedAt: null };
   if (row.postMissingAt === null) return { postCheckedAt: now, postMissingAt: now, postHiddenAt: null, postRemovedAt: null };
   if (now.getTime() - row.postMissingAt.getTime() >= POST_RECHECK_MS) {
     return { postCheckedAt: now, postMissingAt: row.postMissingAt, postHiddenAt: null, postRemovedAt: now };

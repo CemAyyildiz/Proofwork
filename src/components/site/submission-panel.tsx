@@ -12,6 +12,7 @@ import { WalletOnboarding } from "@/components/wallet-onboarding";
 import { XConnectStep } from "@/components/x-connect";
 import { publicEnv } from "@/config/public-env";
 import type { Decision } from "@/db/schema";
+import { POST_HIDDEN } from "@/domain/post-state";
 import { ordinal } from "@/domain/prizes";
 import { SIGNALS } from "@/domain/rubric";
 import { formatDateShort, formatUsdc, shortKey, truncateMiddle } from "@/lib/format";
@@ -231,6 +232,11 @@ export function Timeline({
             </a>
           )}
           <span className="block">{formatDateShort(s.submittedAt)}</span>
+          {s.postHiddenAt && !s.postRemovedAt ? (
+            <span role="status" className="mt-2 block text-white/75">
+              {POST_HIDDEN}. Its review and payout wait until X shows it again.
+            </span>
+          ) : null}
         </StepNote>
       </StepRow>
 

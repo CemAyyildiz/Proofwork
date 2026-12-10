@@ -30,9 +30,10 @@ import { POSTS_PER_LOOKUP, type PostAuthor, type XPort } from "./port";
  *   - the reply always carries the post's `text`, and the expansion adds the
  *     author's handle and name under `includes`: none of it is parsed
  *   - a missing or deleted post is a problem of type `.../resource-not-found`
- *     and one whose author is protected or suspended
- *     `.../not-authorized-for-resource`, in `errors` on a 200 or as the body
- *     of a 4xx; the second is answered as hidden, never as not found
+ *     and one whose author is protected `.../not-authorized-for-resource`
+ *     (a suspended author's post too, where X answers the same), in `errors`
+ *     on a 200 or as the body of a 4xx; the second is answered as hidden,
+ *     never as not found
  *   - 429 carries `x-rate-limit-reset`, a Unix timestamp
  * Not exercised against X yet: the first live call must confirm this shape.
  *
@@ -81,7 +82,7 @@ const postSchema = z.object({ data: z.object({ author_id: xUserIdSchema, edit_hi
 
 /** X saying the post is not there: missing or deleted. Older replies name the twitter.com host. */
 const NOT_FOUND = /^https:\/\/api\.(?:x|twitter)\.com\/2\/problems\/resource-not-found$/;
-/** X saying the post is there but not for the app to read: its author is protected or suspended. Not a deletion. */
+/** X saying the post is there but not for the app to read: its author is protected (or suspended, where X answers the same). Not a deletion. */
 const NOT_AUTHORIZED = /^https:\/\/api\.(?:x|twitter)\.com\/2\/problems\/not-authorized-for-resource$/;
 
 /** What a problem type answers about a post, or undefined when it is not an answer. A not-authorized problem wins, so a mixed answer is never a deletion. */

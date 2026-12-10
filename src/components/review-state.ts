@@ -284,26 +284,30 @@ export function commitResult(res: CommitResponse, item: ReviewItem, reasonCode: 
   return { kind: "error", message: message ?? `The decision was refused (${res.status}).` };
 }
 
-/** The map without `id`; the same map when it has none. */
-export function without<V>(map: ReadonlyMap<string, V>, id: string): ReadonlyMap<string, V> {
-  if (!map.has(id)) return map;
-  const next = new Map(map);
-  next.delete(id);
-  return next;
+/**
+ * The post badge a failed decision in this session left on an item: `missing`
+ * (X did not find the post) or `hidden` (its author is protected or
+ * suspended), since when (ISO), or `none` when the failure was anything else.
+ */
+export type PostBadge = { kind: "missing" | "hidden"; since: string } | { kind: "none" };
+
+/** The badge after a failed decision at `now` (ISO): the earlier time when the badge is unchanged. */
+export function postBadgeAfter(result: Extract<CommitResult, { kind: "error" }>, before: PostBadge | undefined, now: string): PostBadge {
+  const kind = result.postHidden ? "hidden" : result.postMissing ? "missing" : "none";
+  if (kind === "none") return { kind };
+  return before?.kind === kind ? before : { kind, since: now };
 }
 
 /**
- * The item with the post badge a refused PASS showed in this session, since
- * when (ISO): `hidden` (author protected or suspended) or `missing` (not found).
- * The session's answer is newer than the server's list, so it replaces the
- * other badge. The same item when this session saw neither.
+ * The item with the badge this session's latest failed decision left, which
+ * is newer than the server's list: it replaces the other badge, and `none`
+ * clears both. The same item when this session left none.
  */
-export function withPostBadges(item: ReviewItem, missing: ReadonlyMap<string, string>, hidden: ReadonlyMap<string, string>): ReviewItem {
-  const hiddenSince = hidden.get(item.submissionId);
-  if (hiddenSince !== undefined) return { ...item, postMissingSince: null, postHiddenSince: item.postHiddenSince ?? hiddenSince };
-  const missingSince = missing.get(item.submissionId);
-  if (missingSince !== undefined) return { ...item, postHiddenSince: null, postMissingSince: item.postMissingSince ?? missingSince };
-  return item;
+export function withPostBadge(item: ReviewItem, badge: PostBadge | undefined): ReviewItem {
+  if (badge === undefined) return item;
+  if (badge.kind === "none") return { ...item, postMissingSince: null, postHiddenSince: null };
+  if (badge.kind === "hidden") return { ...item, postMissingSince: null, postHiddenSince: item.postHiddenSince ?? badge.since };
+  return { ...item, postHiddenSince: null, postMissingSince: item.postMissingSince ?? badge.since };
 }
 
 /**

@@ -334,7 +334,6 @@ export async function prepareDeploy(
   gate: { limits: FunderLimits; account: FunderAccountReader },
   conn: Db = db,
 ): Promise<PreparedOp> {
-  await assertNotBlocked(actor.pubkey, conn);
   const c = await campaignOwnedBy(campaignId, actor.pubkey, conn);
   if (c.escrowContractId) throw AppError.conflict("escrow already deployed");
   return prepareOp(
@@ -343,6 +342,8 @@ export async function prepareDeploy(
       kind: "deploy",
       keyParts: ["deploy", campaignId],
       build: async () => {
+        // Here, after a deploy already sent was reconciled: a block stops a new transaction, never that.
+        await assertNotBlocked(actor.pubkey, conn);
         assertBeforeDeadline(c);
         // This campaign is not deployed yet, so it is added to what the funder's other campaigns use.
         await assertWithinLimits(actor.pubkey, c.budget, gate.limits, conn);
@@ -377,11 +378,12 @@ export async function confirmDeploy(
   limits: FunderLimits,
   conn: Db = db,
 ): Promise<{ txHash: string; contractId: string }> {
-  await assertNotBlocked(actor.pubkey, conn);
   const c = await campaignOwnedBy(input.campaignId, actor.pubkey, conn);
   // Deploys prepared for several drafts while under the caps must not all go out, so the caps are
   // checked again while this one is still unsent. An op past `intent` gets `submitOp`'s own answer.
   const op = await findOp(input.opId, input.campaignId, conn);
+  // A blocked funder sends nothing new; a deploy already sent is still read back.
+  if (op.status === "intent") await assertNotBlocked(actor.pubkey, conn);
   if (op.status === "intent" && !c.escrowContractId) {
     assertBeforeDeadline(c);
     await assertWithinLimits(actor.pubkey, c.budget, limits, conn);
@@ -421,7 +423,6 @@ export async function prepareFund(
   account: FunderAccountReader,
   conn: Db = db,
 ): Promise<PreparedOp> {
-  await assertNotBlocked(actor.pubkey, conn);
   const c = await campaignOwnedBy(campaignId, actor.pubkey, conn);
   if (!c.escrowContractId) throw AppError.conflict("deploy the escrow first");
   if (c.fundedAt) throw AppError.conflict("campaign already funded");
@@ -433,6 +434,8 @@ export async function prepareFund(
       kind: "fund",
       keyParts: ["fund", campaignId],
       build: async () => {
+        // Here, after a fund already sent was reconciled: a block stops a new transaction, never that.
+        await assertNotBlocked(actor.pubkey, conn);
         assertBeforeDeadline(c);
         await assertEscrowMatches(escrow, contractId, c);
         await assertReady(actor.pubkey, c.budget, "fund", account);

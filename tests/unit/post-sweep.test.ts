@@ -449,8 +449,8 @@ describe("sweepPosts: a protected or suspended author", () => {
 
     expect(await sweepPosts(reader, conn, T0)).toEqual({ checked: 2, live: 0, missing: 0, hidden: 2, removed: 0, failed: 0 });
     expect(await row("sub_1")).toMatchObject({ postCheckedAt: T0, postHiddenAt: T0, postMissingAt: null, postRemovedAt: null, status: "decided", withdrawnAt: null });
-    // A not-found before the hidden answer no longer counts toward a removal.
-    expect(await row("sub_2")).toMatchObject({ postCheckedAt: T0, postHiddenAt: T0, postMissingAt: null, postRemovedAt: null, status: "appealed", withdrawnAt: null });
+    // The not-found before the hidden answer is kept, and nothing is removed while X answers not-authorized.
+    expect(await row("sub_2")).toMatchObject({ postCheckedAt: T0, postHiddenAt: T0, postMissingAt: at(-POST_RECHECK_MS), postRemovedAt: null, status: "appealed", withdrawnAt: null });
 
     // Days of hourly runs: still hidden since the first answer, nothing removed.
     for (const hours of [1, 3, 24, 72]) {
@@ -472,13 +472,36 @@ describe("sweepPosts: a protected or suspended author", () => {
     expect(await row("sub_1")).toMatchObject({ postRemovedAt: at(POST_RECHECK_MS), status: "rejected" });
   });
 
-  it("a hidden row stays due hourly whatever its status; checked within the hour it waits", async () => {
-    // A rejected row with no decision is otherwise never due.
-    await sub(1, { status: "rejected", hidden: at(-DAY), checked: at(-61 * MIN) });
-    await sub(2, { status: "rejected", hidden: at(-DAY), checked: at(-59 * MIN) });
+  it("X alternating not-found and not-authorized still completes a deletion", async () => {
+    await sub(1, { status: "decided", onX: false });
+    await sweepPosts(reader, conn, T0);
+    x.addPost(postOf(1), "111");
+    x.hidePost(postOf(1));
+    await sweepPosts(reader, conn, at(5 * MIN));
+    expect(await row("sub_1")).toMatchObject({ postMissingAt: T0, postHiddenAt: at(5 * MIN), postRemovedAt: null });
+    x.showPost(postOf(1));
+    x.removePost(postOf(1));
+    await sweepPosts(reader, conn, at(2 * 60 * MIN));
+    expect(await row("sub_1")).toMatchObject({ postRemovedAt: at(2 * 60 * MIN), status: "rejected" });
+  });
+
+  it("an in-flight hidden row on an open campaign is due hourly, even with an earlier not-found; checked within the hour it waits", async () => {
+    await sub(1, { hidden: at(-DAY), missing: at(-DAY), checked: at(-61 * MIN) });
+    await sub(2, { hidden: at(-DAY), missing: at(-DAY), checked: at(-59 * MIN) });
     x.hidePost(postOf(1));
     await sweepPosts(reader, conn, T0);
     expect(asked()).toEqual([postOf(1)]);
     expect(await row("sub_1")).toMatchObject({ postCheckedAt: T0, postHiddenAt: at(-DAY), postRemovedAt: null });
+  });
+
+  it("a hidden row that is not in flight on an open campaign keeps the normal cadence, not hourly", async () => {
+    // A rejected row with no decision is never due; a decided one on a closed campaign daily for 30 days after the decision.
+    await sub(1, { status: "rejected", hidden: at(-DAY), missing: at(-DAY), checked: at(-2 * 60 * MIN) });
+    const recent = await sub(2, { status: "paid", campaign: "cmp_closed", hidden: at(-DAY), checked: at(-2 * 60 * MIN) });
+    await decide(recent, at(-DAY));
+    const due = await sub(3, { status: "paid", campaign: "cmp_closed", hidden: at(-DAY), checked: at(-DAY - MIN) });
+    await decide(due, at(-DAY));
+    await sweepPosts(reader, conn, T0);
+    expect(asked()).toEqual([postOf(3)]);
   });
 });

@@ -9,7 +9,7 @@ import type { EscrowMilestone, EscrowPort } from "@/escrow/port";
 import { AppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
-import { assertNotBlocked, blockedContributor, blockState } from "./moderation";
+import { blockedContributor, blockState, walletBlocked } from "./moderation";
 import { approveKeyParts, deliverKeyParts } from "./op-keys";
 import { checkSubmissionPost, postDeleted, postRefusal } from "./post-check";
 import { xPostAuthorReader, type PostAuthorReader } from "./submission";
@@ -222,9 +222,10 @@ function heldPlaces(rows: readonly FunderSubmissionRow[], milestones: readonly E
  * each newly chosen post still exists; one missing or removed post refuses the
  * whole approval. A pick that already has a payout row or its milestone on
  * chain is a resumed run: it is not re-checked, because refusing it would leave
- * that milestone unreleasable and the campaign unclosable. A blocked funder
- * approves nothing, and a new pick whose contributor is blocked refuses the
- * whole approval the same way; a resumed pick is left as it is.
+ * that milestone unreleasable and the campaign unclosable. A new pick is also
+ * refused when the funder or its contributor is blocked. A refused new pick
+ * leaves every new pick out of the run: the resumed picks still finish, and
+ * the refusal is thrown after them.
  */
 async function approvePicks(
   campaignId: string,
@@ -234,7 +235,6 @@ async function approvePicks(
   conn: Db,
   postAuthor: PostAuthorReader,
 ): Promise<{ appended: number; txHash: string }> {
-  await assertNotBlocked(actor.pubkey, conn);
   await campaignForRewardAuthority(campaignId, actor.pubkey, conn);
   if (picks.length === 0) throw AppError.validation("no submissions selected");
   const unique = picks.map((p) => p.submissionId);
@@ -294,19 +294,24 @@ async function approvePicks(
 
     // X before any chain write: a post deleted since its PASS cannot win or be paid. An X error refuses with nothing changed.
     // A pick with a payout row or its milestone on chain is resumed as it is: refusing it would strand that milestone.
+    // A refused new pick, or a blocked funder with new picks, leaves the new picks out; the resumed ones finish first.
+    const isNew = (r: FunderSubmissionRow) => !r.payout && !milestoneOf(state.milestones, r.submission);
+    let refusal: AppError | null = chosen.some(isNew) && (await blockState(actor.pubkey, conn)) ? walletBlocked() : null;
     for (const r of chosen) {
-      if (r.payout || milestoneOf(state.milestones, r.submission)) continue;
-      if (await blockState(r.submission.contributorPubkey, conn)) throw blockedContributor(r.submission.shortId);
-      const refused = postRefusal(await checkSubmissionPost(r.submission.id, postAuthor, conn), r.submission.shortId);
-      if (refused) throw refused;
+      if (refusal) break;
+      if (!isNew(r)) continue;
+      refusal = (await blockState(r.submission.contributorPubkey, conn))
+        ? blockedContributor(r.submission.shortId)
+        : postRefusal(await checkSubmissionPost(r.submission.id, postAuthor, conn), r.submission.shortId);
     }
-    const missing = chosen.filter((r) => !milestoneOf(state.milestones, r.submission));
+    const run = refusal ? chosen.filter((r) => !isNew(r)) : chosen;
+    const missing = run.filter((r) => !milestoneOf(state.milestones, r.submission));
 
     if (winners) {
       // One place per submission and one submission per place, by the records and by the chain.
       const held = heldPlaces(rows, state.milestones);
       const shortIdOf = new Map(rows.map((r) => [r.submission.id, r.submission.shortId]));
-      for (const r of chosen) {
+      for (const r of run) {
         const place = placeOfPick.get(r.submission.id) ?? null;
         const own = milestoneOf(state.milestones, r.submission);
         const ownPlace = r.payout ? r.payout.place : own ? (placeOf(own)?.place ?? null) : undefined;
@@ -365,7 +370,7 @@ async function approvePicks(
     await renew();
     const after = await escrow.getEscrow(contractId);
     const plan: Array<{ row: FunderSubmissionRow; milestone: EscrowMilestone; payoutId: string }> = [];
-    for (const r of chosen) {
+    for (const r of run) {
       const m = milestoneOf(after.milestones, r.submission);
       if (!m) throw new AppError("ESCROW", `milestone for ${r.submission.shortId} not visible on chain`);
       const [p] = await conn
@@ -444,7 +449,9 @@ async function approvePicks(
     }
     const first = failures[0];
     if (first) throw first.error;
-    log.info("payouts approved", { campaignId, count: chosen.length, appended: missing.length, appendTx: txHash });
+    log.info("payouts approved", { campaignId, count: run.length, appended: missing.length, appendTx: txHash });
+    // The resumed picks are finished; the new ones were left out for this.
+    if (refusal) throw refusal;
     return { appended: missing.length, txHash };
   });
 }

@@ -9,14 +9,14 @@ import {
   emptyDraft,
   keyAction,
   nextAfter,
+  postBadgeAfter,
   queueCounts,
   ReviewClock,
   shortcutAllowed,
   signalForKey,
   stepFrom,
-  withPostBadges,
+  withPostBadge,
   withSignal,
-  without,
   type Draft,
   type KeyInput,
   type Receipt,
@@ -290,22 +290,22 @@ describe("review clock", () => {
   });
 });
 
-describe("withPostBadges", () => {
+describe("post badges", () => {
   const T = "2026-12-10T10:00:00.000Z";
-  const none = new Map<string, string>();
+  const error = (more: { postMissing?: true; postHidden?: true } = {}) => ({ kind: "error" as const, message: "m", ...more });
 
-  it("adds the badge this session saw, keeps the server's time, and swaps out the other badge", () => {
-    expect(withPostBadges(item("a"), none, none)).toEqual(item("a"));
-    expect(withPostBadges(item("a"), new Map([["a", T]]), none)).toMatchObject({ postMissingSince: T, postHiddenSince: null });
-    expect(withPostBadges({ ...item("a"), postMissingSince: T }, none, new Map([["a", "later"]]))).toMatchObject({ postMissingSince: null, postHiddenSince: "later" });
-    expect(withPostBadges({ ...item("a"), postHiddenSince: T }, none, new Map([["a", "later"]]))).toMatchObject({ postHiddenSince: T });
-    expect(withPostBadges({ ...item("a"), postHiddenSince: T }, new Map([["a", "later"]]), none)).toMatchObject({ postMissingSince: "later", postHiddenSince: null });
-    expect(withPostBadges(item("b"), new Map([["a", T]]), new Map([["a", T]]))).toEqual(item("b"));
+  it("postBadgeAfter: missing or hidden since now, the earlier time when unchanged, none for any other failure", () => {
+    expect(postBadgeAfter(error({ postMissing: true }), undefined, T)).toEqual({ kind: "missing", since: T });
+    expect(postBadgeAfter(error({ postMissing: true }), { kind: "missing", since: "earlier" }, T)).toEqual({ kind: "missing", since: "earlier" });
+    expect(postBadgeAfter(error({ postHidden: true }), { kind: "missing", since: "earlier" }, T)).toEqual({ kind: "hidden", since: T });
+    expect(postBadgeAfter(error(), { kind: "hidden", since: "earlier" }, T)).toEqual({ kind: "none" });
   });
 
-  it("without: drops one key, and returns the same map when it is absent", () => {
-    const m = new Map([["a", T]]);
-    expect(without(m, "b")).toBe(m);
-    expect([...without(m, "a")]).toEqual([]);
+  it("withPostBadge: the session's badge replaces the other one, and none clears both, the server's included", () => {
+    expect(withPostBadge(item("a"), undefined)).toEqual(item("a"));
+    expect(withPostBadge(item("a"), { kind: "missing", since: T })).toMatchObject({ postMissingSince: T, postHiddenSince: null });
+    expect(withPostBadge({ ...item("a"), postMissingSince: T }, { kind: "hidden", since: "later" })).toMatchObject({ postMissingSince: null, postHiddenSince: "later" });
+    expect(withPostBadge({ ...item("a"), postHiddenSince: T }, { kind: "hidden", since: "later" })).toMatchObject({ postHiddenSince: T });
+    expect(withPostBadge({ ...item("a"), postHiddenSince: T, postMissingSince: T }, { kind: "none" })).toMatchObject({ postMissingSince: null, postHiddenSince: null });
   });
 });

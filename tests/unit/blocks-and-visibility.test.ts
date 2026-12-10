@@ -7,6 +7,7 @@ import type { Db } from "@/db/client";
 import { accounts, campaigns, decisions, escrowOps, payouts, submissions } from "@/db/schema";
 import { FakeEscrow } from "@/escrow/fake";
 import { confirmDeploy, confirmFund, createCampaign, createCampaignSchema, prepareDeploy, prepareFund } from "@/services/campaign";
+import { STALE_SUBMITTED_MS } from "@/services/escrow-ops";
 import { approveForPayout, approveWinners, confirmClose, prepareClose } from "@/services/payout";
 import { confirmRemainderReturn, prepareRemainderReturn } from "@/services/remainder-op";
 import type { PostAuthorReader } from "@/services/submission";
@@ -156,7 +157,115 @@ describe("a blocked funder", () => {
   });
 });
 
+/** The op's `submitted` row looks abandoned, so the next prepare asks the chain about it. */
+const stale = (opId: string) => conn.update(escrowOps).set({ updatedAt: new Date(Date.now() - STALE_SUBMITTED_MS - 1_000) }).where(eq(escrowOps.id, opId));
+
+/** Approves `ids` until the milestones landed, then the run dies before any payout row: the next approval resumes them. */
+async function halfApproved(ids: string[]): Promise<void> {
+  const read = escrow.getEscrow.bind(escrow);
+  let reads = 0;
+  // Reads: initial, append verify, then the post-append re-read, which dies here.
+  const spy = vi.spyOn(escrow, "getEscrow").mockImplementation(async (id) => {
+    reads += 1;
+    if (reads === 3) throw new Error("rpc down");
+    return read(id);
+  });
+  await expect(approveForPayout(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn, livePost)).rejects.toThrow("rpc down");
+  spy.mockRestore();
+}
+
+describe("a block never stops what is already on chain", () => {
+  /** Sent and landed, but the answer was lost: the op is back to `submitted` and the campaign never recorded it. */
+  const lostAnswer = (opId: string, campaignReset: Partial<typeof campaigns.$inferInsert>) =>
+    Promise.all([
+      conn.update(escrowOps).set({ status: "submitted" }).where(eq(escrowOps.id, opId)),
+      conn.update(campaigns).set(campaignReset).where(eq(campaigns.id, CAMPAIGN)),
+    ]);
+  /** Whatever the call answers, it is not the block's refusal. */
+  const notBlocked = (p: Promise<unknown>) => p.then(
+    () => undefined,
+    (e: unknown) => expect(e).not.toMatchObject({ code: "FORBIDDEN" }),
+  );
+
+  it("a deploy sent before the block is still confirmed and reconciled", async () => {
+    const d = await prepareDeploy(CAMPAIGN, funder, escrow, openGate(), conn);
+    const input = { campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr };
+    await confirmDeploy(input, funder, escrow, LIMITS, conn);
+    await lostAnswer(d.opId, { escrowContractId: null });
+    await block(FUNDER);
+    await notBlocked(confirmDeploy(input, funder, escrow, LIMITS, conn));
+    await lostAnswer(d.opId, { escrowContractId: null });
+    await stale(d.opId);
+    await expect(prepareDeploy(CAMPAIGN, funder, escrow, openGate(), conn)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("deploy already confirmed") });
+    expect((await campaign())?.escrowContractId).not.toBeNull();
+  });
+
+  it("a fund sent before the block is still reconciled, and the campaign reads funded", async () => {
+    await deployed();
+    const f = await prepareFund(CAMPAIGN, funder, escrow, openGate().account, conn);
+    await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, funder, escrow, conn);
+    await lostAnswer(f.opId, { fundedAt: null });
+    await block(FUNDER);
+    await stale(f.opId);
+    await expect(prepareFund(CAMPAIGN, funder, escrow, openGate().account, conn)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("fund already confirmed") });
+    expect((await campaign())?.fundedAt).not.toBeNull();
+  });
+
+  it("a remainder return sent before the block is still confirmed and reconciled", async () => {
+    await funded();
+    const c = await prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn);
+    await confirmClose({ campaignId: CAMPAIGN, opId: c.opId, signedXdr: c.unsignedXdr }, { pubkey: FUNDER }, escrow, conn);
+    const landed = async (txHash: string) => escrow.landed.has(txHash);
+    const op = await prepareRemainderReturn(CAMPAIGN, { pubkey: RESOLVER }, escrow, conn, landed);
+    const input = { campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr };
+    await confirmRemainderReturn(input, { pubkey: RESOLVER }, escrow, conn, landed);
+    await lostAnswer(op.opId, { remainderTxHash: null });
+    await block(RESOLVER);
+    await notBlocked(confirmRemainderReturn(input, { pubkey: RESOLVER }, escrow, conn, landed));
+    await lostAnswer(op.opId, { remainderTxHash: null });
+    await stale(op.opId);
+    await notBlocked(prepareRemainderReturn(CAMPAIGN, { pubkey: RESOLVER }, escrow, conn, landed));
+    expect((await campaign())?.remainderTxHash).not.toBeNull();
+  });
+
+  it("a blocked funder's half-finished approval still finishes its milestones", async () => {
+    await funded();
+    const id = await pass(1);
+    await halfApproved([id]);
+    await block(FUNDER);
+    const res = await approveForPayout(CAMPAIGN, [id], { pubkey: FUNDER }, escrow, conn, livePost);
+    expect(res.appended).toBe(0);
+    expect((await conn.select().from(payouts))[0]).toMatchObject({ submissionId: id, status: "approved" });
+  });
+
+  it("a blocked funder with a resumed and a new pick: the resumed one finishes, then the new one is refused", async () => {
+    const contractId = await funded();
+    const resumed = await pass(1);
+    await halfApproved([resumed]);
+    const fresh = await pass(2);
+    await block(FUNDER);
+    await expect(approveForPayout(CAMPAIGN, [resumed, fresh], { pubkey: FUNDER }, escrow, conn, livePost)).rejects.toMatchObject(BLOCKED);
+    expect((await conn.select().from(payouts)).map((p) => [p.submissionId, p.status])).toEqual([[resumed, "approved"]]);
+    expect((await escrow.getEscrow(contractId)).milestones).toHaveLength(2);
+  });
+});
+
 describe("a blocked contributor's pick", () => {
+  it("leaves a resumed pick to finish, then refuses the new one with the same message", async () => {
+    const contractId = await funded();
+    const resumed = await pass(1);
+    await halfApproved([resumed]);
+    const BAD = Keypair.random().publicKey();
+    const bad = await pass(2, BAD);
+    await block(BAD);
+    await expect(approveForPayout(CAMPAIGN, [resumed, bad], { pubkey: FUNDER }, escrow, conn, livePost)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "s2: this contributor's wallet is blocked",
+    });
+    expect((await conn.select().from(payouts)).map((p) => [p.submissionId, p.status])).toEqual([[resumed, "approved"]]);
+    expect((await escrow.getEscrow(contractId)).milestones).toHaveLength(2);
+  });
+
   it("refuses the approval naming the submission, before any chain write; the others go through once it is left out", async () => {
     const contractId = await funded();
     const ok = await pass(1);

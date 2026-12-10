@@ -15,13 +15,14 @@ import {
   commitState,
   draftFor,
   nextAfter,
+  postBadgeAfter,
   queueCounts,
   ReviewClock,
   stepFrom,
-  withPostBadges,
+  withPostBadge,
   withSignal,
-  without,
   type Draft,
+  type PostBadge,
   type Receipt,
   type ReviewItem,
 } from "./review-state";
@@ -46,10 +47,8 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
   const [notice, setNotice] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<{ id: string; message: string } | null>(null);
-  // Items X did not find at their last PASS, since when (ISO): the card shows the missing badge.
-  const [missing, setMissing] = useState<ReadonlyMap<string, string>>(new Map());
-  // Items X answered as not visible (protected or suspended author) at their last PASS, since when (ISO).
-  const [hidden, setHidden] = useState<ReadonlyMap<string, string>>(new Map());
+  // The post badge each item's latest failed decision left: missing, hidden, or none when it failed for another reason.
+  const [badges, setBadges] = useState<ReadonlyMap<string, PostBadge>>(new Map());
   // Items whose last attempt got no response: it may have been recorded.
   const [uncertain, setUncertain] = useState<ReadonlySet<string>>(new Set());
   const clocks = useRef(new Map<string, ReviewClock>());
@@ -154,15 +153,7 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
       setNotice(result.notice);
     } else {
       setError({ id, message: result.message });
-      // The latest answer wins: a post found missing is no longer shown as hidden, and the other way round.
-      if (result.postMissing) {
-        setMissing((m) => (m.has(id) ? m : new Map(m).set(id, new Date().toISOString())));
-        setHidden((m) => without(m, id));
-      }
-      if (result.postHidden) {
-        setHidden((m) => (m.has(id) ? m : new Map(m).set(id, new Date().toISOString())));
-        setMissing((m) => without(m, id));
-      }
+      setBadges((m) => new Map(m).set(id, postBadgeAfter(result, m.get(id), new Date().toISOString())));
     }
     setBusyId(null);
   }
@@ -212,7 +203,7 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
           <div ref={focusTarget} tabIndex={-1} aria-label={`Submission ${current.shortId}`} className="outline-none">
             <ReviewCard
               key={current.submissionId}
-              item={withPostBadges(current, missing, hidden)}
+              item={withPostBadge(current, badges.get(current.submissionId))}
               draft={draftFor(drafts, current.submissionId)}
               now={now}
               busy={busyId === current.submissionId}

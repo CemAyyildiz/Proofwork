@@ -234,7 +234,9 @@ describe("a protected or suspended author", () => {
     for (let i = 0; i < 3; i++) await expect(pass()).rejects.toMatchObject({ code: "CONFLICT", message: HIDDEN_MESSAGE });
     const s = await sub();
     expect(s?.postHiddenAt).toBeInstanceOf(Date);
-    expect(s).toMatchObject({ status: "pending", postMissingAt: null, postRemovedAt: null, withdrawnAt: null });
+    // The earlier not-found is kept for a later deletion, but a hidden answer never completes one.
+    expect(s?.postMissingAt).toBeInstanceOf(Date);
+    expect(s).toMatchObject({ status: "pending", postRemovedAt: null, withdrawnAt: null });
     expect(ledger.signed).toEqual([]);
     expect(await conn.select().from(decisionIntents)).toEqual([]);
   });
@@ -250,6 +252,22 @@ describe("a protected or suspended author", () => {
     x.showPost(POST);
     expect((await pass()).outcome).toBe("PASS");
     expect(await sub()).toMatchObject({ status: "decided", postHiddenAt: null });
+  });
+
+  it("the contributor is told why review and payout wait, and the link stays", async () => {
+    const render = async () => {
+      const c = await publicCampaign("camp-1", conn);
+      const mine = await mySubmission("cmp_1", CONTRIBUTOR.pubkey, conn);
+      if (!c) throw new Error("campaign missing");
+      return renderToStaticMarkup(
+        createElement(SubmissionPanel, { c, stage: "open", signedIn: true, pubkey: CONTRIBUTOR.pubkey, mine, xConnected: true, xAvailable: true, xNote: null }),
+      );
+    };
+    expect(await render()).not.toContain(HIDDEN_MESSAGE);
+    await conn.update(submissions).set({ postHiddenAt: new Date() }).where(eq(submissions.id, "sub_1"));
+    const html = await render();
+    expect(html).toContain(`${HIDDEN_MESSAGE}. Its review and payout wait until X shows it again.`);
+    expect(html).toContain(`status/${POST}`);
   });
 
   it("the queue keeps the item and flags it hidden, and the card says why", async () => {

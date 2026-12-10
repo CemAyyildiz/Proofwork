@@ -38,9 +38,8 @@ export interface PreparedRemainder {
 
 const KIND = "withdraw_remaining" as const;
 
-/** The campaign, for its dispute resolver only, and not while that wallet is blocked. Nothing is read from chain or built for anyone else. */
+/** The campaign, for its dispute resolver only. Nothing is read from chain or built for anyone else. */
 async function campaignForResolver(campaignId: string, actor: { pubkey: string }, conn: Db): Promise<Campaign & { escrowContractId: string }> {
-  await assertNotBlocked(actor.pubkey, conn);
   const c = (await conn.select().from(campaigns).where(eq(campaigns.id, campaignId)).limit(1))[0];
   if (!c) throw AppError.notFound("campaign");
   if (c.disputeResolverPubkey !== actor.pubkey) throw AppError.forbidden("not the dispute resolver of this campaign");
@@ -114,6 +113,8 @@ export async function prepareRemainderReturn(
       kind: KIND,
       keyParts: ["withdraw-remaining", campaignId],
       build: async () => {
+        // Here, after a return already sent was reconciled: a block stops a new transaction, never that.
+        await assertNotBlocked(actor.pubkey, conn);
         const target = await sweepTarget(c, actor, escrow, conn);
         plan.target = target;
         const u = await escrow.buildWithdrawRemaining(contractId, actor.pubkey, [{ address: target.funder, amount: target.amount }]);
@@ -138,6 +139,8 @@ export async function confirmRemainderReturn(
   const c = await campaignForResolver(input.campaignId, actor, conn);
   const op = await findOp(input.opId, input.campaignId, conn);
   if (op.kind !== KIND) throw AppError.validation(`operation is a ${op.kind}, not a remainder return`);
+  // A blocked resolver sends nothing new; a return already sent is still read back.
+  if (op.status === "intent") await assertNotBlocked(actor.pubkey, conn);
   // Again right before sending: a return recorded or a milestone opened since prepare stops it here.
   await sweepTarget(c, actor, escrow, conn);
   const res = await submitOp({ ...input, expectedKind: KIND, verify: emptied(escrow, c.escrowContractId, landed) }, escrow, conn);
