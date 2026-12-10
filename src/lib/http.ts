@@ -4,6 +4,7 @@ import { z } from "zod";
 import { isAllowedOrigin } from "@/config/env";
 import { AppError, httpStatus, isAppError, type ErrorCode } from "./errors";
 import { log } from "./logger";
+import { enforce, limiters } from "./ratelimit";
 
 /** `application/json`, with a charset parameter or without. */
 const JSON_CONTENT_TYPE = /^application\/json\s*(?:;\s*charset=[A-Za-z0-9._-]+\s*)?$/i;
@@ -20,11 +21,18 @@ const JSON_CONTENT_TYPE = /^application\/json\s*(?:;\s*charset=[A-Za-z0-9._-]+\s
  * `jsonRoute` calls it itself. The only routes without it are the ones no
  * browser calls: POST /api/cron/posts, which takes a bearer secret.
  */
-export function assertSameSiteWrite(req: Request): void {
+export async function assertSameSiteWrite(req: Request): Promise<void> {
   if (req.method === "GET" || req.method === "HEAD") return;
   const type = req.headers.get("content-type");
   const origin = req.headers.get("origin");
   if (type !== null && JSON_CONTENT_TYPE.test(type.trim()) && origin !== null && isAllowedOrigin(origin)) return;
+  // Refusals are logged at most at the login rate per address, so a flood cannot fill the logs.
+  // Past the limit, or with the limiter down, the answer is the same 403, unlogged.
+  try {
+    await enforce(limiters.authIp, `csrf:ip:${clientIp(req)}`);
+  } catch {
+    throw AppError.forbidden("cross-site request refused");
+  }
   log.warn("cross-site request refused", { method: req.method, path: new URL(req.url).pathname, origin: origin?.slice(0, 200) ?? null, contentType: type?.slice(0, 100) ?? null });
   throw AppError.forbidden("cross-site request refused");
 }
@@ -38,7 +46,7 @@ type Handler<I> = (input: I, req: Request) => Promise<Response | object>;
 export function jsonRoute<S extends z.ZodTypeAny>(schema: S, handler: Handler<z.infer<S>>): (req: Request) => Promise<Response> {
   return async (req) => {
     try {
-      assertSameSiteWrite(req);
+      await assertSameSiteWrite(req);
       let raw: unknown = {};
       if (req.method !== "GET") {
         const text = await req.text();
@@ -88,14 +96,14 @@ const CLIENT_DETAILS: Partial<Record<ErrorCode, readonly string[]>> = {
   FORBIDDEN: ["reason"],
 };
 
-const issueSchema = z.object({ path: z.array(z.union([z.string(), z.number()])), message: z.string() });
+const issueSchema = z.object({ path: z.array(z.unknown()), message: z.string() });
 
-/** A field path and its message, nothing else: a zod issue also carries what was received. */
+/** A field path and its message, nothing else: a zod issue also carries what was received. Path keys that are not indexes become strings. */
 function clientIssues(value: unknown): unknown {
   if (!Array.isArray(value)) return undefined;
   return value.flatMap((i) => {
     const parsed = issueSchema.safeParse(i);
-    return parsed.success ? [{ path: parsed.data.path, message: parsed.data.message }] : [];
+    return parsed.success ? [{ path: parsed.data.path.map((p) => (typeof p === "number" ? p : String(p))), message: parsed.data.message }] : [];
   });
 }
 

@@ -129,16 +129,9 @@ export async function revokeSessions(pubkey: string, conn: Db = db): Promise<voi
     .onConflictDoUpdate({ target: sessionRevocations.pubkey, set: { revokedBefore: now } });
 }
 
-/**
- * True when a token issued at `issuedAt` has been revoked by a later logout.
- * `toTheSecond` is for a token whose issue time was written in whole seconds:
- * the logout is then floored to its second too, so a sign-in in the same
- * second as a logout is not taken for one before it.
- */
-export async function isRevoked(pubkey: string, issuedAt: Date, conn: Db = db, toTheSecond = false): Promise<boolean> {
+/** True when a token issued at `issuedAt` has been revoked by a later logout. */
+export async function isRevoked(pubkey: string, issuedAt: Date, conn: Db = db): Promise<boolean> {
   const rows = await conn.select().from(sessionRevocations).where(eq(sessionRevocations.pubkey, pubkey)).limit(1);
   const r = rows[0];
-  if (r === undefined) return false;
-  const revokedBefore = toTheSecond ? Math.floor(r.revokedBefore.getTime() / 1000) * 1000 : r.revokedBefore.getTime();
-  return issuedAt.getTime() < revokedBefore;
+  return r !== undefined && issuedAt.getTime() < r.revokedBefore.getTime();
 }

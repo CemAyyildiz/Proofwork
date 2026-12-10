@@ -336,21 +336,27 @@ describe("logout and the next sign-in", () => {
     expect((await appeal()).status).toBe(401);
   });
 
-  it("reads a token with iat in seconds: valid, revoked by a logout a second later, kept within the logout's second", async () => {
+  it("reads a token without iatMs as before: valid until a logout, revoked by one in its own second too", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const kp = Keypair.random();
-    vi.setSystemTime(new Date("2026-12-10T12:00:05.900Z"));
-    const before = legacyToken(kp.publicKey(), Date.now() - 1000);
-    const sameSecond = legacyToken(kp.publicKey(), Date.now());
-    expect(decodeSession(sameSecond)?.pk).toBe(kp.publicKey());
-    world.jar.set(COOKIE, sameSecond);
+    vi.setSystemTime(new Date("2026-12-10T12:00:05.200Z"));
+    const legacy = legacyToken(kp.publicKey(), Date.now());
+    expect(decodeSession(legacy)?.pk).toBe(kp.publicKey());
+    world.jar.set(COOKIE, legacy);
     expect((await appeal()).status).toBe(404);
 
+    // A logout later in the same second: the strict compare of tokens issued before iatMs existed.
+    vi.setSystemTime(new Date("2026-12-10T12:00:05.900Z"));
     expect((await logoutRoute.POST(post(`https://${HOST}/api/auth/logout`, {}))).status).toBe(200);
-    world.jar.set(COOKIE, before);
+    world.jar.set(COOKIE, legacy);
     expect((await appeal()).status).toBe(401);
-    world.jar.set(COOKIE, sameSecond);
-    expect((await appeal()).status).toBe(404);
+  });
+
+  it("keeps iat and exp in seconds, so a build from before iatMs reads new tokens right", () => {
+    const now = Date.parse("2026-12-10T12:00:05.678Z");
+    const [body] = encodeSession(Keypair.random().publicKey(), now).split(".");
+    const payload = JSON.parse(Buffer.from(body ?? "", "base64url").toString("utf8")) as Record<string, unknown>;
+    expect(payload).toMatchObject({ iat: 1_796_904_005, iatMs: now, exp: 1_796_904_005 + 86_400 });
   });
 });
 

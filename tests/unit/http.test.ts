@@ -91,6 +91,20 @@ describe("cross-site write check", () => {
     vi.restoreAllMocks();
   });
 
+  it("logs refusals from one address at most 60 times in ten minutes, and refuses past that the same way", async () => {
+    const lines: string[] = [];
+    vi.spyOn(process.stderr, "write").mockImplementation((line) => {
+      lines.push(String(line));
+      return true;
+    });
+    const route = jsonRoute(z.object({}), async () => ({ ok: true }));
+    const statuses: number[] = [];
+    for (let i = 0; i < 65; i++) statuses.push((await route(post("{}", { origin: "https://evil.example", "x-forwarded-for": "203.0.113.77" }))).status);
+    expect(statuses).toEqual(Array<number>(65).fill(403));
+    expect(lines.filter((l) => l.includes("cross-site request refused"))).toHaveLength(60);
+    vi.restoreAllMocks();
+  });
+
   it("leaves GET alone: a navigation sends neither header", async () => {
     const res = await jsonRoute(z.object({}), async () => ({ ok: true }))(new Request(`${ORIGIN}/api/x`));
     expect(res.status).toBe(200);
@@ -127,6 +141,10 @@ describe("errorResponse", () => {
       issues: [{ path: ["prizes", 0], message: "bad" }],
     });
     const caps = [{ cap: "open_budget", limit: "100", used: "90" }];
+    // A path key that is neither a string nor an index is kept, as a string.
+    expect(await details(AppError.validation("invalid request", { issues: [{ path: [Symbol("k"), 1], message: "bad" }] }))).toEqual({
+      issues: [{ path: ["Symbol(k)", 1], message: "bad" }],
+    });
     expect(await details(new AppError("CONFLICT", "open-budget limit exceeded", { caps }))).toEqual({ caps });
     expect(await details(new AppError("CONFLICT", "not ready", { missing: ["trustline"] }))).toEqual({ missing: ["trustline"] });
     expect(await details(new AppError("CONFLICT", "taken", { reason: "x_taken" }))).toEqual({ reason: "x_taken" });

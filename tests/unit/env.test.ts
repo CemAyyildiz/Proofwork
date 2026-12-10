@@ -313,9 +313,25 @@ describe("allowed origins", () => {
     expect(dev.isAllowedHost("localhost:51234")).toBe(true);
     expect(dev.isAllowedOrigin("http://localhost.evil.example")).toBe(false);
     expect(dev.isAllowedOrigin("https://localhost:3000")).toBe(false);
+    expect(dev.isAllowedOrigin("http://127.0.0.1:3000")).toBe(true);
+    expect(dev.isAllowedOrigin("http://[::1]:3000")).toBe(true);
+    expect(dev.isAllowedHost("127.0.0.1:3000")).toBe(true);
+    expect(dev.isAllowedHost("[::1]:3000")).toBe(true);
+    expect(dev.isAllowedOrigin("http://127.0.0.2:3000")).toBe(false);
     const prod = await load({ NODE_ENV: "production" });
     expect(prod.isAllowedOrigin("http://localhost:3000")).toBe(false);
     expect(prod.isAllowedHost("localhost:3000")).toBe(false);
+    expect(prod.isAllowedOrigin("http://127.0.0.1:3000")).toBe(false);
+    expect(prod.isAllowedOrigin("http://[::1]:3000")).toBe(false);
+  });
+
+  it("adds a Vercel preview's own deployment and branch URLs, on previews only", async () => {
+    const vercel = { VERCEL_URL: "proofwork-abc123.vercel.app", VERCEL_BRANCH_URL: "proofwork-git-my-branch.vercel.app", NODE_ENV: "production" };
+    const preview = await load({ ...vercel, VERCEL_ENV: "preview" });
+    expect(preview.origins).toEqual(["https://testnet.proofwork.online", "https://proofwork-abc123.vercel.app", "https://proofwork-git-my-branch.vercel.app"]);
+    expect(preview.isAllowedHost("proofwork-git-my-branch.vercel.app")).toBe(true);
+    expect((await load({ ...vercel, VERCEL_ENV: "production" })).origins).toEqual(["https://testnet.proofwork.online"]);
+    await expect(load({ ...vercel, VERCEL_ENV: "preview", VERCEL_URL: "https://proofwork-abc123.vercel.app" })).rejects.toThrow(/VERCEL_URL/);
   });
 
   it.each(["preview.example.com", "https://preview.example.com/", "https://preview.example.com/path", "http://preview.example.com", "https://Preview.example.com"])(

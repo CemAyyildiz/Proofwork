@@ -148,6 +148,13 @@ const schema = z.object({
       .transform((v) => v.split(",").map((part) => part.trim()).filter((part) => part !== ""))
       .pipe(z.array(z.string().refine(isOrigin, "must be an origin such as https://preview.example.com, with no path or trailing slash"))),
   ),
+
+  /** Set by Vercel on every deployment. On a preview, its own URLs are allowed origins too (`allowedOrigins`). */
+  VERCEL_ENV: optional(z.string()),
+  /** The deployment's host, without scheme (Vercel). */
+  VERCEL_URL: optional(z.string().refine((v) => isOrigin(`https://${v}`), "must be a bare host name")),
+  /** The branch's stable host, without scheme (Vercel, previews only). */
+  VERCEL_BRANCH_URL: optional(z.string().refine((v) => isOrigin(`https://${v}`), "must be a bare host name")),
 });
 
 type Parsed = z.infer<typeof schema>;
@@ -313,26 +320,29 @@ export const SITE_ORIGINS = {
   testnet: ["https://testnet.proofwork.online"],
 } as const satisfies Record<"mainnet" | "testnet", readonly string[]>;
 
-const LOCALHOST_ORIGIN = /^http:\/\/localhost(?::\d{1,5})?$/;
-const LOCALHOST_HOST = /^localhost(?::\d{1,5})?$/;
+/** This machine by name or loopback address, on any port: allowed outside production only. */
+const LOCAL_ORIGIN = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/;
+const LOCAL_HOST = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/;
 
 /**
  * The origins this deployment answers sign-ins and writes from: its network's
- * site plus APP_HOSTS. Outside production, http://localhost on any port is
- * accepted as well (`isAllowedOrigin`, `isAllowedHost`).
+ * site, APP_HOSTS, and on a Vercel preview the preview's own deployment and
+ * branch URLs. Outside production, http://localhost, 127.0.0.1 and [::1] on
+ * any port are accepted as well (`isAllowedOrigin`, `isAllowedHost`).
  */
 export function allowedOrigins(): readonly string[] {
-  return [...SITE_ORIGINS[env.STELLAR_NETWORK], ...(env.APP_HOSTS ?? [])];
+  const preview = env.VERCEL_ENV === "preview" ? [env.VERCEL_URL, env.VERCEL_BRANCH_URL].flatMap((h) => (h ? [`https://${h}`] : [])) : [];
+  return [...SITE_ORIGINS[env.STELLAR_NETWORK], ...(env.APP_HOSTS ?? []), ...preview];
 }
 
 /** True when a browser's `Origin` header names one of `allowedOrigins`. */
 export function isAllowedOrigin(origin: string): boolean {
-  if (env.NODE_ENV !== "production" && LOCALHOST_ORIGIN.test(origin)) return true;
+  if (env.NODE_ENV !== "production" && LOCAL_ORIGIN.test(origin)) return true;
   return allowedOrigins().includes(origin);
 }
 
 /** True when a request's host (name and port, as in the request URL) is the host of one of `allowedOrigins`. */
 export function isAllowedHost(host: string): boolean {
-  if (env.NODE_ENV !== "production" && LOCALHOST_HOST.test(host)) return true;
+  if (env.NODE_ENV !== "production" && LOCAL_HOST.test(host)) return true;
   return allowedOrigins().some((origin) => new URL(origin).host === host);
 }

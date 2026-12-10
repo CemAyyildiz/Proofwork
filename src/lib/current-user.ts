@@ -13,8 +13,7 @@ export interface CurrentUser {
 export const currentUser = cache(async (campaignId: string | null = null): Promise<CurrentUser | null> => {
   const s = await readSession();
   if (!s) return null;
-  const issued = issuedAt(s);
-  if (await isRevoked(s.pk, issued.at, undefined, issued.toTheSecond)) return null;
+  if (await isRevoked(s.pk, issuedAt(s))) return null;
   return { pubkey: s.pk, roles: await rolesFor(s.pk, campaignId) };
 });
 

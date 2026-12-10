@@ -40,13 +40,17 @@ describe("row level security", () => {
   it("leaves anon and authenticated no privilege where they exist, and runs again as a no-op", async () => {
     const client = new PGlite();
     try {
-      // What Supabase sets up: the API roles, granted everything the migrating role creates.
-      for (const role of ["anon", "authenticated"]) {
+      // What Supabase (anon, authenticated) and Neon (anonymous) set up: the API roles, granted everything the migrating role creates.
+      for (const role of ["anon", "anonymous", "authenticated"]) {
         await client.exec(`CREATE ROLE ${role} NOLOGIN`);
         await client.exec(`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO ${role}`);
         await client.exec(`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO ${role}`);
         await client.exec(`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON FUNCTIONS TO ${role}`);
       }
+      // A table in public that another role owns, as an extension's would be: left alone, not an error.
+      await client.exec("CREATE ROLE extension_owner NOLOGIN");
+      await client.exec("CREATE TABLE public.extension_table (id text primary key)");
+      await client.exec("ALTER TABLE public.extension_table OWNER TO extension_owner");
       await migrate(drizzle({ client, schema }), { migrationsFolder: MIGRATIONS });
 
       const privileged = async () =>
@@ -54,7 +58,7 @@ describe("row level security", () => {
           await client.query<{ role: string; table: string }>(
             `select r.rolname as role, t.tablename as table
                from pg_tables t cross join pg_roles r
-              where t.schemaname = 'public' and r.rolname in ('anon', 'authenticated')
+              where t.schemaname = 'public' and r.rolname in ('anon', 'anonymous', 'authenticated')
                 and (has_table_privilege(r.rolname, format('public.%I', t.tablename), 'SELECT')
                   or has_table_privilege(r.rolname, format('public.%I', t.tablename), 'INSERT')
                   or has_table_privilege(r.rolname, format('public.%I', t.tablename), 'UPDATE')
@@ -73,7 +77,7 @@ describe("row level security", () => {
       const off = await client.query<{ relname: string }>(
         "select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r' and not c.relrowsecurity",
       );
-      expect(off.rows).toEqual([]);
+      expect(off.rows).toEqual([{ relname: "extension_table" }]);
     } finally {
       await client.close();
     }
