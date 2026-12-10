@@ -162,10 +162,10 @@ const stale = (opId: string) => conn.update(escrowOps).set({ updatedAt: new Date
 
 /** Approves `ids` until the milestones landed, then the run dies before any payout row: the next approval resumes them. */
 async function halfApproved(ids: string[]): Promise<void> {
-  const read = escrow.getEscrow.bind(escrow);
+  const read = escrow.readOnChain.bind(escrow);
   let reads = 0;
-  // Reads: initial, append verify, then the post-append re-read, which dies here.
-  const spy = vi.spyOn(escrow, "getEscrow").mockImplementation(async (id) => {
+  // Chain reads: initial, append verify, then the post-append re-read, which dies here.
+  const spy = vi.spyOn(escrow, "readOnChain").mockImplementation(async (id) => {
     reads += 1;
     if (reads === 3) throw new Error("rpc down");
     return read(id);
