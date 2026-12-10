@@ -17,6 +17,7 @@ interface Wiring {
   escrow: EscrowPort;
   ledger: HorizonDecisionLedger;
   platformKeys: { admin: string; ops: string; ledger: string };
+  trustlessWork: TrustlessWorkClient;
 }
 
 let wiring: Wiring | undefined;
@@ -26,9 +27,10 @@ function wire(): Wiring {
   const platformOps = Keypair.fromSecret(env.PLATFORM_OPS_SECRET);
   const networkPassphrase = NETWORKS[env.STELLAR_NETWORK].passphrase;
   const ledger = new HorizonDecisionLedger({ horizonUrl: env.HORIZON_URL, ledgerSecret: env.DECISION_LEDGER_SECRET, networkPassphrase });
+  const trustlessWork = new TrustlessWorkClient(env.TW_BASE_URL, env.TW_API_KEY);
   return {
     escrow: new TrustlessWorkAdapter({
-      client: new TrustlessWorkClient(env.TW_BASE_URL, env.TW_API_KEY),
+      client: trustlessWork,
       usdcIssuer: env.USDC_ISSUER,
       platformAdmin,
       platformOps,
@@ -37,6 +39,7 @@ function wire(): Wiring {
     }),
     ledger,
     platformKeys: { admin: platformAdmin.publicKey(), ops: platformOps.publicKey(), ledger: ledger.publicKey },
+    trustlessWork,
   };
 }
 
@@ -48,4 +51,8 @@ export function getLedger(): HorizonDecisionLedger {
 }
 export function getPlatformKeys(): Wiring["platformKeys"] {
   return (wiring ??= wire()).platformKeys;
+}
+/** The escrow's own Trustless Work client, so a health probe counts against the same request window. */
+export function getTrustlessWork(): TrustlessWorkClient {
+  return (wiring ??= wire()).trustlessWork;
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkHealth, SWEEP_MAX_AGE_MS, type HealthProbes } from "@/services/health";
+import { checkCore, checkHealth, SWEEP_MAX_AGE_MS, type HealthProbes } from "@/services/health";
 
 /** The checks of /api/health with every probe faked: one healthy deployment, then one fault at a time. */
 const NOW = new Date("2026-12-10T12:00:00Z");
@@ -7,7 +7,7 @@ const ADMIN = `GADMIN${"A".repeat(50)}`;
 const OPS = `GOPS${"B".repeat(52)}`;
 const LEDGER = `GLEDGER${"C".repeat(49)}`;
 
-function healthy(over: Partial<HealthProbes> = {}): HealthProbes {
+function healthy(over: Partial<HealthProbes> = {}, minXlm = 10): HealthProbes {
   return {
     database: async () => undefined,
     appliedMigration: async () => 2000,
@@ -18,14 +18,13 @@ function healthy(over: Partial<HealthProbes> = {}): HealthProbes {
     ]),
     redis: async () => undefined,
     horizon: async () => undefined,
-    trustlessWork: async () => undefined,
+    trustlessWork: async () => "ok",
     accounts: [
-      { label: "platform-admin", pubkey: ADMIN },
-      { label: "platform-ops", pubkey: OPS },
-      { label: "decision-ledger", pubkey: LEDGER },
+      { label: "platform-admin", pubkey: ADMIN, minXlm },
+      { label: "platform-ops", pubkey: OPS, minXlm },
+      { label: "decision-ledger", pubkey: LEDGER, minXlm },
     ],
     spendableXlm: async () => "120.5",
-    minXlm: 20,
     lastSweep: async () => new Date(NOW.getTime() - 10 * 60_000),
     now: () => NOW,
     timeoutMs: 50,
@@ -33,8 +32,9 @@ function healthy(over: Partial<HealthProbes> = {}): HealthProbes {
   };
 }
 
+const find = async (p: HealthProbes, name: string) => (await checkHealth(p)).components.find((c) => c.name === name);
 const statusOf = async (p: HealthProbes) => Object.fromEntries((await checkHealth(p)).components.map((c) => [c.name, c.status]));
-const fail = async () => {
+const fail = async (): Promise<never> => {
   throw new Error("connect ECONNREFUSED horizon.example:443");
 };
 
@@ -73,17 +73,39 @@ describe("checkHealth", () => {
     expect(r.components.filter((x) => x.status === "down")).toHaveLength(1);
   });
 
-  it("is down when a probe does not answer in time", async () => {
-    const r = await checkHealth(healthy({ horizon: () => new Promise(() => undefined) }));
+  it("is down when a probe does not answer in time, and aborts its signal so the request stops", async () => {
+    let seen: AbortSignal | undefined;
+    const r = await checkHealth(
+      healthy({
+        horizon: (signal) => {
+          seen = signal;
+          return new Promise(() => undefined);
+        },
+      }),
+    );
     expect(r.ok).toBe(false);
     expect(r.components.find((c) => c.name === "horizon")).toEqual({ name: "horizon", status: "down", detail: "no answer within 50 ms" });
+    expect(seen?.aborted).toBe(true);
   });
 
-  it("is down when the last sweep is 45 minutes old or more, ok just under", async () => {
+  it("counts a rate-limited Trustless Work as up", async () => {
+    expect(await find(healthy({ trustlessWork: async () => "rate-limited" }), "trustless-work")).toEqual({ name: "trustless-work", status: "ok", detail: "rate limited" });
+  });
+
+  it("is down when the last sweep is 90 minutes old or more, ok just under", async () => {
     const at = (ms: number) => healthy({ lastSweep: async () => new Date(NOW.getTime() - ms) });
+    expect(SWEEP_MAX_AGE_MS).toBe(90 * 60_000);
     expect((await statusOf(at(SWEEP_MAX_AGE_MS)))["post-sweep"]).toBe("down");
     expect((await statusOf(at(3 * 3_600_000)))["post-sweep"]).toBe("down");
     expect((await statusOf(at(SWEEP_MAX_AGE_MS - 1)))["post-sweep"]).toBe("ok");
+  });
+
+  it("reads a sweep stamped a little in the future as 0 minutes old", async () => {
+    expect(await find(healthy({ lastSweep: async () => new Date(NOW.getTime() + 90_000) }), "post-sweep")).toEqual({
+      name: "post-sweep",
+      status: "ok",
+      detail: "last finished 0 min ago",
+    });
   });
 
   it("is down when the sweep has never finished", async () => {
@@ -92,31 +114,36 @@ describe("checkHealth", () => {
     expect(r.components.find((c) => c.name === "post-sweep")?.detail).toBe("has never finished");
   });
 
-  it("is down when a server account is under the threshold or missing", async () => {
-    const low = await checkHealth(healthy({ spendableXlm: async (k) => (k === OPS ? "19.9999999" : "500") }));
+  it("is down when a server account is under its threshold or missing", async () => {
+    const low = await checkHealth(healthy({ spendableXlm: async (k) => (k === OPS ? "9.9999999" : "500") }));
     expect(low.ok).toBe(false);
     expect(low.components.filter((c) => c.status === "down").map((c) => c.name)).toEqual(["balance:platform-ops"]);
-    expect(low.components.find((c) => c.name === "balance:platform-ops")?.detail).toBe("GOPS…BBBB has 19.9999999 XLM free, threshold 20");
+    expect(low.components.find((c) => c.name === "balance:platform-ops")?.detail).toBe("GOPS…BBBB has 9.9999999 XLM free, threshold 10");
 
-    const exact = await checkHealth(healthy({ spendableXlm: async () => "20" }));
-    expect(exact.ok).toBe(true);
+    expect((await checkHealth(healthy({ spendableXlm: async () => "10" }))).ok).toBe(true);
 
     const missing = await checkHealth(healthy({ spendableXlm: async (k) => (k === LEDGER ? null : "500") }));
     expect(missing.components.find((c) => c.name === "balance:decision-ledger")?.status).toBe("down");
   });
 
-  it("takes the threshold from the probes", async () => {
-    expect((await checkHealth(healthy({ minXlm: 200 }))).ok).toBe(false);
+  it("holds each account to its own threshold", async () => {
+    const p = healthy({
+      accounts: [
+        { label: "platform-admin", pubkey: ADMIN, minXlm: 5 },
+        { label: "platform-ops", pubkey: OPS, minXlm: 200 },
+        { label: "decision-ledger", pubkey: LEDGER, minXlm: 50 },
+      ],
+    });
+    const s = await statusOf(p);
+    expect([s["balance:platform-admin"], s["balance:platform-ops"], s["balance:decision-ledger"]]).toEqual(["ok", "down", "ok"]);
   });
 
-  it("is down when the database is behind or ahead of this build's migrations", async () => {
+  it("is down when the database is behind this build's migrations, ok when it is ahead", async () => {
     const behind = await checkHealth(healthy({ appliedMigration: async () => 1000 }));
     expect(behind.ok).toBe(false);
     expect(behind.components.find((c) => c.name === "schema")?.detail).toBe("database has 0021_post_hidden, this build expects 0022_job_run");
-    const ahead = await checkHealth(healthy({ appliedMigration: async () => 3000 }));
-    expect(ahead.components.find((c) => c.name === "schema")?.status).toBe("down");
-    const empty = await checkHealth(healthy({ appliedMigration: async () => null }));
-    expect(empty.components.find((c) => c.name === "schema")?.status).toBe("down");
+    expect(await find(healthy({ appliedMigration: async () => 3000 }), "schema")).toEqual({ name: "schema", status: "ok", detail: "database ahead of build" });
+    expect((await find(healthy({ appliedMigration: async () => null }), "schema"))?.status).toBe("down");
   });
 
   it("skips Redis and the sweep where the deployment has none, without failing", async () => {
@@ -124,5 +151,24 @@ describe("checkHealth", () => {
     expect(r.ok).toBe(true);
     const s = await statusOf(healthy({ redis: null, lastSweep: null }));
     expect([s["redis"], s["post-sweep"]]).toEqual(["skipped", "skipped"]);
+  });
+});
+
+describe("checkCore", () => {
+  it("runs the database and schema checks and nothing else", async () => {
+    let called = false;
+    const touch = async (): Promise<never> => {
+      called = true;
+      throw new Error("must not be called");
+    };
+    const r = await checkCore(healthy({ horizon: touch, trustlessWork: touch, spendableXlm: touch, lastSweep: touch, redis: touch }));
+    expect(r.ok).toBe(true);
+    expect(r.components.map((c) => c.name)).toEqual(["database", "schema"]);
+    expect(called).toBe(false);
+  });
+
+  it("is down with the database down or behind", async () => {
+    expect((await checkCore(healthy({ database: fail }))).ok).toBe(false);
+    expect((await checkCore(healthy({ appliedMigration: async () => 1000 }))).ok).toBe(false);
   });
 });

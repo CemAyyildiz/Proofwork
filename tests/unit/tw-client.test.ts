@@ -176,3 +176,50 @@ describe("TrustlessWorkClient (v1)", () => {
     });
   });
 });
+
+describe("TrustlessWorkClient.probe (/api/health)", () => {
+  const fixedClock = { now: () => 1_000, sleep: async () => undefined };
+
+  it("is ok on a 200 from the cheap signer read", async () => {
+    const urls: string[] = [];
+    const c = new TrustlessWorkClient("https://tw.test", KEY, fakeFetch((url) => (urls.push(url), { status: 200, body: [] })));
+    expect(await c.probe("GADMIN")).toBe("ok");
+    expect(urls).toEqual(["https://tw.test/helper/get-escrows-by-signer?signer=GADMIN&pageSize=1"]);
+  });
+
+  it("answers rate-limited on a 429 at once, without the retry the other calls make", async () => {
+    let calls = 0;
+    const waits: number[] = [];
+    const c = new TrustlessWorkClient(
+      "https://tw.test",
+      KEY,
+      fakeFetch(() => (calls++, { status: 429, body: {}, headers: { "retry-after": "60" } })),
+      { now: () => 1_000, sleep: async (ms) => void waits.push(ms) },
+    );
+    expect(await c.probe("GADMIN")).toBe("rate-limited");
+    expect([calls, waits]).toEqual([1, []]);
+  });
+
+  it("answers rate-limited without a request when the client's own window is full, and counts in it", async () => {
+    let calls = 0;
+    const c = new TrustlessWorkClient("https://tw.test", KEY, fakeFetch(() => (calls++, { status: 200, body: [] })), { max: 1, windowMs: 60_000, ...fixedClock });
+    expect(await c.probe("GADMIN")).toBe("ok");
+    expect(await c.probe("GADMIN")).toBe("rate-limited");
+    expect(calls).toBe(1);
+  });
+
+  it("throws when the key is refused", async () => {
+    const c = new TrustlessWorkClient("https://tw.test", KEY, fakeFetch(() => ({ status: 401, body: { message: "bad key" } })));
+    await expect(c.probe("GADMIN")).rejects.toMatchObject({ code: "ESCROW" });
+  });
+
+  it("passes the caller's signal to the request", async () => {
+    let seen: AbortSignal | null | undefined;
+    const c = new TrustlessWorkClient("https://tw.test", KEY, fakeFetch((_url, init) => ((seen = init.signal), { status: 200, body: [] })));
+    const controller = new AbortController();
+    await c.probe("GADMIN", controller.signal);
+    expect(seen?.aborted).toBe(false);
+    controller.abort();
+    expect(seen?.aborted).toBe(true);
+  });
+});

@@ -8,6 +8,9 @@ CREATE TABLE "job_run" (
 -- nothing for the Data API roles, revoked only where the role exists.
 ALTER TABLE "job_run" ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint
+-- Starts the sweep's clock at deploy, so /api/health does not report it down before its first run.
+INSERT INTO "job_run" ("name", "finished_at", "summary") VALUES ('post-sweep', now(), '{}'::jsonb) ON CONFLICT DO NOTHING;
+--> statement-breakpoint
 DO $$
 DECLARE
   r text;

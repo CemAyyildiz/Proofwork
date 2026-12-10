@@ -347,7 +347,9 @@ describe("healthMinXlm", () => {
     vi.unstubAllEnvs();
   });
 
-  async function withMin(value: string | undefined): Promise<number> {
+  type Mins = { admin: number; ops: number; ledger: number };
+
+  async function withMin(values: Record<string, string>): Promise<Mins> {
     vi.resetModules();
     vi.stubEnv("DATABASE_URL", "postgres://u:p@localhost/db");
     vi.stubEnv("STELLAR_NETWORK", "testnet");
@@ -356,22 +358,23 @@ describe("healthMinXlm", () => {
     vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
     vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
     vi.stubEnv("SESSION_SECRET", "s".repeat(43));
-    vi.stubEnv("HEALTH_MIN_XLM", value ?? "");
+    for (const name of ["HEALTH_MIN_XLM", "HEALTH_MIN_XLM_ADMIN", "HEALTH_MIN_XLM_OPS", "HEALTH_MIN_XLM_LEDGER"]) vi.stubEnv(name, values[name] ?? "");
     return (await import("@/config/env")).healthMinXlm();
   }
 
-  it("is 20 XLM unless set", async () => {
-    expect(await withMin(undefined)).toBe(20);
-    expect(await withMin(" ")).toBe(20);
+  it("is 10 XLM for every account unless set", async () => {
+    expect(await withMin({})).toEqual({ admin: 10, ops: 10, ledger: 10 });
+    expect(await withMin({ HEALTH_MIN_XLM: " " })).toEqual({ admin: 10, ops: 10, ledger: 10 });
   });
 
-  it("takes a whole or decimal amount", async () => {
-    expect(await withMin("50")).toBe(50);
-    expect(await withMin("2.5")).toBe(2.5);
-    expect(await withMin("0")).toBe(0);
+  it("takes a whole or decimal amount for all, and a per-account value over it", async () => {
+    expect(await withMin({ HEALTH_MIN_XLM: "50" })).toEqual({ admin: 50, ops: 50, ledger: 50 });
+    expect(await withMin({ HEALTH_MIN_XLM: "2.5", HEALTH_MIN_XLM_OPS: "0" })).toEqual({ admin: 2.5, ops: 0, ledger: 2.5 });
+    expect(await withMin({ HEALTH_MIN_XLM_ADMIN: "30", HEALTH_MIN_XLM_LEDGER: "5" })).toEqual({ admin: 30, ops: 10, ledger: 5 });
   });
 
   it.each(["-1", "1e3", "abc", "20 XLM", "1.12345678"])("refuses %s", async (value) => {
-    await expect(withMin(value)).rejects.toThrow(/HEALTH_MIN_XLM/);
+    await expect(withMin({ HEALTH_MIN_XLM: value })).rejects.toThrow(/HEALTH_MIN_XLM/);
+    await expect(withMin({ HEALTH_MIN_XLM_LEDGER: value })).rejects.toThrow(/HEALTH_MIN_XLM_LEDGER/);
   });
 });

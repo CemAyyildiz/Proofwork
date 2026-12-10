@@ -5,6 +5,7 @@ import { cronSecret } from "@/config/env";
 import { db } from "@/db/client";
 import { AppError } from "@/lib/errors";
 import { clientIp, errorResponse } from "@/lib/http";
+import { log } from "@/lib/logger";
 import { enforce, limiters } from "@/lib/ratelimit";
 import { recordJobRun } from "@/services/job-run";
 import { sweepPosts, xPostsStatusReader } from "@/services/post-check";
@@ -45,7 +46,14 @@ export async function POST(req: Request): Promise<Response> {
     const { checked, live, missing, hidden, removed, failed } = await sweepPosts(xPostsStatusReader, db, new Date());
     const status = checked === 0 && failed > 0 ? 502 : 200;
     // Heartbeat for /api/health: only a run that reached X (or had nothing due) counts as finished.
-    if (status === 200) await recordJobRun(db, "post-sweep", new Date(), { checked, live, missing, hidden, removed, failed });
+    // The sweep's work is already written, so a failed heartbeat is logged, not answered as a failure.
+    if (status === 200) {
+      try {
+        await recordJobRun(db, "post-sweep", new Date(), { checked, live, missing, hidden, removed, failed });
+      } catch (e) {
+        log.warn("heartbeat write failed", { job: "post-sweep", err: e instanceof Error ? e.message : String(e) });
+      }
+    }
     return NextResponse.json({ checked, live, missing, hidden, removed, failed }, { status, headers: { "cache-control": "no-store" } });
   } catch (e) {
     return errorResponse(e);

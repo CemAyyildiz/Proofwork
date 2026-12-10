@@ -1,4 +1,5 @@
 import { Keypair } from "@stellar/stellar-sdk";
+import { sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
 import { campaigns, jobRuns, submissions } from "@/db/schema";
@@ -85,7 +86,8 @@ describe("POST /api/cron/posts", () => {
     expect((await call(r, `Bearer ${SECRET}`)).status).toBe(404);
     expect((await call(r)).status).toBe(404);
     expect(x.batches).toEqual([]);
-    expect(await conn.select().from(jobRuns)).toEqual([]);
+    // Only the row migration 0022 seeds, untouched.
+    expect((await conn.select().from(jobRuns)).map((r) => r.summary)).toEqual([{}]);
   });
 
   it.each<[string, string | undefined]>([
@@ -129,6 +131,14 @@ describe("POST /api/cron/posts", () => {
     expect(rows[0]?.finishedAt.getTime()).toBeGreaterThanOrEqual(first?.finishedAt.getTime() ?? Infinity);
   });
 
+  it("still answers 200 with the counts when the heartbeat cannot be written", async () => {
+    await conn.execute(sql`drop table job_run`);
+    const r = await route(SECRET);
+    const res = await call(r, `Bearer ${SECRET}`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ checked: 2, live: 1, missing: 1, hidden: 0, removed: 0, failed: 0 });
+  });
+
   it("answers 502 with the counts when X failed for every row, and changes nothing", async () => {
     x.failPosts();
     const r = await route(SECRET);
@@ -137,7 +147,8 @@ describe("POST /api/cron/posts", () => {
     expect(await res.json()).toEqual({ checked: 0, live: 0, missing: 0, hidden: 0, removed: 0, failed: 2 });
     expect((await conn.select().from(submissions)).every((s) => s.postCheckedAt === null)).toBe(true);
     // A run that reached X for nothing is not a heartbeat: the health check keeps counting from the last good one.
-    expect(await conn.select().from(jobRuns)).toEqual([]);
+    // Only the row migration 0022 seeds, untouched.
+    expect((await conn.select().from(jobRuns)).map((r) => r.summary)).toEqual([{}]);
   });
 
   it("answers 429 to an address past its limit before comparing the secret", async () => {

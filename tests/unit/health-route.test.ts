@@ -16,6 +16,7 @@ const world = vi.hoisted(() => ({
   twStatus: 200,
   /** Spendable is this minus the 1 XLM base reserve of an account with no subentries. */
   xlmBalance: "101.0000000",
+  twRetryAfter: null as string | null,
   calls: [] as string[],
 }));
 
@@ -33,8 +34,8 @@ let close: () => Promise<void>;
 
 type Route = { GET: (req: Request) => Promise<Response> };
 
-/** The environment and the 30 s report cache live per module instance, so each case loads the route fresh. */
-async function route(secret: string | undefined = SECRET, minXlm = ""): Promise<Route> {
+/** The environment and the 30 s report caches live per module instance, so each case loads the route fresh. */
+async function route(secret = SECRET, extra: Record<string, string> = {}): Promise<Route> {
   vi.resetModules();
   vi.stubEnv("DATABASE_URL", "postgres://u:p@localhost/db");
   vi.stubEnv("STELLAR_NETWORK", "testnet");
@@ -43,12 +44,10 @@ async function route(secret: string | undefined = SECRET, minXlm = ""): Promise<
   vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
   vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
   vi.stubEnv("SESSION_SECRET", "s".repeat(43));
-  vi.stubEnv("UPSTASH_REDIS_REST_URL", "");
-  vi.stubEnv("UPSTASH_REDIS_REST_TOKEN", "");
-  vi.stubEnv("KV_REST_API_URL", "");
-  vi.stubEnv("KV_REST_API_TOKEN", "");
-  vi.stubEnv("HEALTH_MIN_XLM", minXlm);
-  vi.stubEnv("CRON_SECRET", secret ?? "");
+  for (const name of ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN", "KV_REST_API_URL", "KV_REST_API_TOKEN", "HEALTH_MIN_XLM", "HEALTH_MIN_XLM_ADMIN", "HEALTH_MIN_XLM_OPS", "HEALTH_MIN_XLM_LEDGER"]) {
+    vi.stubEnv(name, extra[name] ?? "");
+  }
+  vi.stubEnv("CRON_SECRET", secret);
   return import("@/app/api/health/route");
 }
 
@@ -63,6 +62,7 @@ beforeEach(async () => {
   world.horizonStatus = 200;
   world.twStatus = 200;
   world.xlmBalance = "101.0000000";
+  world.twRetryAfter = null;
   world.calls = [];
   vi.stubGlobal("fetch", async (input: string | URL | Request) => {
     const url = String(input);
@@ -73,10 +73,15 @@ beforeEach(async () => {
         : json(world.horizonStatus, {});
     }
     if (url.startsWith("https://horizon-testnet.stellar.org/")) return json(world.horizonStatus, {});
-    if (url.startsWith("https://dev.api.trustlesswork.com/")) return json(world.twStatus, world.twStatus === 200 ? [] : { message: "no" });
+    if (url.startsWith("https://dev.api.trustlesswork.com/")) {
+      const res = json(world.twStatus, world.twStatus === 200 ? [] : { message: "no" });
+      if (world.twRetryAfter !== null) res.headers.set("retry-after", world.twRetryAfter);
+      return res;
+    }
     throw new Error(`unexpected fetch ${url}`);
   });
-  await conn.insert(jobRuns).values({ name: "post-sweep", finishedAt: new Date(Date.now() - 5 * 60_000), summary: {} });
+  // Migration 0022 seeds the row; a sweep five minutes ago.
+  await conn.update(jobRuns).set({ finishedAt: new Date(Date.now() - 5 * 60_000) });
 });
 
 afterEach(async () => {
@@ -91,13 +96,14 @@ interface Report {
 }
 
 describe("GET /api/health", () => {
-  it("answers the public { ok } alone: no balance, host or version", async () => {
+  it("answers the public { ok } alone from the database and schema, calling no provider", async () => {
     const res = await call(await route());
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
     const text = await res.text();
     expect(JSON.parse(text)).toEqual({ ok: true });
     expect(text).not.toMatch(/XLM|horizon|0022|G[A-Z2-7]{3}/);
+    expect(world.calls).toEqual([]);
   });
 
   it("answers every component to the bearer secret", async () => {
@@ -120,6 +126,12 @@ describe("GET /api/health", () => {
     expect(JSON.stringify(body)).not.toMatch(/S[A-Z2-7]{55}/);
   });
 
+  it("counts the sweep from the row migration 0022 seeds", async () => {
+    await conn.update(jobRuns).set({ finishedAt: new Date() });
+    const body = (await (await call(await route(), `Bearer ${SECRET}`)).json()) as Report;
+    expect(body.components.find((c) => c.name === "post-sweep")).toEqual({ name: "post-sweep", status: "ok", detail: "last finished 0 min ago" });
+  });
+
   it.each<[string, string | undefined]>([
     ["a wrong secret", `Bearer ${"x".repeat(40)}`],
     ["another scheme", `Basic ${SECRET}`],
@@ -130,21 +142,36 @@ describe("GET /api/health", () => {
     expect(JSON.stringify(await res.json())).not.toMatch(/components|balance/);
   });
 
-  it("answers 401 to any bearer when the deployment has no secret, and skips the sweep in the public answer", async () => {
+  it("answers 401 to any bearer when the deployment has no secret, and still answers the public check", async () => {
     const r = await route("");
     expect((await call(r, `Bearer ${SECRET}`)).status).toBe(401);
-    await conn.delete(jobRuns);
     const res = await call(r);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
   });
 
-  const downCases: Array<[string, () => Promise<void>, string]> = [
+  const fullOnly: Array<[string, () => Promise<void>, string]> = [
     ["Horizon answers 503", async () => void (world.horizonStatus = 503), "horizon"],
     ["Trustless Work refuses the key", async () => void (world.twStatus = 401), "trustless-work"],
-    ["a server account is under 20 XLM", async () => void (world.xlmBalance = "20.5000000"), "balance:platform-admin"],
-    ["the sweep finished an hour ago", async () => void (await conn.update(jobRuns).set({ finishedAt: new Date(Date.now() - 3_600_000) })), "post-sweep"],
+    ["a server account is under 10 XLM", async () => void (world.xlmBalance = "10.5000000"), "balance:platform-admin"],
+    ["the sweep finished two hours ago", async () => void (await conn.update(jobRuns).set({ finishedAt: new Date(Date.now() - 2 * 3_600_000) })), "post-sweep"],
     ["the sweep never finished", async () => void (await conn.delete(jobRuns)), "post-sweep"],
+  ];
+
+  it.each(fullOnly)("answers 503 to the bearer when %s; the public check stays 200", async (_label, breakIt, name) => {
+    await breakIt();
+    const r = await route();
+    const pub = await call(r);
+    expect(pub.status).toBe(200);
+    expect(await pub.json()).toEqual({ ok: true });
+    const full = await call(r, `Bearer ${SECRET}`);
+    expect(full.status).toBe(503);
+    const body = (await full.json()) as Report;
+    expect(body.ok).toBe(false);
+    expect(body.components.find((c) => c.name === name)?.status).toBe("down");
+  });
+
+  const both: Array<[string, () => Promise<void>, string]> = [
     [
       "the database misses the newest migration",
       async () => void (await conn.execute(sql`delete from drizzle.__drizzle_migrations where created_at = (select max(created_at) from drizzle.__drizzle_migrations)`)),
@@ -154,7 +181,7 @@ describe("GET /api/health", () => {
       "the database is unreachable",
       async () =>
         void (world.conn = {
-          execute: () => Promise.reject(new Error("connection refused")),
+          transaction: () => Promise.reject(new Error("connection refused")),
           select: () => {
             throw new Error("connection refused");
           },
@@ -163,7 +190,7 @@ describe("GET /api/health", () => {
     ],
   ];
 
-  it.each(downCases)("answers 503 when %s", async (_label, breakIt, name) => {
+  it.each(both)("answers 503 to everyone when %s", async (_label, breakIt, name) => {
     await breakIt();
     const r = await route();
     const pub = await call(r);
@@ -172,29 +199,57 @@ describe("GET /api/health", () => {
     const full = await call(r, `Bearer ${SECRET}`);
     expect(full.status).toBe(503);
     const body = (await full.json()) as Report;
-    expect(body.ok).toBe(false);
     expect(body.components.find((c) => c.name === name)?.status).toBe("down");
   });
 
-  it("takes the balance threshold from HEALTH_MIN_XLM", async () => {
-    expect((await call(await route(SECRET, "500"))).status).toBe(503);
-    expect((await call(await route(SECRET, "100"))).status).toBe(200);
+  it("is ok when the database is a migration ahead of the build", async () => {
+    await conn.execute(sql`insert into drizzle.__drizzle_migrations (hash, created_at) values ('next', 9999999999999)`);
+    const r = await route();
+    expect((await call(r)).status).toBe(200);
+    const body = (await (await call(r, `Bearer ${SECRET}`)).json()) as Report;
+    expect(body.components.find((c) => c.name === "schema")).toEqual({ name: "schema", status: "ok", detail: "database ahead of build" });
   });
 
-  it("reuses one round of probes for 30 seconds", async () => {
+  it("answers a rate-limited Trustless Work as up at once, without waiting out Retry-After", async () => {
+    world.twStatus = 429;
+    world.twRetryAfter = "60";
+    const started = Date.now();
+    const res = await call(await route(), `Bearer ${SECRET}`);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Report;
+    expect(body.components.find((c) => c.name === "trustless-work")).toEqual({ name: "trustless-work", status: "ok", detail: "rate limited" });
+    expect(world.calls.filter((u) => u.startsWith("https://dev.api.trustlesswork.com/"))).toHaveLength(1);
+  });
+
+  it("takes the balance thresholds from HEALTH_MIN_XLM and the per-account values", async () => {
+    // Every account has 100 XLM spendable.
+    const statuses = async (extra: Record<string, string>) => {
+      const body = (await (await call(await route(SECRET, extra), `Bearer ${SECRET}`)).json()) as Report;
+      return body.components.filter((c) => c.name.startsWith("balance:")).map((c) => c.status);
+    };
+    expect(await statuses({ HEALTH_MIN_XLM: "500" })).toEqual(["down", "down", "down"]);
+    expect(await statuses({ HEALTH_MIN_XLM: "500", HEALTH_MIN_XLM_ADMIN: "50", HEALTH_MIN_XLM_LEDGER: "100" })).toEqual(["ok", "down", "ok"]);
+    expect(await statuses({ HEALTH_MIN_XLM_OPS: "101" })).toEqual(["ok", "down", "ok"]);
+  });
+
+  it("reuses one round of probes per scope for 30 seconds", async () => {
     const r = await route();
     await call(r);
     await call(r, `Bearer ${SECRET}`);
     await call(r);
+    await call(r, `Bearer ${SECRET}`);
     expect(world.calls.filter((u) => u === "https://horizon-testnet.stellar.org/")).toHaveLength(1);
     expect(world.calls.filter((u) => u.startsWith("https://dev.api.trustlesswork.com/"))).toHaveLength(1);
   });
 
-  it("answers 429 to an address past its limit", async () => {
+  it("limits the bearer per address, and answers a public call from the cache without the limiter", async () => {
     const r = await route();
-    for (let i = 0; i < 60; i++) expect((await call(r)).status).toBe(200);
-    expect((await call(r)).status).toBe(429);
+    // Warms the public cache: one hit on the limiter.
+    expect((await call(r)).status).toBe(200);
+    for (let i = 0; i < 59; i++) expect((await call(r, `Bearer ${SECRET}`)).status).toBe(200);
     expect((await call(r, `Bearer ${SECRET}`)).status).toBe(429);
-    expect((await call(r, undefined, "198.51.100.9")).status).toBe(200);
+    expect((await call(r)).status).toBe(200);
+    expect((await call(r, `Bearer ${SECRET}`, "198.51.100.9")).status).toBe(200);
   });
 });

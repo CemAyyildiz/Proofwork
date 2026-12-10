@@ -236,6 +236,21 @@ export class TrustlessWorkClient {
     await this.get(`/helper/get-escrows-by-signer?${q.toString()}`, z.unknown());
   }
 
+  /**
+   * `/api/health`: the same read as `checkKey`, sharing this client's request
+   * window, but never waiting. A full window or a 429 is "rate-limited" at
+   * once (Trustless Work answered, so it is up); any other refusal throws.
+   * Skips the queue so a call held there behind a retry cannot hold it up.
+   */
+  async probe(signer: string, signal?: AbortSignal): Promise<"ok" | "rate-limited"> {
+    if (!this.tryTake()) return "rate-limited";
+    const q = new URLSearchParams([["signer", signer], ["pageSize", "1"]]);
+    const res = await this.fetchOnce("GET", `/helper/get-escrows-by-signer?${q.toString()}`, undefined, signal);
+    if (res.status === 429) return "rate-limited";
+    if (!res.ok) throw new AppError("ESCROW", `trustless work ${res.status} on /helper/get-escrows-by-signer`);
+    return "ok";
+  }
+
   // ---- transport ---------------------------------------------------------
 
   private post<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
@@ -272,16 +287,30 @@ export class TrustlessWorkClient {
     }
   }
 
+  /** Records a request in the window when it fits, without waiting; false when the window is full. */
+  private tryTake(): boolean {
+    const t = this.limit.now();
+    this.sent = this.sent.filter((s) => t - s < this.limit.windowMs);
+    if (this.sent.length >= this.limit.max) return false;
+    this.sent.push(t);
+    return true;
+  }
+
   private async send(method: "GET" | "POST" | "PUT", path: string, body: unknown): Promise<RawReply> {
     await this.throttle();
+    return this.fetchOnce(method, path, body);
+  }
+
+  private async fetchOnce(method: "GET" | "POST" | "PUT", path: string, body: unknown, signal?: AbortSignal): Promise<RawReply> {
     const started = Date.now();
     const shortPath = stripQuery(path);
     try {
+      const timeout = AbortSignal.timeout(30_000);
       const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method,
         headers: { "content-type": "application/json", "x-api-key": this.apiKey },
         body: body === undefined ? null : JSON.stringify(body),
-        signal: AbortSignal.timeout(30_000),
+        signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
       });
       // The body read can abort too (timeout, dropped connection): same failure as connect.
       const text = await res.text();

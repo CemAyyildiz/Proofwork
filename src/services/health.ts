@@ -4,10 +4,14 @@ import type { Db } from "@/db/client";
 import { log } from "@/lib/logger";
 
 /**
- * What `/api/health` checks: each part the app needs to move money and keep
- * its records, read without writing anything. Every probe is injected, so the
- * checks run in tests with no network. A probe that throws or runs past its
- * time is `down`; one the deployment does not use is `skipped`.
+ * What `/api/health` checks, read without writing anything. Every probe is
+ * injected, so the checks run in tests with no network. A probe that throws
+ * or runs past its time is `down` (its signal is aborted, so the request
+ * stops); one the deployment does not use is `skipped`.
+ *
+ * Two scopes: `checkCore` (database and schema) is all the public answer
+ * runs; `checkHealth` adds the providers, balances and the sweep, for the
+ * bearer of the secret only.
  *
  * `detail` is for the operator behind the bearer secret only: it may name a
  * migration or a balance, never a host, a key or an error from a provider
@@ -31,9 +35,11 @@ export interface ServerAccount {
   /** "platform-admin", "platform-ops", "decision-ledger". */
   label: string;
   pubkey: string;
+  /** Down below this many spendable XLM. */
+  minXlm: number;
 }
 
-export interface HealthProbes {
+export interface CoreProbes {
   /** Resolves when the database answers a query. */
   database: () => Promise<void>;
   /** `created_at` of the newest migration the database has applied, or null when it has none. */
@@ -42,27 +48,28 @@ export interface HealthProbes {
   expectedMigration: { when: number; tag: string };
   /** Tags of the bundled migrations by `when`, to name what the database has. */
   migrationTags: ReadonlyMap<number, string>;
-  /** Resolves when Redis answers; null when the deployment has no Redis. */
-  redis: (() => Promise<void>) | null;
-  /** Resolves when Horizon answers. */
-  horizon: () => Promise<void>;
-  /** Resolves when Trustless Work accepts the API key (one cheap read). */
-  trustlessWork: () => Promise<void>;
-  /** The server accounts that pay network fees. */
-  accounts: readonly ServerAccount[];
-  /** Spendable XLM of an account as a decimal string, or null when it does not exist. */
-  spendableXlm: (pubkey: string) => Promise<string | null>;
-  /** An account below this many spendable XLM is down. */
-  minXlm: number;
-  /** When the post sweep last finished; null as a probe when the deployment runs no sweep. */
-  lastSweep: (() => Promise<Date | null>) | null;
   now: () => Date;
   /** Each probe gives up after this long. */
   timeoutMs?: number;
 }
 
-/** The sweep runs every 15 minutes; three missed runs in a row is down. */
-export const SWEEP_MAX_AGE_MS = 45 * 60_000;
+export interface HealthProbes extends CoreProbes {
+  /** Resolves when Redis answers; null when the deployment has no Redis. */
+  redis: ((signal: AbortSignal) => Promise<void>) | null;
+  /** Resolves when Horizon answers. */
+  horizon: (signal: AbortSignal) => Promise<void>;
+  /** "rate-limited" when Trustless Work is up but its quota is spent; throws when it refuses or does not answer. */
+  trustlessWork: (signal: AbortSignal) => Promise<"ok" | "rate-limited">;
+  /** The server accounts that pay network fees. */
+  accounts: readonly ServerAccount[];
+  /** Spendable XLM of an account as a decimal string, or null when it does not exist. */
+  spendableXlm: (pubkey: string, signal: AbortSignal) => Promise<string | null>;
+  /** When the post sweep last finished; null as a probe when the deployment runs no sweep. */
+  lastSweep: (() => Promise<Date | null>) | null;
+}
+
+/** The sweep runs every 15 minutes; GitHub's schedule often runs late, so six missed runs is down. */
+export const SWEEP_MAX_AGE_MS = 90 * 60_000;
 const DEFAULT_TIMEOUT_MS = 5_000;
 
 class ProbeTimeout extends Error {
@@ -72,13 +79,19 @@ class ProbeTimeout extends Error {
   }
 }
 
-async function within<T>(ms: number, run: () => Promise<T>): Promise<T> {
+/** Runs `run` with a signal that is aborted, and the wait given up, after `ms`. */
+async function within<T>(ms: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new ProbeTimeout()), ms);
+    timer = setTimeout(() => {
+      const e = new ProbeTimeout();
+      controller.abort(e);
+      reject(e);
+    }, ms);
   });
   try {
-    return await Promise.race([run(), timeout]);
+    return await Promise.race([run(controller.signal), timeout]);
   } finally {
     clearTimeout(timer);
   }
@@ -91,7 +104,7 @@ const short = (pubkey: string) => `${pubkey.slice(0, 4)}…${pubkey.slice(-4)}`;
  * reported as `down` with a generic detail, so nothing a provider said reaches
  * the response.
  */
-async function component(name: string, ms: number, check: () => Promise<Omit<Component, "name">>): Promise<Component> {
+async function component(name: string, ms: number, check: (signal: AbortSignal) => Promise<Omit<Component, "name">>): Promise<Component> {
   try {
     return { name, ...(await within(ms, check)) };
   } catch (e) {
@@ -101,10 +114,13 @@ async function component(name: string, ms: number, check: () => Promise<Omit<Com
   }
 }
 
-export async function checkHealth(p: HealthProbes): Promise<HealthReport> {
+function report(now: Date, components: Component[]): HealthReport {
+  return { ok: components.every((c) => c.status !== "down"), checkedAt: now.toISOString(), components };
+}
+
+function coreComponents(p: CoreProbes): Promise<Component>[] {
   const ms = p.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const now = p.now();
-  const components = await Promise.all([
+  return [
     component("database", ms, async () => {
       await p.database();
       return { status: "ok", detail: "answers queries" };
@@ -113,41 +129,59 @@ export async function checkHealth(p: HealthProbes): Promise<HealthReport> {
       const applied = await p.appliedMigration();
       const want = p.expectedMigration;
       if (applied === want.when) return { status: "ok", detail: `at ${want.tag}` };
+      // A newer migration is applied before its code is deployed: expected during a release, and the old code still runs.
+      if (applied !== null && applied > want.when) return { status: "ok", detail: "database ahead of build" };
       const have = applied === null ? "no migration" : (p.migrationTags.get(applied) ?? "a migration this build does not know");
       return { status: "down", detail: `database has ${have}, this build expects ${want.tag}` };
     }),
-    component("redis", ms, async () => {
+  ];
+}
+
+/** Database and schema only: what the public answer runs. */
+export async function checkCore(p: CoreProbes): Promise<HealthReport> {
+  const now = p.now();
+  return report(now, await Promise.all(coreComponents(p)));
+}
+
+/** Every component: for the bearer of the secret. */
+export async function checkHealth(p: HealthProbes): Promise<HealthReport> {
+  const ms = p.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const now = p.now();
+  const components = await Promise.all([
+    ...coreComponents(p),
+    component("redis", ms, async (signal) => {
       if (p.redis === null) return { status: "skipped", detail: "not configured" };
-      await p.redis();
+      await p.redis(signal);
       return { status: "ok", detail: "answers ping" };
     }),
-    component("horizon", ms, async () => {
-      await p.horizon();
+    component("horizon", ms, async (signal) => {
+      await p.horizon(signal);
       return { status: "ok", detail: "answers" };
     }),
-    component("trustless-work", ms, async () => {
-      await p.trustlessWork();
-      return { status: "ok", detail: "accepts the API key" };
-    }),
+    component("trustless-work", ms, async (signal) =>
+      (await p.trustlessWork(signal)) === "ok" ? { status: "ok", detail: "accepts the API key" } : { status: "ok", detail: "rate limited" },
+    ),
     ...p.accounts.map((a) =>
-      component(`balance:${a.label}`, ms, async () => {
-        const xlm = await p.spendableXlm(a.pubkey);
+      component(`balance:${a.label}`, ms, async (signal) => {
+        const xlm = await p.spendableXlm(a.pubkey, signal);
         if (xlm === null) return { status: "down", detail: `${short(a.pubkey)} does not exist on the network` };
-        const enough = Number(xlm) >= p.minXlm;
-        return { status: enough ? "ok" : "down", detail: `${short(a.pubkey)} has ${xlm} XLM free, threshold ${p.minXlm}` };
+        const enough = Number(xlm) >= a.minXlm;
+        return { status: enough ? "ok" : "down", detail: `${short(a.pubkey)} has ${xlm} XLM free, threshold ${a.minXlm}` };
       }),
     ),
     component("post-sweep", ms, async () => {
       if (p.lastSweep === null) return { status: "skipped", detail: "no sweep configured (CRON_SECRET unset)" };
       const last = await p.lastSweep();
       if (last === null) return { status: "down", detail: "has never finished" };
-      const ageMin = Math.floor((now.getTime() - last.getTime()) / 60_000);
-      return now.getTime() - last.getTime() < SWEEP_MAX_AGE_MS
+      // A clock a little ahead on the database side is not a negative age.
+      const age = Math.max(0, now.getTime() - last.getTime());
+      const ageMin = Math.floor(age / 60_000);
+      return age < SWEEP_MAX_AGE_MS
         ? { status: "ok", detail: `last finished ${ageMin} min ago` }
         : { status: "down", detail: `last finished ${ageMin} min ago, limit ${SWEEP_MAX_AGE_MS / 60_000}` };
     }),
   ]);
-  return { ok: components.every((c) => c.status !== "down"), checkedAt: now.toISOString(), components };
+  return report(now, components);
 }
 
 /** Drizzle's own bookkeeping table: read here only, never part of schema.ts, so drizzle-kit leaves it alone. */
@@ -157,13 +191,22 @@ const drizzleMigrations = pgSchema("drizzle").table("__drizzle_migrations", {
   createdAt: bigint("created_at", { mode: "number" }),
 });
 
+/** The database gives up on a probe's statement after this long, so a stuck query frees its connection. */
+const STATEMENT_TIMEOUT_MS = 5_000;
+
 /** Resolves when the database answers a trivial query. */
 export async function pingDatabase(conn: Db): Promise<void> {
-  await conn.execute(sql`select 1`);
+  await conn.transaction(async (tx) => {
+    await tx.execute(sql.raw(`set local statement_timeout = ${STATEMENT_TIMEOUT_MS}`));
+    await tx.execute(sql`select 1`);
+  });
 }
 
 /** `created_at` of the newest applied migration: drizzle writes the journal entry's `when` there. */
 export async function appliedMigration(conn: Db): Promise<number | null> {
-  const [row] = await conn.select({ at: max(drizzleMigrations.createdAt) }).from(drizzleMigrations);
-  return row?.at ?? null;
+  return conn.transaction(async (tx) => {
+    await tx.execute(sql.raw(`set local statement_timeout = ${STATEMENT_TIMEOUT_MS}`));
+    const [row] = await tx.select({ at: max(drizzleMigrations.createdAt) }).from(drizzleMigrations);
+    return row?.at ?? null;
+  });
 }

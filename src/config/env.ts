@@ -94,6 +94,13 @@ const usdcAmount = z
   }, "must be a positive USDC amount with at most 7 decimals")
   .transform((v) => fromStroops(toStroops(v)));
 
+/** Non-negative XLM amount, digits only, at most 7 decimals. */
+const xlmAmount = z
+  .string()
+  .trim()
+  .regex(/^(?:0|[1-9]\d{0,8})(?:\.\d{1,7})?$/, "must be an XLM amount such as 20 or 2.5")
+  .transform(Number);
+
 const schema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
 
@@ -141,16 +148,12 @@ const schema = z.object({
   /** Bearer secret of the scheduled post sweep (POST /api/cron/posts). Unset = the endpoint answers 404. It travels in a header, so printable ASCII only. */
   CRON_SECRET: optional(z.string().min(32).regex(/^[\x21-\x7e]+$/, "must be the secret alone, with no spaces or line breaks")),
 
-  /** `/api/health` reports a server account (admin, ops, decision ledger) as down below this many spendable XLM. Default 20. */
-  HEALTH_MIN_XLM: z.preprocess(
-    blankAsUnset,
-    z
-      .string()
-      .trim()
-      .regex(/^(?:0|[1-9]\d{0,8})(?:\.\d{1,7})?$/, "must be an XLM amount such as 20 or 2.5")
-      .transform(Number)
-      .default(20),
-  ),
+  /** `/api/health` reports a server account as down below this many spendable XLM. Default 10. */
+  HEALTH_MIN_XLM: z.preprocess(blankAsUnset, xlmAmount.default(10)),
+  /** Per-account overrides of HEALTH_MIN_XLM: platform admin, platform ops, decision ledger. */
+  HEALTH_MIN_XLM_ADMIN: optional(xlmAmount),
+  HEALTH_MIN_XLM_OPS: optional(xlmAmount),
+  HEALTH_MIN_XLM_LEDGER: optional(xlmAmount),
 
   /** Origins besides the network's own site that may sign in and write, comma-separated (`allowedOrigins`). */
   APP_HOSTS: optional(
@@ -322,9 +325,10 @@ export function cronSecret(): string | null {
   return env.CRON_SECRET ?? null;
 }
 
-/** Spendable XLM below which `/api/health` reports a server account as down. */
-export function healthMinXlm(): number {
-  return env.HEALTH_MIN_XLM;
+/** Spendable XLM below which `/api/health` reports each server account as down. */
+export function healthMinXlm(): { admin: number; ops: number; ledger: number } {
+  const all = env.HEALTH_MIN_XLM;
+  return { admin: env.HEALTH_MIN_XLM_ADMIN ?? all, ops: env.HEALTH_MIN_XLM_OPS ?? all, ledger: env.HEALTH_MIN_XLM_LEDGER ?? all };
 }
 
 /**
