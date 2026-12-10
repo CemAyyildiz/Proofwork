@@ -144,7 +144,7 @@ export const submissions = pgTable(
     fundingSource: text("funding_source"),
     status: submissionStatus("status").notNull().default("pending"),
     submittedAt: createdAt(),
-    /** Last time X found the post at a decision point. Null = not re-checked since submission. */
+    /** Last time X answered about the post, written by decision points and the scheduled sweep. Null = not re-checked since submission. */
     postCheckedAt: timestamp("post_checked_at", { withTimezone: true }),
     /** First not-found answer from X still unanswered by a found one. Null = not suspect. */
     postMissingAt: timestamp("post_missing_at", { withTimezone: true }),

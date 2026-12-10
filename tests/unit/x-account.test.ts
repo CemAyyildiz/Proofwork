@@ -475,6 +475,7 @@ describe("finishConnect", () => {
         throw new Error(`boom ${code} ${codeVerifier}`);
       },
       postAuthor: async () => ({ found: false as const }),
+      postsStatus: async () => new Map(),
     };
     const logs = captureLogs();
     const out = await finishConnect({ pubkey: WALLET_A, flowToken: flow.flowToken, query: flow.query, x: broken, conn, now: NOW });

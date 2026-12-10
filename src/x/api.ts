@@ -2,10 +2,10 @@ import { z } from "zod";
 import { postIdSchema } from "@/domain/submission-url";
 import { xUserIdSchema } from "@/domain/x-connect";
 import { AppError } from "@/lib/errors";
-import type { PostAuthor, XPort } from "./port";
+import { POSTS_PER_LOOKUP, type PostAuthor, type XPort } from "./port";
 
 /**
- * X over plain fetch: Sign in with X and the post-author lookup.
+ * X over plain fetch: Sign in with X and the post-author lookups.
  *
  * Sign in with X, read from docs.x.com (OAuth 2.0 authorization code with
  * PKCE, GET /2/users/me) on 2026-10-13:
@@ -34,6 +34,18 @@ import type { PostAuthor, XPort } from "./port";
  *   - 429 carries `x-rate-limit-reset`, a Unix timestamp
  * Not exercised against X yet: the first live call must confirm this shape.
  *
+ * Batch lookup, read from docs.x.com (Get Posts by IDs) on 2026-12-10:
+ *   - GET https://api.x.com/2/tweets?ids=<1 to 100 IDs, comma-separated>,
+ *     each `^[0-9]{1,19}$`, with `expansions=author_id`; accepts the app token
+ *   - a 200 carries the posts found under `data[]` (`id`, `author_id`) and
+ *     problems under `errors[]`, each with a `type` and an optional
+ *     `resource_id`
+ *   - only `data[].id`, `data[].author_id`, `errors[].resource_id` and
+ *     `errors[].type` are parsed; a not-found or not-authorized problem naming
+ *     an asked ID is "not found", and an ID in neither list stays unknown
+ *     (`resource-unavailable` included: it is not an answer)
+ * Not exercised against X yet either: the first live sweep confirms it.
+ *
  * Errors carry the step, the HTTP status and, on a 429, the reset time only:
  * X's bodies and the request parameters stay out of them.
  */
@@ -61,10 +73,16 @@ const noPostSchema = z.union([
   z.object({ data: z.undefined().optional(), errors: z.array(problem).min(1) }).transform((v) => v.errors),
   problem.transform((v) => [v]),
 ]);
+/** The batch reply: found posts and per-ID problems. Every other field, `text` included, is stripped here. */
+const postsSchema = z.object({
+  data: z.array(z.object({ id: postIdSchema, author_id: xUserIdSchema })).optional(),
+  errors: z.array(z.object({ resource_id: z.string().optional(), type: z.string() })).optional(),
+});
+
 /** Statuses whose body can say "no such post"; any other non-200 is X failing to answer. */
 const NO_POST_STATUSES: ReadonlySet<number> = new Set([200, 403, 404]);
 
-type Step = "token" | "identity" | "post";
+type Step = "token" | "identity" | "post" | "posts";
 type Reason = "unreachable" | "status" | "body" | "id";
 
 function failed(step: Step, details: { reason: Reason; status?: number; resetAt?: number }): AppError {
@@ -145,6 +163,31 @@ export class XApi implements XPort {
     const problems = noPostSchema.safeParse(json);
     if (problems.success && problems.data.some((p) => NOT_VISIBLE.test(p.type))) return { found: false };
     throw failed("post", { reason: status === 200 ? "body" : "status", status });
+  }
+
+  async postsStatus(ids: readonly string[]): Promise<Map<string, PostAuthor>> {
+    const asked = new Set(ids);
+    // The IDs become part of the query, so each is checked here whatever the caller did.
+    if (asked.size === 0 || asked.size > POSTS_PER_LOOKUP || ids.some((id) => !postIdSchema.safeParse(id).success)) {
+      throw failed("posts", { reason: "id" });
+    }
+    const { status, text, resetAt } = await this.send("posts", `${POST_URL}?ids=${[...asked].join(",")}&expansions=author_id`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${this.config.bearerToken}` },
+    });
+    if (status !== 200) throw failed("posts", { reason: "status", status, ...(resetAt === undefined ? {} : { resetAt }) });
+    const body = postsSchema.safeParse(parseJson(text));
+    if (!body.success) throw failed("posts", { reason: "body", status });
+
+    const out = new Map<string, PostAuthor>();
+    // A problem first, so a post X lists as found wins over any problem naming the same ID.
+    for (const p of body.data.errors ?? []) {
+      if (p.resource_id !== undefined && asked.has(p.resource_id) && NOT_VISIBLE.test(p.type)) out.set(p.resource_id, { found: false });
+    }
+    for (const post of body.data.data ?? []) {
+      if (asked.has(post.id)) out.set(post.id, { found: true, authorId: post.author_id });
+    }
+    return out;
   }
 
   /** One request that must answer 200 with a body the schema accepts. */

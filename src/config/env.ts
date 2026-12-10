@@ -124,6 +124,9 @@ const schema = z.object({
   X_REDIRECT_URI: optional(z.string().url().refine(isCallbackUrl, `must be https://<host>${X_CALLBACK_PATH} with nothing after the path`)),
   /** App-only Bearer Token of the same X app: asks X who wrote a submitted post. It travels in a header, so no spaces or line breaks. */
   X_BEARER_TOKEN: optional(z.string().regex(/^[\x21-\x7e]+$/, "must be the token alone, with no spaces or line breaks")),
+
+  /** Bearer secret of the scheduled post sweep (POST /api/cron/posts). Unset = the endpoint answers 404. It travels in a header, so printable ASCII only. */
+  CRON_SECRET: optional(z.string().min(32).regex(/^[\x21-\x7e]+$/, "must be the secret alone, with no spaces or line breaks")),
 });
 
 type Parsed = z.infer<typeof schema>;
@@ -273,4 +276,9 @@ export function xConfig(): XConfig | null {
   // `load` guarantees all four or none.
   if (clientId === undefined || clientSecret === undefined || redirectUri === undefined || bearerToken === undefined) return null;
   return { clientId, clientSecret, redirectUri, bearerToken };
+}
+
+/** The post sweep's bearer secret, or null when the deployment runs no sweep. */
+export function cronSecret(): string | null {
+  return env.CRON_SECRET ?? null;
 }

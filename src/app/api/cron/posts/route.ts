@@ -1,0 +1,46 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { NextResponse } from "next/server";
+import { z } from "zod";
+import { cronSecret } from "@/config/env";
+import { db } from "@/db/client";
+import { AppError } from "@/lib/errors";
+import { clientIp, errorResponse } from "@/lib/http";
+import { enforce, limiters } from "@/lib/ratelimit";
+import { sweepPosts, xPostsStatusReader } from "@/services/post-check";
+
+export const runtime = "nodejs";
+/** The sweep stops starting batches after 45 s (SWEEP_BUDGET_MS), so it ends inside this. */
+export const maxDuration = 60;
+
+const authorization = z.string().regex(/^Bearer [\x21-\x7e]+$/);
+
+/** Constant-time: both sides are hashed first, so neither the content nor the length of the secret leaks through timing. */
+function sameSecret(given: string, secret: string): boolean {
+  const digest = (v: string) => createHash("sha256").update(v).digest();
+  return timingSafeEqual(digest(given), digest(secret));
+}
+
+/**
+ * One post sweep (services/post-check.ts), called by the scheduled GitHub
+ * Actions workflow with `Authorization: Bearer <CRON_SECRET>`. Answers 404
+ * when the deployment has no secret, 429 past the per-address limit, 401
+ * before any database read when the header is missing or wrong, and otherwise
+ * the run's counts and nothing else: 200, or 502 when X answered for no row
+ * the run tried, so the scheduled job goes red.
+ */
+export async function POST(req: Request): Promise<Response> {
+  try {
+    const secret = cronSecret();
+    if (secret === null) throw AppError.notFound("page");
+    // Wrong-secret attempts from one address are limited before the secret is compared.
+    await enforce(limiters.authIp, `cron-ip:${clientIp(req)}`);
+    const header = authorization.safeParse(req.headers.get("authorization"));
+    if (!header.success || !sameSecret(header.data.slice("Bearer ".length), secret)) throw AppError.unauthenticated();
+    await enforce(limiters.cron, "post-sweep");
+    const { checked, live, missing, removed, failed } = await sweepPosts(xPostsStatusReader, db, new Date());
+    const status = checked === 0 && failed > 0 ? 502 : 200;
+    return NextResponse.json({ checked, live, missing, removed, failed }, { status, headers: { "cache-control": "no-store" } });
+  } catch (e) {
+    return errorResponse(e);
+  }
+}

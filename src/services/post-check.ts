@@ -1,11 +1,13 @@
 import "server-only";
-import { and, eq, inArray, isNull, notExists } from "drizzle-orm";
+import { and, asc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, lte, notExists, notInArray, or, sql } from "drizzle-orm";
 import { db, type Db } from "@/db/client";
-import { payouts, submissions } from "@/db/schema";
+import { campaigns, decisions, payouts, submissions, type Submission } from "@/db/schema";
 import { nextPostState, postStateOf, type PostState } from "@/domain/post-state";
+import { postIdSchema } from "@/domain/submission-url";
 import { AppError, isAppError } from "@/lib/errors";
 import { log } from "@/lib/logger";
-import type { PostAuthor } from "@/x/port";
+import { getX } from "@/x";
+import { POSTS_PER_LOOKUP, type PostAuthor } from "@/x/port";
 import { xPostAuthorReader, type PostAuthorReader } from "./submission";
 
 const named = (shortId: string | undefined, message: string) => (shortId ? `${shortId}: ${message}` : message);
@@ -23,10 +25,14 @@ export function postRefusal(state: PostState, shortId?: string): AppError | null
 
 /** The post ID a row was submitted with: the stored one, or the ID that ends its link on rows the backfill skipped. */
 function postIdOf(row: { postId: string | null; workUrl: string }): string {
-  if (row.postId) return row.postId;
-  const tail = /\/status\/([0-9]+)$/.exec(row.workUrl)?.[1];
-  if (!tail) throw new AppError("INTERNAL", "submission has no post id");
-  return tail;
+  const id = postIdOrTail(row);
+  if (!id) throw new AppError("INTERNAL", "submission has no post id");
+  return id;
+}
+
+/** Same as `postIdOf`, without throwing: undefined when the row has neither. */
+function postIdOrTail(row: { postId: string | null; workUrl: string }): string | undefined {
+  return row.postId || /\/status\/([0-9]+)$/.exec(row.workUrl)?.[1];
 }
 
 /**
@@ -34,14 +40,8 @@ function postIdOf(row: { postId: string | null; workUrl: string }): string {
  * (domain/post-state.ts). Only existence is read from the answer.
  *
  * An X error changes nothing and is thrown as a retryable X error. A removed
- * row is not asked about again. When the post becomes removed on an in-flight
- * row (in review, in re-review or passed, with no payout), the row is rejected
- * and withdrawn, which frees the wallet's place in the campaign. A row with a
- * payout, or one already rejected by a FAIL, only records the removal and
- * keeps its place, so removal never opens a second payout or a retry after a FAIL.
- *
- * The write is guarded on the columns read: when another check got there
- * first, its result stands and is returned.
+ * row is not asked about again. The answer is recorded by `applyPostAnswer`,
+ * which also withdraws an in-flight row whose post became removed.
  */
 export async function checkSubmissionPost(
   submissionId: string,
@@ -69,13 +69,56 @@ export async function checkSubmissionPost(
     throw new AppError("X", "couldn't check the post with X, try again");
   }
 
-  const next = nextPostState(row, answer.found ? "found" : "not_found", now);
+  const state = await applyPostAnswer(row, answer.found, conn, now);
+  if (state !== "live") log.info("post not found on X", { submission: row.shortId, state });
+  return state;
+}
+
+/** The columns `applyPostAnswer` reads from a submission row. */
+export type PostAnswerRow = Pick<Submission, "id" | "postCheckedAt" | "postMissingAt" | "postRemovedAt">;
+
+/** Statuses a removal takes out of the campaign: in review, in re-review, passed. */
+const IN_FLIGHT = ["pending", "appealed", "decided"] as const;
+
+export interface ApplyPostAnswerOptions {
+  /**
+   * Write nothing to an in-flight row while its campaign's payout lease is
+   * live at `now`: an approval run may be appending its milestone. The sweep
+   * sets this; a decision point, which may hold that lease itself, does not.
+   */
+  skipWhilePayoutRuns?: boolean;
+}
+
+/**
+ * Records X's answer about a row's post (domain/post-state.ts) and returns
+ * the resulting state. Writes nothing for a removed row. When the post
+ * becomes removed on an in-flight row (in review, in re-review or passed,
+ * with no payout), the row is rejected and withdrawn, which frees the
+ * wallet's place in the campaign. A row with a payout, or one already
+ * rejected by a FAIL, only records the removal and keeps its place, so
+ * removal never opens a second payout or a retry after a FAIL.
+ *
+ * The write is guarded on the post columns of `row`: when another check got
+ * there first, or the lease guard holds, nothing is written and the row's
+ * current state is returned.
+ */
+export async function applyPostAnswer(row: PostAnswerRow, found: boolean, conn: Db, now: Date, options: ApplyPostAnswerOptions = {}): Promise<PostState> {
+  if (row.postRemovedAt !== null) return "removed";
+  const next = nextPostState(row, found ? "found" : "not_found", now);
   const state = postStateOf(next);
+  // An in-flight row of a campaign whose payout lease is live: an approval run may be appending its milestone.
+  const noPayoutRun = options.skipWhilePayoutRuns
+    ? or(
+        notInArray(submissions.status, [...IN_FLIGHT]),
+        notExists(conn.select({ id: campaigns.id }).from(campaigns).where(and(eq(campaigns.id, submissions.campaignId), gt(campaigns.payoutLockUntil, now)))),
+      )
+    : undefined;
   const unchangedSinceRead = and(
     eq(submissions.id, row.id),
     isNull(submissions.postRemovedAt),
     row.postMissingAt === null ? isNull(submissions.postMissingAt) : eq(submissions.postMissingAt, row.postMissingAt),
     row.postCheckedAt === null ? isNull(submissions.postCheckedAt) : eq(submissions.postCheckedAt, row.postCheckedAt),
+    noPayoutRun,
   );
 
   const written = await conn.transaction(async (tx) => {
@@ -89,19 +132,204 @@ export async function checkSubmissionPost(
           and(
             eq(submissions.id, row.id),
             // In flight: pending has no decision, decided is a PASS, appealed is a FAIL under re-review. A plain FAIL is `rejected` and stays.
-            inArray(submissions.status, ["pending", "appealed", "decided"]),
+            inArray(submissions.status, [...IN_FLIGHT]),
             notExists(tx.select({ id: payouts.id }).from(payouts).where(eq(payouts.submissionId, submissions.id))),
+            // Again here: a lease taken between the two statements still keeps the row in.
+            noPayoutRun,
           ),
         );
     }
     return true;
   });
+  if (written) return state;
 
-  if (!written) {
-    const fresh = (await conn.select().from(submissions).where(eq(submissions.id, row.id)).limit(1))[0];
-    if (!fresh) throw AppError.notFound("submission");
-    return postStateOf(fresh);
+  const fresh = (await conn.select().from(submissions).where(eq(submissions.id, row.id)).limit(1))[0];
+  if (!fresh) throw AppError.notFound("submission");
+  return postStateOf(fresh);
+}
+
+/** Asks X about up to 100 posts in one request. Injected like `PostAuthorReader`. */
+export type PostsStatusReader = (ids: readonly string[]) => Promise<Map<string, PostAuthor>>;
+
+/** Default batch reader: one call to X with the app's own token. No X credentials is a failed lookup. */
+export const xPostsStatusReader: PostsStatusReader = async (ids) => {
+  const x = getX();
+  if (!x) throw new AppError("X", "x is not configured", { step: "posts", reason: "not_configured" });
+  return x.postsStatus(ids);
+};
+
+/** The most batch lookups one sweep makes, so at most 1000 posts a run. */
+export const SWEEP_MAX_BATCHES = 10;
+/** No batch starts once this long has passed since the run began, so the run ends well inside the route's 60 s. */
+export const SWEEP_BUDGET_MS = 45_000;
+
+export interface SweepOptions {
+  /** Time since the run began after which no new batch starts. */
+  budgetMs?: number;
+  /** Wall clock in ms for the budget; `now` stays the time written to rows. */
+  clock?: () => number;
+}
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+/** An in-flight row is due once its last check is older than this. */
+export const SWEEP_IN_FLIGHT_AFTER_MS = 60 * MINUTE;
+/** A decided row is due daily while its latest decision is at most 30 days old, weekly after that. */
+export const SWEEP_RECENT_DECISION_MS = 30 * DAY;
+export const SWEEP_RECENT_AFTER_MS = DAY;
+export const SWEEP_OLD_AFTER_MS = 7 * DAY;
+
+/**
+ * What one sweep did, in rows. `checked` rows got an answer from X and are
+ * split into the state they are in now; `failed` rows got none (X failed the
+ * batch, named the ID in neither list, or the run stopped on a rate limit)
+ * and are unchanged. Rows of batches the time budget left unstarted are in
+ * neither count: they wait for the next run.
+ */
+export interface SweepCounts {
+  checked: number;
+  live: number;
+  missing: number;
+  removed: number;
+  failed: number;
+}
+
+type DueRow = PostAnswerRow & Pick<Submission, "shortId" | "postId" | "workUrl">;
+
+/**
+ * The rows due for a look-up at `now`, least recently checked first, at most
+ * one sweep's worth. Removed rows never are. In-flight rows of a campaign
+ * whose payout lease is live wait for the next run: an approval run may be
+ * appending their milestones.
+ */
+async function duePosts(conn: Db, now: Date): Promise<DueRow[]> {
+  const ago = (ms: number) => new Date(now.getTime() - ms);
+  const checkedBefore = (t: Date) => or(isNull(submissions.postCheckedAt), lt(submissions.postCheckedAt, t));
+  const decided = (since?: Date) =>
+    exists(
+      conn
+        .select({ id: decisions.id })
+        .from(decisions)
+        .where(and(eq(decisions.submissionId, submissions.id), since ? gte(decisions.decidedAt, since) : undefined)),
+    );
+  return conn
+    .select({
+      id: submissions.id,
+      shortId: submissions.shortId,
+      postId: submissions.postId,
+      workUrl: submissions.workUrl,
+      postCheckedAt: submissions.postCheckedAt,
+      postMissingAt: submissions.postMissingAt,
+      postRemovedAt: submissions.postRemovedAt,
+    })
+    .from(submissions)
+    .innerJoin(campaigns, eq(campaigns.id, submissions.campaignId))
+    .where(
+      and(
+        isNull(submissions.postRemovedAt),
+        or(notInArray(submissions.status, [...IN_FLIGHT]), isNull(campaigns.payoutLockUntil), lte(campaigns.payoutLockUntil, now)),
+        or(
+          // In flight on a campaign still open: at least hourly.
+          and(inArray(submissions.status, [...IN_FLIGHT]), isNull(campaigns.closedAt), isNull(submissions.postMissingAt), checkedBefore(ago(SWEEP_IN_FLIGHT_AFTER_MS))),
+          // Not found once: every run, so the second answer comes 10 to 25 minutes later.
+          isNotNull(submissions.postMissingAt),
+          // Shown publicly with a decision: daily for 30 days after the latest one, weekly after that.
+          and(decided(ago(SWEEP_RECENT_DECISION_MS)), checkedBefore(ago(SWEEP_RECENT_AFTER_MS))),
+          and(decided(), checkedBefore(ago(SWEEP_OLD_AFTER_MS))),
+        ),
+      ),
+    )
+    .orderBy(sql`${submissions.postCheckedAt} asc nulls first`, asc(submissions.id))
+    .limit(SWEEP_MAX_BATCHES * POSTS_PER_LOOKUP);
+}
+
+function rateLimited(e: unknown): boolean {
+  return isAppError(e) && e.code === "X" && e.details?.["status"] === 429;
+}
+
+/**
+ * One sweep: looks up every due post in batches of up to 100 IDs and records
+ * each answer with `applyPostAnswer`, the same rules as a decision point. A
+ * batch X fails changes nothing; later batches still run, except after a 429,
+ * which ends the run, and no batch starts once the time budget is spent.
+ * Nothing is retried within a run: the next run asks again. A row whose
+ * write throws is counted failed and the run goes on. The run's counts are
+ * logged and returned; per row, only the short ID of a removal or a failed
+ * write is logged.
+ */
+export async function sweepPosts(
+  reader: PostsStatusReader = xPostsStatusReader,
+  conn: Db = db,
+  now: Date = new Date(),
+  { budgetMs = SWEEP_BUDGET_MS, clock = Date.now }: SweepOptions = {},
+): Promise<SweepCounts> {
+  const began = clock();
+  const counts: SweepCounts = { checked: 0, live: 0, missing: 0, removed: 0, failed: 0 };
+  const byPost = new Map<string, DueRow[]>();
+  for (const row of await duePosts(conn, now)) {
+    const postId = postIdOrTail(row);
+    // No post ID X would take (none on the row, or a legacy link tail that is not canonical): sent, it would fail its whole batch.
+    if (postId === undefined || !postIdSchema.safeParse(postId).success) {
+      counts.failed += 1;
+      continue;
+    }
+    byPost.set(postId, [...(byPost.get(postId) ?? []), row]);
   }
-  if (state !== "live") log.info("post not found on X", { submission: row.shortId, state });
-  return state;
+
+  const ids = [...byPost.keys()];
+  const batches: string[][] = [];
+  for (let i = 0; i < ids.length && batches.length < SWEEP_MAX_BATCHES; i += POSTS_PER_LOOKUP) batches.push(ids.slice(i, i + POSTS_PER_LOOKUP));
+  const rowsOf = (batch: readonly string[]) => batch.reduce((n, id) => n + (byPost.get(id)?.length ?? 0), 0);
+
+  let failedBatches = 0;
+  let stopped = false;
+  let deferred = 0;
+  for (const [i, batch] of batches.entries()) {
+    if (clock() - began >= budgetMs) {
+      deferred = batches.slice(i).reduce((n, rest) => n + rowsOf(rest), 0);
+      break;
+    }
+    let answers: Map<string, PostAuthor>;
+    try {
+      answers = await reader(batch);
+    } catch (e) {
+      failedBatches += 1;
+      counts.failed += rowsOf(batch);
+      if (rateLimited(e)) {
+        stopped = true;
+        counts.failed += batches.slice(i + 1).reduce((n, rest) => n + rowsOf(rest), 0);
+        break;
+      }
+      continue;
+    }
+    for (const id of batch) {
+      const answer = answers.get(id);
+      for (const row of byPost.get(id) ?? []) {
+        if (!answer) {
+          counts.failed += 1;
+          continue;
+        }
+        let state: PostState;
+        let withdrawn = false;
+        try {
+          state = await applyPostAnswer(row, answer.found, conn, now, { skipWhilePayoutRuns: true });
+          if (state === "removed") {
+            const after = (await conn.select({ withdrawnAt: submissions.withdrawnAt }).from(submissions).where(eq(submissions.id, row.id)).limit(1))[0];
+            withdrawn = after?.withdrawnAt != null;
+          }
+        } catch (e) {
+          counts.failed += 1;
+          log.warn("post sweep row failed", { submission: row.shortId, kind: isAppError(e) ? e.code : e instanceof Error ? e.name : "unknown" });
+          continue;
+        }
+        counts.checked += 1;
+        counts[state] += 1;
+        if (state === "removed") log.info("post removed by sweep", { submission: row.shortId, withdrawn });
+      }
+    }
+  }
+
+  const summary = { ...counts, batches: batches.length, failedBatches, deferred };
+  if (stopped) log.warn("post sweep stopped on an X rate limit", summary);
+  else log.info("post sweep", summary);
+  return counts;
 }

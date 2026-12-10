@@ -1,0 +1,40 @@
+name: post-sweep
+
+# Every 15 minutes, asks each deployment to look up its due posts on X
+# (POST /api/cron/posts). Vercel Cron on Hobby runs at most once a day.
+# A host whose secret is not set in the repo is skipped, not failed.
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: post-sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: mainnet
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET_MAINNET }}
+        # The header goes in on stdin, so the secret is never on a command line.
+        run: |
+          if [ -z "$CRON_SECRET" ]; then echo "secret not set, skipping proofwork.online"; exit 0; fi
+          printf 'Authorization: Bearer %s\n' "$CRON_SECRET" \
+            | curl --silent --show-error --fail-with-body --max-time 120 -X POST -H @- \
+              https://proofwork.online/api/cron/posts
+      - name: testnet
+        # Runs even when the mainnet call failed.
+        if: ${{ !cancelled() }}
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET_TESTNET }}
+        run: |
+          if [ -z "$CRON_SECRET" ]; then echo "secret not set, skipping testnet.proofwork.online"; exit 0; fi
+          printf 'Authorization: Bearer %s\n' "$CRON_SECRET" \
+            | curl --silent --show-error --fail-with-body --max-time 120 -X POST -H @- \
+              https://testnet.proofwork.online/api/cron/posts

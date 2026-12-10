@@ -365,3 +365,145 @@ describe("XApi.postAuthor", () => {
     });
   });
 });
+
+describe("XApi.postsStatus", () => {
+  const LIVE = "1841200000000000001";
+  const GONE = "1841200000000000002";
+  const HIDDEN = "1841200000000000003";
+  const SILENT = "1841200000000000004";
+
+  /** A post as the batch lookup sends it with the author expansion: text, handle and name ride along. */
+  const post = (id: string, author = "111") => ({ id, text: POST_TEXT, author_id: author, edit_history_tweet_ids: [id] });
+  /** A per-ID problem as X lists it under `errors` on a 200. */
+  const problem = (id: string, kind: string) => ({
+    value: id,
+    detail: `Could not find tweet with ids: [${id}].`,
+    title: "Not Found Error",
+    resource_type: "tweet",
+    parameter: "ids",
+    resource_id: id,
+    type: `https://api.x.com/2/problems/${kind}`,
+  });
+  const includes = { users: [{ id: "111", name: NAME, username: HANDLE }] };
+
+  function stub(reply: FakeReply): { fetch: typeof fetch; seen: Seen[] } {
+    const seen: Seen[] = [];
+    return {
+      seen,
+      fetch: fakeFetch((url, init) => {
+        seen.push({ url, init });
+        return reply;
+      }),
+    };
+  }
+
+  it("asks the fixed host for all the IDs in one request with the app token, and for nothing but the author", async () => {
+    const x = stub({ status: 200, body: { data: [post(LIVE), post(GONE)], includes } });
+    await new XApi(config, x.fetch).postsStatus([LIVE, GONE]);
+    expect(x.seen).toHaveLength(1);
+    const req = x.seen[0];
+    expect(req?.url).toBe(`https://api.x.com/2/tweets?ids=${LIVE},${GONE}&expansions=author_id`);
+    expect(req?.init.method).toBe("GET");
+    expect(header(req?.init ?? {}, "authorization")).toBe(`Bearer ${APP_BEARER}`);
+    expect(req?.init.redirect).toBe("error");
+    expect(Object.fromEntries(new URL(req?.url ?? "").searchParams)).toEqual({ ids: `${LIVE},${GONE}`, expansions: "author_id" });
+  });
+
+  it("data only: every post found, with its author and nothing else", async () => {
+    const out = await new XApi(config, stub({ status: 200, body: { data: [post(LIVE), post(GONE, "222")], includes } }).fetch).postsStatus([LIVE, GONE]);
+    expect(out).toEqual(new Map([[LIVE, { found: true, authorId: "111" }], [GONE, { found: true, authorId: "222" }]]));
+    const text = JSON.stringify([...out]);
+    for (const leak of [POST_TEXT, HANDLE, NAME, APP_BEARER]) expect(text).not.toContain(leak);
+  });
+
+  it("errors only: a not-found and a not-authorized post are both not found", async () => {
+    const body = { errors: [problem(GONE, "resource-not-found"), problem(HIDDEN, "not-authorized-for-resource")] };
+    const out = await new XApi(config, stub({ status: 200, body }).fetch).postsStatus([GONE, HIDDEN]);
+    expect(out).toEqual(new Map([[GONE, { found: false }], [HIDDEN, { found: false }]]));
+  });
+
+  it("mixed: found and not found side by side; another problem type and an ID in neither list stay unknown", async () => {
+    const body = {
+      data: [post(LIVE)],
+      errors: [problem(GONE, "resource-not-found"), problem(HIDDEN, "resource-unavailable")],
+      includes,
+    };
+    const out = await new XApi(config, stub({ status: 200, body }).fetch).postsStatus([LIVE, GONE, HIDDEN, SILENT]);
+    expect(out).toEqual(new Map([[LIVE, { found: true, authorId: "111" }], [GONE, { found: false }]]));
+    expect(out.has(HIDDEN)).toBe(false);
+    expect(out.has(SILENT)).toBe(false);
+  });
+
+  it("ignores answers about IDs it did not ask for, and a post in data wins over a problem naming it", async () => {
+    const body = { data: [post(LIVE), post(SILENT)], errors: [problem(LIVE, "resource-not-found"), problem(GONE, "resource-not-found")] };
+    const out = await new XApi(config, stub({ status: 200, body }).fetch).postsStatus([LIVE]);
+    expect(out).toEqual(new Map([[LIVE, { found: true, authorId: "111" }]]));
+  });
+
+  it("a problem without a resource ID names no post", async () => {
+    const body = { errors: [{ title: "Partial Error", type: "https://api.x.com/2/problems/resource-not-found" }] };
+    const out = await new XApi(config, stub({ status: 200, body }).fetch).postsStatus([GONE]);
+    expect(out.size).toBe(0);
+  });
+
+  describe("failures", () => {
+    async function failure(fetchImpl: typeof fetch, ids: readonly string[] = [LIVE]): Promise<{ error: unknown; text: string }> {
+      const error = await new XApi(config, fetchImpl).postsStatus(ids).then(
+        () => {
+          throw new Error("postsStatus should have failed");
+        },
+        (e: unknown) => e,
+      );
+      const e = error as { message?: string; details?: unknown; cause?: unknown; stack?: string };
+      return { error, text: JSON.stringify([e.message, e.details, String(e.cause), e.stack]) };
+    }
+
+    it("is a typed X error on 429 and carries when the limit resets, nothing else", async () => {
+      const x = stub({ status: 429, body: { title: "Too Many Requests", detail: HANDLE }, headers: { "x-rate-limit-reset": "1791900000" } });
+      const { error, text } = await failure(x.fetch);
+      expect((error as { details?: unknown }).details).toEqual({ step: "posts", reason: "status", status: 429, resetAt: 1791900000 });
+      expect(text).not.toContain(HANDLE);
+    });
+
+    it("is a typed X error on 503, even with a page", async () => {
+      const { error, text } = await failure(stub(new Response(`<html>${POST_TEXT}</html>`, { status: 503 })).fetch);
+      expect(error).toMatchObject({ code: "X", details: { step: "posts", reason: "status", status: 503 } });
+      expect(text).not.toContain(POST_TEXT);
+    });
+
+    it("is a typed X error on a 404 that carries not-found problems: only a 200 answers per ID", async () => {
+      const { error } = await failure(stub({ status: 404, body: { errors: [problem(LIVE, "resource-not-found")] } }).fetch);
+      expect(error).toMatchObject({ code: "X", details: { step: "posts", reason: "status", status: 404 } });
+    });
+
+    it.each<[string, FakeReply]>([
+      ["a body that is not JSON", new Response(`<html>${POST_TEXT}</html>`, { status: 200 })],
+      ["a post without an author", { status: 200, body: { data: [{ id: LIVE, text: POST_TEXT }] } }],
+      ["a post ID that is not one", { status: 200, body: { data: [{ id: HANDLE, author_id: "111" }] } }],
+      ["data that is not a list", { status: 200, body: { data: post(LIVE) } }],
+    ])("is a typed X error when a 200 has %s", async (_label, reply) => {
+      const { error, text } = await failure(stub(reply).fetch);
+      expect(error).toMatchObject({ code: "X", details: { step: "posts", reason: "body", status: 200 } });
+      for (const leak of [POST_TEXT, HANDLE, APP_BEARER]) expect(text).not.toContain(leak);
+    });
+
+    it.each<[string, readonly string[]]>([
+      ["no ID", []],
+      ["101 IDs", Array.from({ length: 101 }, (_, i) => `${1000 + i}`)],
+      ["an ID that is not one", [LIVE, "12,13"]],
+      ["an ID with a leading zero", ["0123"]],
+    ])("never sends a request for %s", async (_label, ids) => {
+      const x = stub({ status: 200, body: { data: [] } });
+      const { error } = await failure(x.fetch, ids);
+      expect(error).toMatchObject({ code: "X", details: { step: "posts", reason: "id" } });
+      expect(x.seen).toHaveLength(0);
+    });
+
+    it("takes exactly 100 IDs", async () => {
+      const ids = Array.from({ length: 100 }, (_, i) => `${1000 + i}`);
+      const x = stub({ status: 200, body: { data: [] } });
+      await expect(new XApi(config, x.fetch).postsStatus(ids)).resolves.toEqual(new Map());
+      expect(x.seen).toHaveLength(1);
+    });
+  });
+});
