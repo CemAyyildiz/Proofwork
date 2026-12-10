@@ -1,7 +1,7 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
-import { campaigns, submissions } from "@/db/schema";
+import { campaigns, jobRuns, submissions } from "@/db/schema";
 import { FakeX } from "@/x/fake";
 import { makeTestDb } from "./db";
 
@@ -85,6 +85,7 @@ describe("POST /api/cron/posts", () => {
     expect((await call(r, `Bearer ${SECRET}`)).status).toBe(404);
     expect((await call(r)).status).toBe(404);
     expect(x.batches).toEqual([]);
+    expect(await conn.select().from(jobRuns)).toEqual([]);
   });
 
   it.each<[string, string | undefined]>([
@@ -111,6 +112,23 @@ describe("POST /api/cron/posts", () => {
     expect(x.batches).toHaveLength(1);
   });
 
+  it("records the finished run in job_run for the health check, overwriting the last one", async () => {
+    const r = await route(SECRET);
+    const before = Date.now();
+    expect((await call(r, `Bearer ${SECRET}`)).status).toBe(200);
+    const [first, ...rest] = await conn.select().from(jobRuns);
+    expect(rest).toEqual([]);
+    expect(first?.name).toBe("post-sweep");
+    expect(first?.summary).toEqual({ checked: 2, live: 1, missing: 1, hidden: 0, removed: 0, failed: 0 });
+    expect(first?.finishedAt.getTime()).toBeGreaterThanOrEqual(before - 1000);
+    const again = await call(r, `Bearer ${SECRET}`);
+    expect(again.status).toBe(200);
+    const rows = await conn.select().from(jobRuns);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.summary).toEqual(await again.json());
+    expect(rows[0]?.finishedAt.getTime()).toBeGreaterThanOrEqual(first?.finishedAt.getTime() ?? Infinity);
+  });
+
   it("answers 502 with the counts when X failed for every row, and changes nothing", async () => {
     x.failPosts();
     const r = await route(SECRET);
@@ -118,6 +136,8 @@ describe("POST /api/cron/posts", () => {
     expect(res.status).toBe(502);
     expect(await res.json()).toEqual({ checked: 0, live: 0, missing: 0, hidden: 0, removed: 0, failed: 2 });
     expect((await conn.select().from(submissions)).every((s) => s.postCheckedAt === null)).toBe(true);
+    // A run that reached X for nothing is not a heartbeat: the health check keeps counting from the last good one.
+    expect(await conn.select().from(jobRuns)).toEqual([]);
   });
 
   it("answers 429 to an address past its limit before comparing the secret", async () => {

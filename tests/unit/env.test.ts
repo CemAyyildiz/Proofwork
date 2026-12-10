@@ -341,3 +341,37 @@ describe("allowed origins", () => {
     },
   );
 });
+
+describe("healthMinXlm", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  async function withMin(value: string | undefined): Promise<number> {
+    vi.resetModules();
+    vi.stubEnv("DATABASE_URL", "postgres://u:p@localhost/db");
+    vi.stubEnv("STELLAR_NETWORK", "testnet");
+    vi.stubEnv("TW_API_KEY", "k".repeat(16));
+    vi.stubEnv("PLATFORM_ADMIN_SECRET", Keypair.random().secret());
+    vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
+    vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
+    vi.stubEnv("SESSION_SECRET", "s".repeat(43));
+    vi.stubEnv("HEALTH_MIN_XLM", value ?? "");
+    return (await import("@/config/env")).healthMinXlm();
+  }
+
+  it("is 20 XLM unless set", async () => {
+    expect(await withMin(undefined)).toBe(20);
+    expect(await withMin(" ")).toBe(20);
+  });
+
+  it("takes a whole or decimal amount", async () => {
+    expect(await withMin("50")).toBe(50);
+    expect(await withMin("2.5")).toBe(2.5);
+    expect(await withMin("0")).toBe(0);
+  });
+
+  it.each(["-1", "1e3", "abc", "20 XLM", "1.12345678"])("refuses %s", async (value) => {
+    await expect(withMin(value)).rejects.toThrow(/HEALTH_MIN_XLM/);
+  });
+});

@@ -141,6 +141,17 @@ const schema = z.object({
   /** Bearer secret of the scheduled post sweep (POST /api/cron/posts). Unset = the endpoint answers 404. It travels in a header, so printable ASCII only. */
   CRON_SECRET: optional(z.string().min(32).regex(/^[\x21-\x7e]+$/, "must be the secret alone, with no spaces or line breaks")),
 
+  /** `/api/health` reports a server account (admin, ops, decision ledger) as down below this many spendable XLM. Default 20. */
+  HEALTH_MIN_XLM: z.preprocess(
+    blankAsUnset,
+    z
+      .string()
+      .trim()
+      .regex(/^(?:0|[1-9]\d{0,8})(?:\.\d{1,7})?$/, "must be an XLM amount such as 20 or 2.5")
+      .transform(Number)
+      .default(20),
+  ),
+
   /** Origins besides the network's own site that may sign in and write, comma-separated (`allowedOrigins`). */
   APP_HOSTS: optional(
     z
@@ -309,6 +320,11 @@ export function xConfig(): XConfig | null {
 /** The post sweep's bearer secret, or null when the deployment runs no sweep. */
 export function cronSecret(): string | null {
   return env.CRON_SECRET ?? null;
+}
+
+/** Spendable XLM below which `/api/health` reports a server account as down. */
+export function healthMinXlm(): number {
+  return env.HEALTH_MIN_XLM;
 }
 
 /**

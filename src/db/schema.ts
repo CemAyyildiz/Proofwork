@@ -537,6 +537,16 @@ export const profiles = pgTable("profile", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
+/**
+ * Last successful finish of a scheduled job, one row per job: the post sweep
+ * writes it, `/api/health` reads it to notice a sweep that stopped running.
+ */
+export const jobRuns = pgTable("job_run", {
+  name: text("name").primaryKey(),
+  finishedAt: timestamp("finished_at", { withTimezone: true }).notNull(),
+  summary: jsonb("summary").notNull().default(sql`'{}'::jsonb`),
+});
+
 export type Campaign = typeof campaigns.$inferSelect;
 export type Submission = typeof submissions.$inferSelect;
 export type Decision = typeof decisions.$inferSelect;

@@ -1,0 +1,60 @@
+name: uptime
+
+# Every 30 minutes, asks each deployment's GET /api/health for its component
+# report and fails when a deployment is not ok or any component is down, so
+# GitHub emails the repository owner. Only component names and states are
+# printed: this repository is public and so are its logs, and the details
+# (balances, migrations) are for the bearer of the secret alone.
+# A host whose secret is not set in the repo gets the public check only.
+# No action is used, only the runner's curl and jq.
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: check both hosts
+        env:
+          SECRET_MAINNET: ${{ secrets.CRON_SECRET_MAINNET }}
+          SECRET_TESTNET: ${{ secrets.CRON_SECRET_TESTNET }}
+        run: |
+          set -uo pipefail
+          body="$RUNNER_TEMP/health.json"
+          # check <url> <secret>: prints the components, returns 1 when unhealthy.
+          # The header goes in on stdin, so the secret is never on a command line.
+          check() {
+            local url="$1" secret="$2" code
+            rm -f "$body"
+            if [ -n "$secret" ]; then
+              code=$(printf 'Authorization: Bearer %s\n' "$secret" \
+                | curl --silent --show-error --max-time 60 -H @- -o "$body" -w '%{http_code}' "$url")
+            else
+              echo "secret not set: public check only"
+              code=$(curl --silent --show-error --max-time 60 -o "$body" -w '%{http_code}' "$url")
+            fi
+            echo "HTTP ${code:-none}"
+            if ! jq -e 'type == "object"' "$body" > /dev/null 2>&1; then echo "no JSON answer"; return 1; fi
+            jq -r '.components[]? | "  \(.name): \(.status)"' "$body"
+            if [ -n "$secret" ] && [ "$(jq -r 'has("components")' "$body")" != "true" ]; then echo "no component report"; return 1; fi
+            if [ "$code" != "200" ] || [ "$(jq -r '.ok == true' "$body")" != "true" ] \
+              || [ "$(jq -r '[.components[]? | select(.status == "down")] | length' "$body")" != "0" ]; then
+              echo "unhealthy"; return 1
+            fi
+            echo "healthy"
+          }
+          failed=0
+          echo "== proofwork.online"
+          check https://proofwork.online/api/health "$SECRET_MAINNET" || failed=1
+          echo "== testnet.proofwork.online"
+          check https://testnet.proofwork.online/api/health "$SECRET_TESTNET" || failed=1
+          exit "$failed"
