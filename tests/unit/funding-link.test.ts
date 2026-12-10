@@ -112,6 +112,14 @@ async function addCampaign(n: number): Promise<void> {
 
 let post = 1000;
 
+/** One X account per wallet, as the binding gives it: an X account enters a campaign once. */
+const xIds = new Map<string, string>();
+const xIdOf = (wallet: string): string => {
+  let id = xIds.get(wallet);
+  if (!id) xIds.set(wallet, (id = String(xIds.size + 1)));
+  return id;
+};
+
 /** Submits through the service with the wallet's creator, or a failing Horizon when `source` is an Error. */
 async function submit(wallet: string, source: string | null | Error, campaign = 1): Promise<string> {
   post += 1;
@@ -125,8 +133,8 @@ async function submit(wallet: string, source: string | null | Error, campaign = 
       return source;
     },
     // Every wallet here submits its own post from its own X account; that gate is covered in submission-create.test.ts.
-    async () => ({ found: true, authorId: "111" }),
-    async () => ({ xUserId: "111" }),
+    async () => ({ found: true, authorId: xIdOf(wallet) }),
+    async () => ({ xUserId: xIdOf(wallet) }),
   );
   return s.id;
 }
@@ -293,7 +301,18 @@ describe("review queue and decision", () => {
     const queue = await reviewQueue(conn, PUBLIC);
     expect(queue.map((q) => q.sharedFundingCount)).toEqual([2, 2, 2]);
     for (const q of queue) {
-      expect(Object.keys(q).sort()).toEqual(["campaign", "postMissingSince", "priorDecision", "sharedFundingCount", "shortId", "status", "submissionId", "submittedAt", "workUrl"]);
+      expect(Object.keys(q).sort()).toEqual([
+        "campaign",
+        "postMissingSince",
+        "priorDecision",
+        "sharedFundingCount",
+        "shortId",
+        "status",
+        "submissionId",
+        "submittedAt",
+        "workUrl",
+        "xOtherWallets",
+      ]);
     }
     expect(JSON.stringify(queue)).not.toMatch(G_ADDRESS);
   });
@@ -457,7 +476,7 @@ describe("Month 1 rows after the migration", () => {
 });
 
 describe("review card", () => {
-  const card = (sharedFundingCount: number | null, now = Date.parse("2026-10-14T10:00:00.000Z"), postMissingSince: string | null = null): string =>
+  const card = (sharedFundingCount: number | null, now = Date.parse("2026-10-14T10:00:00.000Z"), postMissingSince: string | null = null, xOtherWallets = 0): string =>
     renderToStaticMarkup(
       createElement(ReviewCard, {
         item: {
@@ -470,6 +489,7 @@ describe("review card", () => {
           priorDecision: null,
           sharedFundingCount,
           postMissingSince,
+          xOtherWallets,
         },
         draft: emptyDraft(),
         now,
@@ -519,6 +539,19 @@ describe("review card", () => {
     const shown = text(card(0));
     expect(shown).toContain("Signal 1 · Account genuine");
     expect(shown).toContain(`Rubric v2: ${SIGNALS[0].v2Guidance ?? ""}`);
+  });
+
+  it("an X account bound to other wallets warns with the count and no wallet address", () => {
+    const html = card(0, undefined, null, 1);
+    expect(text(html)).toContain("This X account has been connected to 1 other wallet.");
+    expect(text(card(0, undefined, null, 3))).toContain("has been connected to 3 other wallets.");
+    expect(html).not.toMatch(G_ADDRESS);
+    expect(radios(html)).toEqual(radios(card(0)));
+  });
+
+  it("a first-time X account shows no re-bound warning", () => {
+    expect(text(card(0))).not.toContain("Re-bound X account");
+    expect(text(card(0))).not.toContain("This X account has been connected");
   });
 
   it("an unlinked card shows no funding note", () => {

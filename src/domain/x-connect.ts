@@ -31,8 +31,19 @@ export type XOutcome = (typeof X_OUTCOMES)[number];
 
 export const xOutcomeSchema = z.enum(X_OUTCOMES);
 
-/** The campaign page's submit panel with the outcome attached. Both parts come from fixed alphabets. */
+/**
+ * The return target a connect started from the profile page carries. No
+ * campaign can have this slug: `slugify` in services/campaign.ts always
+ * appends `-<6 chars>`.
+ */
+export const PROFILE_RETURN = "profile";
+
+/**
+ * The campaign page's submit panel with the outcome attached, or the profile
+ * page for `PROFILE_RETURN`. Both parts come from fixed alphabets.
+ */
 export function returnPath(slug: string, outcome: XOutcome): string {
+  if (slug === PROFILE_RETURN) return `/profile?x=${outcome}`;
   return `/c/${slug}?x=${outcome}#submit`;
 }
 

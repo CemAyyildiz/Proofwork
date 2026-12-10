@@ -49,7 +49,7 @@ export const limiters = {
   get appeal(): Limiter {
     return (cache.appeal ??= makeLimiter(3, 3600));
   },
-  /** Sign in with X: starting the flow and the callback, counted separately by key prefix. */
+  /** Sign in with X: starting the flow, the callback and disconnecting, counted separately by key prefix. */
   get x(): Limiter {
     return (cache.x ??= makeLimiter(10, 600));
   },

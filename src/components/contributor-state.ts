@@ -118,7 +118,7 @@ export interface XNotice {
 }
 
 const X_NOTICES: Partial<Record<XOutcome, XNotice>> = {
-  taken: { tone: "fail", text: "This X account is connected to another wallet." },
+  taken: { tone: "fail", text: "This X account is connected to another wallet. Disconnect it from that wallet's profile first." },
   cancelled: { tone: "muted", text: "The X connection was cancelled. Nothing was saved." },
   retry: { tone: "fail", text: "That X sign-in could not be completed. Try again." },
   x_failed: { tone: "fail", text: "X did not answer. Try again in a moment." },

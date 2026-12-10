@@ -159,11 +159,18 @@ export const submissions = pgTable(
      * frees the wallet's place in the campaign. Null = the row holds it.
      */
     withdrawnAt: timestamp("withdrawn_at", { withTimezone: true }),
+    /**
+     * The X account the post's author was checked against at submission: the
+     * wallet's binding then. Null on rows stored before X binding existed.
+     */
+    xUserId: text("x_user_id"),
   },
   (t) => [
     index("submission_campaign_idx").on(t.campaignId),
     // A withdrawn row frees its contributor's place; a paid or failed one never does.
     uniqueIndex("submission_campaign_contributor_idx").on(t.campaignId, t.contributorPubkey).where(sql`${t.withdrawnAt} is null`),
+    // The same place rule per X account, whichever wallet it is bound to when it submits.
+    uniqueIndex("submission_campaign_x_user_idx").on(t.campaignId, t.xUserId).where(sql`${t.withdrawnAt} is null and ${t.xUserId} is not null`),
     uniqueIndex("submission_work_url_idx").on(t.workUrl),
     uniqueIndex("submission_post_id_idx").on(t.postId),
   ],
@@ -457,6 +464,31 @@ export const xAccounts = pgTable("x_account", {
   xUserId: text("x_user_id").notNull().unique(),
   connectedAt: timestamp("connected_at", { withTimezone: true }).notNull().defaultNow(),
 });
+
+/**
+ * Every bind and unbind of an X account: one row per binding, opened in the
+ * same transaction that writes `x_account` and closed (`unlinked_at`) in the
+ * one that deletes it. Kept after the unbind, so a review card can tell an X
+ * account that was bound to other wallets before. Migration 0017 opened one
+ * row per binding that existed then, at its `connected_at`.
+ */
+export const xAccountLinks = pgTable(
+  "x_account_link",
+  {
+    id: id(),
+    pubkey: text("pubkey").notNull(),
+    xUserId: text("x_user_id").notNull(),
+    linkedAt: timestamp("linked_at", { withTimezone: true }).notNull().defaultNow(),
+    /** Null = the binding still holds. */
+    unlinkedAt: timestamp("unlinked_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("x_account_link_x_user_idx").on(t.xUserId),
+    // At most one open binding per X account and per wallet, as in `x_account`.
+    uniqueIndex("x_account_link_open_x_user_idx").on(t.xUserId).where(sql`${t.unlinkedAt} is null`),
+    uniqueIndex("x_account_link_open_pubkey_idx").on(t.pubkey).where(sql`${t.unlinkedAt} is null`),
+  ],
+);
 
 /**
  * What a wallet says about itself. Display name and bio are public, on

@@ -42,8 +42,13 @@ export const xPostAuthorReader: PostAuthorReader = async (postId) => {
   return x.postAuthor(postId);
 };
 
-/** Answers which X account a wallet has connected, or null. Injected like `TrustlineReader`; the default reads `x_account`. */
-export type XAccountReader = (pubkey: string, conn: Db) => Promise<{ xUserId: string } | null>;
+/**
+ * Answers which X account a wallet has connected, or null. Injected like
+ * `TrustlineReader`; the default reads `x_account`. Called a second time with
+ * `lock` inside the transaction that stores the submission, where the default
+ * holds the binding row until the row is stored.
+ */
+export type XAccountReader = (pubkey: string, conn: Db, lock?: boolean) => Promise<{ xUserId: string } | null>;
 
 export interface PublicCampaign {
   id: string;
@@ -137,6 +142,22 @@ async function alreadySubmitted(campaignId: string, pubkey: string, postId: stri
 }
 
 /**
+ * Why the X account cannot enter the campaign: a row it was checked against
+ * already holds its place there, whichever wallet submitted it. Only a
+ * withdrawn row gives the place back, as for a wallet.
+ */
+async function xAccountEntered(campaignId: string, xUserId: string, conn: Db): Promise<AppError | null> {
+  const held = (
+    await conn
+      .select({ id: submissions.id })
+      .from(submissions)
+      .where(and(eq(submissions.campaignId, campaignId), eq(submissions.xUserId, xUserId), isNull(submissions.withdrawnAt)))
+      .limit(1)
+  )[0];
+  return held ? AppError.conflict("this X account already entered this campaign") : null;
+}
+
+/**
  * Accepts a submission into the review queue, or refuses it. The post must
  * have been written by the X account connected to the submitting wallet: X is
  * asked for the post's author by post ID, and nothing is accepted unverified.
@@ -172,6 +193,8 @@ export async function createSubmission(
 
   const account = await xAccount(actor.pubkey, conn);
   if (!account) throw AppError.conflict("connect your X account first");
+  const entered = await xAccountEntered(c.id, account.xUserId, conn);
+  if (entered) throw entered;
 
   // A release to a wallet without the trustline fails on chain, so a submission
   // it could never be paid for is refused here, not only in the UI.
@@ -215,16 +238,39 @@ export async function createSubmission(
   }
 
   try {
-    const [row] = await conn
-      .insert(submissions)
-      .values({ id: newId("sub"), shortId: newShortId(), campaignId: c.id, contributorPubkey: actor.pubkey, workUrl: url, postId, fundingSource: source })
-      .returning();
-    return row as Submission;
+    return await conn.transaction(async (tx) => {
+      // The binding is held while the row is stored: a disconnect either
+      // finished first and this finds no X account, or it waits and then sees
+      // this submission in flight.
+      const held = await xAccount(actor.pubkey, tx, true);
+      if (!held) throw AppError.conflict("connect your X account first");
+      if (held.xUserId !== account.xUserId) throw AppError.conflict("your X account changed while submitting, try again");
+      const [row] = await tx
+        .insert(submissions)
+        .values({
+          id: newId("sub"),
+          shortId: newShortId(),
+          campaignId: c.id,
+          contributorPubkey: actor.pubkey,
+          workUrl: url,
+          postId,
+          fundingSource: source,
+          xUserId: account.xUserId,
+        })
+        .returning();
+      return row as Submission;
+    });
   } catch (e) {
     if (!isUniqueViolation(e)) throw e;
-    // Another request stored the same post, or this wallet's submission, since
-    // the check above: the database refused this one, so answer as that check would.
-    throw (await alreadySubmitted(c.id, actor.pubkey, postId, conn)) ?? e;
+    // Another request stored the same post, this wallet's submission or this
+    // X account's since the checks above: the database refused this one, so
+    // answer as those checks would.
+    // Every unique index on submission is a place already taken; if its holder was withdrawn before the re-query, still answer CONFLICT, never the raw error.
+    throw (
+      (await alreadySubmitted(c.id, actor.pubkey, postId, conn)) ??
+      (await xAccountEntered(c.id, account.xUserId, conn)) ??
+      AppError.conflict("this X account already entered this campaign")
+    );
   }
 }
 

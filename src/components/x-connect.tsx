@@ -63,7 +63,7 @@ export function XConnectStep({
   return (
     <StepRow state="current" title="Connect your X account">
       <StepNote>You can submit once it is connected, and only a post written by that account is accepted.</StepNote>
-      <StepNote className="font-semibold text-white/80">One X account per wallet; it can&apos;t be changed later.</StepNote>
+      <StepNote className="font-semibold text-white/80">One X account per wallet; you can disconnect it from your profile.</StepNote>
       <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1">
         <a
           href={`/api/x/connect?slug=${encodeURIComponent(campaignSlug)}`}

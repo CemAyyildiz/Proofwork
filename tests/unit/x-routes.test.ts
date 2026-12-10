@@ -1,7 +1,7 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
-import { sessionRevocations, xAccounts } from "@/db/schema";
+import { campaigns, sessionRevocations, submissions, xAccountLinks, xAccounts } from "@/db/schema";
 import { FakeX } from "@/x/fake";
 import type { XPort } from "@/x/port";
 import { makeTestDb } from "./db";
@@ -50,6 +50,7 @@ beforeAll(() => {
 
 const { GET: connect } = await import("@/app/api/x/connect/route");
 const { GET: callback } = await import("@/app/api/x/callback/route");
+const { POST: disconnect } = await import("@/app/api/x/disconnect/route");
 const { encodeSession } = await import("@/lib/session");
 
 const WALLET_A = Keypair.random().publicKey();
@@ -341,5 +342,112 @@ describe("GET /api/x/callback", () => {
     expect(res.headers.get("location")).toBe(`/c/${SLUG}?x=rate_limited#submit`);
     expect(x.identified).toEqual([]);
     expect(world.jar.has("pw_x_flow")).toBe(false);
+  });
+});
+
+describe("connect from the profile page", () => {
+  it("returns to the profile with the outcome", async () => {
+    signIn(WALLET_A);
+    const res = await get(connect, "/api/x/connect?slug=profile");
+    const state = new URL(res.headers.get("location") ?? "").searchParams.get("state") ?? "";
+    const back = await get(callback, `/api/x/callback?state=${encodeURIComponent(state)}&code=${encodeURIComponent(CODE)}`);
+    expect(back.headers.get("location")).toBe("/profile?x=connected");
+    expect(await conn.select().from(xAccounts)).toMatchObject([{ pubkey: WALLET_A, xUserId: "111" }]);
+  });
+
+  it("returns to the profile when it cannot start", async () => {
+    const res = await get(connect, "/api/x/connect?slug=profile");
+    expect(res.headers.get("location")).toBe("/profile?x=signin");
+  });
+});
+
+describe("POST /api/x/disconnect", () => {
+  function post(body = "{}"): Promise<Response> {
+    return disconnect(
+      new Request(`${ORIGIN}/api/x/disconnect`, { method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": clientIp }, body }),
+    );
+  }
+
+  async function bind(wallet: string): Promise<void> {
+    signIn(wallet);
+    await get(callback, await startAndApprove());
+  }
+
+  it("disconnects the session wallet and closes its history row", async () => {
+    await bind(WALLET_A);
+    const res = await post();
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(await conn.select().from(xAccounts)).toEqual([]);
+    const links = await conn.select().from(xAccountLinks);
+    expect(links).toHaveLength(1);
+    expect(links[0]).toMatchObject({ pubkey: WALLET_A, xUserId: "111" });
+    expect(links[0]?.unlinkedAt).toBeInstanceOf(Date);
+  });
+
+  it("answers 401 without a session and changes nothing", async () => {
+    await bind(WALLET_A);
+    world.jar.delete("pw_session");
+    const res = await post();
+    expect(res.status).toBe(401);
+    expect(await conn.select().from(xAccounts)).toHaveLength(1);
+  });
+
+  it("answers 409 when the wallet has no X account", async () => {
+    signIn(WALLET_A);
+    const res = await post();
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "CONFLICT", message: "no X account connected" });
+  });
+
+  it("answers 409 naming the campaign while a submission is in flight", async () => {
+    await bind(WALLET_A);
+    await conn.insert(campaigns).values({
+      id: "cmp_1",
+      slug: SLUG,
+      title: "Spring launch",
+      brief: "A brief long enough to pass validation.",
+      rewardAmount: "5",
+      budget: "100",
+      deadlineAt: new Date(Date.now() + 86_400_000),
+      fundedAt: new Date(),
+      funderPubkey: "G_FUNDER",
+      disputeResolverPubkey: "G_DR",
+    });
+    await conn.insert(submissions).values({ id: "sub_1", shortId: "s1", campaignId: "cmp_1", contributorPubkey: WALLET_A, workUrl: "https://x.com/a/status/1", postId: "1", xUserId: "111" });
+    const res = await post();
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ message: "You have a submission in review or awaiting payout in Spring launch" });
+    expect(await conn.select().from(xAccounts)).toHaveLength(1);
+  });
+
+  it("only ever disconnects the session wallet: the body cannot name another", async () => {
+    await bind(WALLET_B);
+    signIn(WALLET_A);
+    const res = await post(JSON.stringify({ pubkey: WALLET_B }));
+    expect(res.status).toBe(400);
+    expect(await conn.select().from(xAccounts)).toMatchObject([{ pubkey: WALLET_B }]);
+  });
+
+  it("refuses malformed JSON", async () => {
+    signIn(WALLET_A);
+    expect((await post("{")).status).toBe(400);
+  });
+
+  it("lets another wallet connect the X account once it is disconnected", async () => {
+    await bind(WALLET_A);
+    expect((await post()).status).toBe(200);
+    await bind(WALLET_B);
+    expect(await conn.select().from(xAccounts)).toMatchObject([{ pubkey: WALLET_B, xUserId: "111" }]);
+    expect((await conn.select().from(xAccountLinks)).map((l) => [l.pubkey, l.unlinkedAt === null])).toEqual([
+      [WALLET_A, false],
+      [WALLET_B, true],
+    ]);
+  });
+
+  it("is rate limited per address and wallet", async () => {
+    signIn(WALLET_A);
+    for (let i = 0; i < 10; i++) expect((await post()).status).toBe(409);
+    expect((await post()).status).toBe(429);
   });
 });

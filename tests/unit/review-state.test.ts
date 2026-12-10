@@ -32,6 +32,7 @@ const item = (id: string): ReviewItem => ({
   priorDecision: null,
   sharedFundingCount: 0,
   postMissingSince: null,
+  xOtherWallets: 0,
 });
 
 const key = (k: string, more: Partial<KeyInput> = {}): KeyInput => ({ key: k, repeat: false, metaKey: false, ctrlKey: false, altKey: false, target: { tagName: "BODY" }, ...more });

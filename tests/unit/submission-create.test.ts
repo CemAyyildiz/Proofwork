@@ -1,7 +1,8 @@
 import { Keypair } from "@stellar/stellar-sdk";
+import { eq } from "drizzle-orm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
-import { campaigns, escrowOps, roleGrants, submissions, xAccounts, type EscrowOp } from "@/db/schema";
+import { campaigns, escrowOps, roleGrants, submissions, xAccounts, type EscrowOp, type Submission } from "@/db/schema";
 import { STALE_SUBMITTED_MS } from "@/services/escrow-ops";
 import { AppError } from "@/lib/errors";
 import { log } from "@/lib/logger";
@@ -381,7 +382,8 @@ describe("createSubmission X author gate", () => {
       asked.push(pk);
       return { xUserId: X_OWN };
     });
-    expect(asked).toEqual(["G_UNBOUND"]);
+    // Once for the gates, once more inside the transaction that stores the row.
+    expect(asked).toEqual(["G_UNBOUND", "G_UNBOUND"]);
     expect(s.postId).toBe(POST);
   });
 
@@ -491,7 +493,7 @@ describe("createSubmission X author gate", () => {
       body: { data: { id: POST, text: TEXT, author_id: authorId, username: HANDLE }, includes: { users: [{ id: authorId, name: NAME, username: HANDLE }] } },
     });
 
-    it("accepts the own post and keeps nothing of X's reply: no text, handle, name or author ID in the row or the logs", async () => {
+    it("accepts the own post and keeps nothing of X's reply: no text, handle, name or author ID beyond the wallet's binding", async () => {
       // An account ID long enough that it cannot turn up by chance in a generated ID or a timestamp.
       const X_LONG = "7770001234567890";
       const wallet = { pubkey: Keypair.random().publicKey() };
@@ -503,7 +505,10 @@ describe("createSubmission X author gate", () => {
       // The fixed API host and the post ID; the submitted link itself is never fetched.
       expect(seen).toEqual([`https://api.x.com/2/tweets/${POST}?expansions=author_id`]);
       expect(logs()).toBe("");
-      const stored = JSON.stringify([s, await conn.select().from(submissions)]);
+      // The row names the X account it was checked against: the wallet's binding, which the author matched. Nothing else of the reply.
+      expect(s.xUserId).toBe(X_LONG);
+      const withoutBinding = (row: Submission) => JSON.stringify({ ...row, xUserId: null });
+      const stored = [withoutBinding(s), ...(await conn.select().from(submissions)).map(withoutBinding)].join();
       for (const leak of [TEXT, HANDLE, NAME, APP_BEARER, X_LONG]) expect(stored).not.toContain(leak);
     });
 
@@ -671,6 +676,101 @@ describe("createSubmission one post, one submission", () => {
     const row = (n: number, handle: string) => ({ id: `sub_${n}`, shortId: `short_${n}`, campaignId: "cmp_1", contributorPubkey: `G_C${n}`, workUrl: `https://x.com/${handle}/status/999`, postId: "999" });
     await conn.insert(submissions).values(row(1, "alice"));
     await expect(conn.insert(submissions).values(row(2, "ALICE_"))).rejects.toThrow();
+    expect(await conn.select().from(submissions)).toHaveLength(1);
+  });
+});
+
+describe("createSubmission one X account per campaign", () => {
+  /** X 1 (X_OWN) wrote both posts; the first went in through CONTRIBUTOR, then X 1 moved to NEXT. */
+  const NEXT = { pubkey: Keypair.random().publicKey() };
+  const submit = (workUrl: string, actor: { pubkey: string }, campaign = 1) =>
+    createSubmission({ campaignSlug: `camp-${campaign}`, workUrl }, actor, conn, reader(true), fundedBy(FRIENDBOT), author);
+
+  beforeEach(() => {
+    x.addPost("999", X_OWN);
+  });
+
+  /** Moves X_OWN from CONTRIBUTOR to NEXT, the way a disconnect and a new connect leave `x_account`. */
+  async function moveXAccount(): Promise<void> {
+    await conn.delete(xAccounts).where(eq(xAccounts.pubkey, CONTRIBUTOR.pubkey));
+    await conn.insert(xAccounts).values({ pubkey: NEXT.pubkey, xUserId: X_OWN });
+  }
+
+  it("stores the X account the post was checked against", async () => {
+    const s = await submit(INPUT.workUrl, CONTRIBUTOR);
+    expect(s.xUserId).toBe(X_OWN);
+  });
+
+  it("same campaign, other wallet: refuses the X account a second entry, without asking X", async () => {
+    await submit(INPUT.workUrl, CONTRIBUTOR);
+    await moveXAccount();
+    x.lookedUp.length = 0;
+    await expect(submit("https://x.com/deniz/status/999", NEXT)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "this X account already entered this campaign",
+    });
+    expect(x.lookedUp).toEqual([]);
+    expect(await conn.select().from(submissions)).toHaveLength(1);
+  });
+
+  it("the moved X account can still enter another campaign", async () => {
+    await addCampaign(2);
+    await submit(INPUT.workUrl, CONTRIBUTOR);
+    await moveXAccount();
+    await expect(submit("https://x.com/deniz/status/999", NEXT, 2)).resolves.toMatchObject({ xUserId: X_OWN, contributorPubkey: NEXT.pubkey });
+  });
+
+  it("a withdrawn row frees the X account's place", async () => {
+    const first = await submit(INPUT.workUrl, CONTRIBUTOR);
+    await conn.update(submissions).set({ postRemovedAt: new Date(), withdrawnAt: new Date() }).where(eq(submissions.id, first.id));
+    await moveXAccount();
+    await expect(submit("https://x.com/deniz/status/999", NEXT)).resolves.toMatchObject({ xUserId: X_OWN });
+  });
+
+  it.each(["rejected", "paid"] as const)("a removed %s row that was not withdrawn keeps the X account's place", async (status) => {
+    const first = await submit(INPUT.workUrl, CONTRIBUTOR);
+    await conn.update(submissions).set({ status, postRemovedAt: new Date() }).where(eq(submissions.id, first.id));
+    await moveXAccount();
+    await expect(submit("https://x.com/deniz/status/999", NEXT)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "this X account already entered this campaign",
+    });
+  });
+
+  it("the database refuses a second live row for one X account in a campaign, and allows it once the first is withdrawn", async () => {
+    const row = (n: number) => ({ id: `sub_${n}`, shortId: `short_${n}`, campaignId: "cmp_1", contributorPubkey: `G_C${n}`, workUrl: `https://x.com/a/status/${n}`, postId: `${n}`, xUserId: X_OWN });
+    await conn.insert(submissions).values(row(1));
+    await expect(conn.insert(submissions).values(row(2))).rejects.toThrow();
+    await conn.update(submissions).set({ withdrawnAt: new Date() }).where(eq(submissions.id, "sub_1"));
+    await expect(conn.insert(submissions).values(row(2))).resolves.toBeDefined();
+    // Rows without an X account are not held to it.
+    await conn.insert(submissions).values([
+      { ...row(3), xUserId: null },
+      { ...row(4), xUserId: null },
+    ]);
+  });
+
+  it("concurrent: two wallets entering one campaign with the same X account leave one row, the other is told it entered", async () => {
+    // Only possible with a binding that moved mid-flight; each reader answers X_OWN, so only the database can refuse the second row.
+    const sameX = async () => ({ xUserId: X_OWN });
+    let waiting = 0;
+    let open: () => void = () => undefined;
+    const all = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const lookup: PostAuthorReader = async () => {
+      if (++waiting === 2) open();
+      await all;
+      return { found: true, authorId: X_OWN };
+    };
+    x.addPost("998", X_OWN);
+    const results = await Promise.allSettled([
+      createSubmission({ campaignSlug: "camp-1", workUrl: "https://x.com/a/status/999" }, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), lookup, sameX),
+      createSubmission({ campaignSlug: "camp-1", workUrl: "https://x.com/a/status/998" }, NEXT, conn, reader(true), fundedBy(FRIENDBOT), lookup, sameX),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    const refused = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+    expect(refused?.reason).toMatchObject({ code: "CONFLICT", message: "this X account already entered this campaign" });
     expect(await conn.select().from(submissions)).toHaveLength(1);
   });
 });

@@ -1,20 +1,23 @@
 import "server-only";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, countDistinct, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { env } from "@/config/env";
 import { db, type Db } from "@/db/client";
-import { xAccounts } from "@/db/schema";
+import { campaigns, decisions, submissions, xAccountLinks, xAccounts } from "@/db/schema";
 import { pubkeySchema } from "@/domain/wallet-auth";
 import { returnSlugSchema, xUserIdSchema, type XOutcome } from "@/domain/x-connect";
 import { AppError, isAppError, isUniqueViolation } from "@/lib/errors";
+import { newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
 import type { XPort } from "@/x/port";
 
 /**
- * Connecting an X account to a wallet. One X account per wallet
- * and one wallet per X account, enforced by `x_account`'s two unique keys.
- * Only the X account ID is written; there is no unlink.
+ * Connecting an X account to a wallet, and disconnecting it. One X account per
+ * wallet and one wallet per X account at a time, enforced by `x_account`'s two
+ * unique keys. Every bind and unbind is kept in `x_account_link`, so an X
+ * account that moved between wallets stays visible. Only the X account ID is
+ * written; no handle, name or token.
  */
 
 // ---- binding ---------------------------------------------------------------
@@ -35,7 +38,11 @@ export async function bindXAccount(pubkey: string, xUserId: string, conn: Db = d
   const pk = pubkeySchema.parse(pubkey);
   const id = xUserIdSchema.parse(xUserId);
   try {
-    await conn.insert(xAccounts).values({ pubkey: pk, xUserId: id });
+    // The history row opens with the binding or not at all.
+    await conn.transaction(async (tx) => {
+      const [bound] = await tx.insert(xAccounts).values({ pubkey: pk, xUserId: id }).returning({ connectedAt: xAccounts.connectedAt });
+      await tx.insert(xAccountLinks).values({ id: newId("xln"), pubkey: pk, xUserId: id, linkedAt: bound?.connectedAt ?? new Date() });
+    });
     return;
   } catch (e) {
     if (!isUniqueViolation(e)) throw e;
@@ -45,10 +52,78 @@ export async function bindXAccount(pubkey: string, xUserId: string, conn: Db = d
   throw conflict(mine ? "wallet_bound" : "x_taken");
 }
 
-/** The wallet's connected X account, or null. The ID is for server-side checks, never for a page. */
-export async function xAccountFor(pubkey: string, conn: Db = db): Promise<{ xUserId: string; connectedAt: Date } | null> {
-  const row = (await conn.select().from(xAccounts).where(eq(xAccounts.pubkey, pubkey)).limit(1))[0];
+/**
+ * The wallet's connected X account, or null. The ID is for server-side checks,
+ * never for a page. `lock` holds the row (FOR SHARE) until the caller's
+ * transaction ends, so an unbind waits for it, or it waits for the unbind and
+ * then finds no row.
+ */
+export async function xAccountFor(pubkey: string, conn: Db = db, lock = false): Promise<{ xUserId: string; connectedAt: Date } | null> {
+  const query = conn.select().from(xAccounts).where(eq(xAccounts.pubkey, pubkey)).limit(1);
+  const row = (lock ? await query.for("share") : await query)[0];
   return row ? { xUserId: row.xUserId, connectedAt: row.connectedAt } : null;
+}
+
+// ---- unbinding -----------------------------------------------------------------
+
+/**
+ * Disconnects the wallet's own X account, refused while the wallet has work in
+ * flight: a submission not withdrawn that is pending or appealed, decided on a
+ * campaign not yet closed, or failed (not removed) on a campaign not yet
+ * closed with its one appeal unused. The binding is deleted and its history row
+ * closed in one transaction. The binding is locked (FOR UPDATE) before the
+ * in-flight check, so a submission storing concurrently either commits first
+ * and is seen by the check, or waits and then finds no X account.
+ */
+export async function unbindXAccount(actor: { pubkey: string }, conn: Db = db): Promise<void> {
+  const pk = pubkeySchema.parse(actor.pubkey);
+  await conn.transaction(async (tx) => {
+    const bound = (await tx.select().from(xAccounts).where(eq(xAccounts.pubkey, pk)).limit(1).for("update"))[0];
+    if (!bound) throw AppError.conflict("no X account connected");
+
+    const busy = (
+      await tx
+        .select({ title: campaigns.title })
+        .from(submissions)
+        .innerJoin(campaigns, eq(campaigns.id, submissions.campaignId))
+        .where(
+          and(
+            eq(submissions.contributorPubkey, pk),
+            isNull(submissions.withdrawnAt),
+            or(
+              inArray(submissions.status, ["pending", "appealed"]),
+              and(eq(submissions.status, "decided"), isNull(campaigns.closedAt)),
+              // A FAIL with its one appeal unused can go back into review while the campaign is open.
+              and(
+                eq(submissions.status, "rejected"),
+                isNull(submissions.postRemovedAt),
+                isNull(campaigns.closedAt),
+                sql`(select count(*) from ${decisions} where ${decisions.submissionId} = ${submissions.id}) < 2`,
+              ),
+            ),
+          ),
+        )
+        .limit(1)
+    )[0];
+    if (busy) throw AppError.conflict(`You have a submission in review or awaiting payout in ${busy.title}`);
+
+    await tx.delete(xAccounts).where(eq(xAccounts.pubkey, pk));
+    await tx
+      .update(xAccountLinks)
+      .set({ unlinkedAt: new Date() })
+      .where(and(eq(xAccountLinks.pubkey, pk), eq(xAccountLinks.xUserId, bound.xUserId), isNull(xAccountLinks.unlinkedAt)));
+  });
+  // The wallet alone; the X account ID stays out of the logs.
+  log.info("x account unbind", { wallet: pk });
+}
+
+/** How many wallets other than `exceptPubkey` the X account has ever been bound to. A count only: no address leaves here. */
+export async function xLinkWalletCount(xUserId: string, exceptPubkey: string, conn: Db = db): Promise<number> {
+  const [row] = await conn
+    .select({ n: countDistinct(xAccountLinks.pubkey) })
+    .from(xAccountLinks)
+    .where(and(eq(xAccountLinks.xUserId, xUserId), ne(xAccountLinks.pubkey, exceptPubkey)));
+  return row?.n ?? 0;
 }
 
 // ---- flow state --------------------------------------------------------------

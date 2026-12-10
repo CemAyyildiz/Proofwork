@@ -1,10 +1,16 @@
 import type { Metadata } from "next";
+import { xNotice } from "@/components/contributor-state";
 import { ProfileForm, type CountryOption } from "@/components/profile-form";
 import { SignedOut } from "@/components/signed-out";
 import { PageHeader } from "@/components/workspace/page-header";
+import { XAccountSection } from "@/components/x-account-section";
+import { xConfig } from "@/config/env";
 import { COUNTRY_CODES, safeNext } from "@/domain/profile";
+import { xOutcomeSchema } from "@/domain/x-connect";
 import { currentUser } from "@/lib/current-user";
+import { formatDate } from "@/lib/format";
 import { getOwnProfile } from "@/services/profile";
+import { xAccountFor } from "@/services/x-account";
 
 export const dynamic = "force-dynamic";
 
@@ -17,16 +23,21 @@ function countryOptions(): CountryOption[] {
 }
 
 /**
- * The session wallet's profile. Reached from the wallet menu, or once after a
- * first sign-in with `?next=` naming the page to go back to.
+ * The session wallet's profile and its X connection. Reached from the wallet
+ * menu, once after a first sign-in with `?next=` naming the page to go back
+ * to, or back from Sign in with X with `?x=` naming the outcome.
  */
-export default async function ProfilePage({ searchParams }: { searchParams: Promise<{ next?: string | string[] }> }) {
+export default async function ProfilePage({ searchParams }: { searchParams: Promise<{ next?: string | string[]; x?: string | string[] }> }) {
   const user = await currentUser();
   if (!user) return <SignedOut />;
-  const raw = (await searchParams).next;
+  const params = await searchParams;
+  const raw = params.next;
   const next = typeof raw === "string" ? safeNext(raw) : null;
   const profile = await getOwnProfile(user.pubkey);
   const saved = profile?.displayName != null;
+  const x = await xAccountFor(user.pubkey);
+  const xOutcome = xOutcomeSchema.safeParse(params.x);
+  const notice = xNotice(xOutcome.success ? xOutcome.data : null, { signedIn: true, connected: x !== null });
 
   return (
     <div className="space-y-10">
@@ -53,6 +64,7 @@ export default async function ProfilePage({ searchParams }: { searchParams: Prom
           city: profile?.city ?? "",
         }}
       />
+      <XAccountSection connectedSince={x ? formatDate(x.connectedAt) : null} available={xConfig() !== null} notice={notice} />
     </div>
   );
 }

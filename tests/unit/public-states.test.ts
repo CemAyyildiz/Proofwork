@@ -104,7 +104,7 @@ describe("stageOf", () => {
 });
 
 function submission(status: Submission["status"]): Submission {
-  return { id: "sub_1", shortId: "s1", campaignId: "cmp_1", contributorPubkey: "G_C1", workUrl: "https://x.com/a/status/1", postId: "1", fundingSource: null, status, submittedAt: new Date(NOW), postCheckedAt: null, postMissingAt: null, postRemovedAt: null, withdrawnAt: null };
+  return { id: "sub_1", shortId: "s1", campaignId: "cmp_1", contributorPubkey: "G_C1", workUrl: "https://x.com/a/status/1", postId: "1", fundingSource: null, status, submittedAt: new Date(NOW), postCheckedAt: null, postMissingAt: null, postRemovedAt: null, withdrawnAt: null, xUserId: null };
 }
 
 function decision(id: string, outcome: "PASS" | "FAIL", txHash: string | null): Decision {
@@ -265,7 +265,7 @@ describe("X connect step", () => {
 
   it("shows a failed attempt as an alert under the link", () => {
     const html = step({ connected: false, notice: xNotice("taken", signedIn) });
-    expect(html).toMatch(/<p role="alert" class="[^"]*text-fail[^"]*">This X account is connected to another wallet\.<\/p>/);
+    expect(html).toMatch(/<p role="alert" class="[^"]*text-fail[^"]*">This X account is connected to another wallet\. Disconnect it from that wallet&#x27;s profile first\.<\/p>/);
     expect(html).toContain("Connect X");
   });
 
@@ -302,7 +302,7 @@ describe("X connect step", () => {
   });
 
   it("has a message and a tone for every outcome a failed attempt can return with", () => {
-    expect(xNotice("taken", signedIn)).toEqual({ tone: "fail", text: "This X account is connected to another wallet." });
+    expect(xNotice("taken", signedIn)).toEqual({ tone: "fail", text: "This X account is connected to another wallet. Disconnect it from that wallet's profile first." });
     expect(xNotice("cancelled", signedIn)).toEqual({ tone: "muted", text: "The X connection was cancelled. Nothing was saved." });
     expect(xNotice("retry", signedIn)).toEqual({ tone: "fail", text: "That X sign-in could not be completed. Try again." });
     expect(xNotice("x_failed", signedIn)).toEqual({ tone: "fail", text: "X did not answer. Try again in a moment." });

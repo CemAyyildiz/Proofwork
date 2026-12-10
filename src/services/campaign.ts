@@ -60,7 +60,7 @@ export const createCampaignSchema = z
 
 export type CreateCampaignInput = z.infer<typeof createCampaignSchema>;
 
-function slugify(title: string): string {
+export function slugify(title: string): string {
   const base = title
     .toLowerCase()
     .normalize("NFKD")

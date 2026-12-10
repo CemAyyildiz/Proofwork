@@ -273,6 +273,14 @@ function SubmissionPanel({ item, now }: { item: ReviewItem; now: Date }) {
         </p>
       ) : null}
 
+      {item.xOtherWallets > 0 ? (
+        <p role="note" className="mt-4 rounded-[20px] bg-black p-4 text-[13.5px] leading-relaxed text-white/75">
+          <strong className="text-white">Re-bound X account:</strong>{" "}
+          {`This X account has been connected to ${item.xOtherWallets} other ${item.xOtherWallets === 1 ? "wallet" : "wallets"}.`} Weigh it under
+          the single-account check; no signal has been changed.
+        </p>
+      ) : null}
+
       <details open className="group mt-6 border-t border-black/15 pt-4">
         <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 font-mono text-[11px] font-medium uppercase tracking-[0.16em] text-black/65 md:min-h-0 [&::-webkit-details-marker]:hidden">
           Campaign brief

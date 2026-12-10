@@ -2,7 +2,19 @@ import "server-only";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, notExists, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db, type Db } from "@/db/client";
-import { campaigns, decisionIntents, decisions, payouts, reviewTimes, roleGrants, sealedReviews, submissions, type Decision, type Submission } from "@/db/schema";
+import {
+  campaigns,
+  decisionIntents,
+  decisions,
+  payouts,
+  reviewTimes,
+  roleGrants,
+  sealedReviews,
+  submissions,
+  xAccountLinks,
+  type Decision,
+  type Submission,
+} from "@/db/schema";
 import { publicFundingSources } from "@/config/env";
 import { publicEnv } from "@/config/public-env";
 import { evaluate, reasonCodeSchema, RUBRIC_VERSION, secondsPerSignalSchema, SIGNALS, signalsSchema, validateReason, type SignalId } from "@/domain/rubric";
@@ -39,6 +51,12 @@ export interface QueueItem {
   sharedFundingCount: number | null;
   /** First not-found answer from X still standing: the post is being re-checked. Null when X last found it. */
   postMissingSince: Date | null;
+  /**
+   * Other wallets the submission's X account has ever been bound to, before or
+   * after this submission, from the link history. A count only: no address reaches the reviewer. 0 for a row stored
+   * without an X account.
+   */
+  xOtherWallets: number;
 }
 
 /** What the link rule needs from a submission row. */
@@ -115,6 +133,21 @@ export async function reviewQueue(conn: Db = db, publicSources: ReadonlySet<stri
 
   const shared = await campaignFundingCounts([...new Set(rows.map((r) => r.c.id))], publicSources, conn);
 
+  // One read of the link history for the page; each row then counts the wallets other than its own contributor.
+  const xIds = [...new Set(rows.flatMap((r) => (r.s.xUserId === null ? [] : [r.s.xUserId])))];
+  const walletsByX = new Map<string, Set<string>>();
+  if (xIds.length > 0) {
+    const links = await conn
+      .selectDistinct({ xUserId: xAccountLinks.xUserId, pubkey: xAccountLinks.pubkey })
+      .from(xAccountLinks)
+      .where(inArray(xAccountLinks.xUserId, xIds));
+    for (const l of links) walletsByX.set(l.xUserId, (walletsByX.get(l.xUserId) ?? new Set()).add(l.pubkey));
+  }
+  const otherWallets = (s: Submission): number => {
+    const wallets = s.xUserId === null ? undefined : walletsByX.get(s.xUserId);
+    return wallets ? wallets.size - (wallets.has(s.contributorPubkey) ? 1 : 0) : 0;
+  };
+
   return rows.map((r) => ({
     submissionId: r.s.id,
     shortId: r.s.shortId,
@@ -125,6 +158,7 @@ export async function reviewQueue(conn: Db = db, publicSources: ReadonlySet<stri
     priorDecision: priorBySub.get(r.s.id) ?? null,
     sharedFundingCount: shared.get(r.s.id) ?? null,
     postMissingSince: r.s.postMissingAt,
+    xOtherWallets: otherWallets(r.s),
   }));
 }
 

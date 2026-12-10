@@ -10,6 +10,7 @@ import { FakeEscrow } from "@/escrow/fake";
 import { BALANCE_TIMEOUT_MS, EscrowBalance } from "@/components/escrow-balance";
 import { slotParts } from "@/components/workspace/campaign-list";
 import { NO_SUBMISSIONS } from "@/domain/campaign-status";
+import { PROFILE_RETURN, returnSlugSchema } from "@/domain/x-connect";
 import { shortKey } from "@/lib/format";
 import { jsonRoute } from "@/lib/http";
 import { log } from "@/lib/logger";
@@ -24,6 +25,7 @@ import {
   funderUsage,
   prepareDeploy,
   prepareFund,
+  slugify,
   type FunderAccountReader,
 } from "@/services/campaign";
 import { STALE_SUBMITTED_MS } from "@/services/escrow-ops";
@@ -1707,5 +1709,17 @@ describe("caps and readiness through the routes and pages", () => {
         expect(page).toContain(`Next step ${next}`);
       }
     });
+  });
+});
+
+describe("slugify", () => {
+  it("never yields the reserved profile return target", () => {
+    for (const title of ["Profile", "profile", "PROFILE", " profile ", "Prófile", "", "---", "profile-", "x".repeat(80)]) {
+      for (let i = 0; i < 20; i++) {
+        const slug = slugify(title);
+        expect(slug).not.toBe(PROFILE_RETURN);
+        expect(returnSlugSchema.safeParse(slug).success).toBe(true);
+      }
+    }
   });
 });
