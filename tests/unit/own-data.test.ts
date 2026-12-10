@@ -58,6 +58,7 @@ beforeAll(() => {
   vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
   vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
   vi.stubEnv("SESSION_SECRET", "s".repeat(43));
+  vi.stubEnv("APP_HOSTS", "https://proofwork.test");
 });
 
 const exportRoute = await import("@/app/api/me/export/route");
@@ -212,7 +213,7 @@ function getExport(): Promise<Response> {
 }
 
 function postErase(body: unknown = {}): Promise<Response> {
-  return eraseRoute.POST(new Request("https://proofwork.test/api/profile/erase", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+  return eraseRoute.POST(new Request("https://proofwork.test/api/profile/erase", { method: "POST", headers: { "content-type": "application/json", origin: "https://proofwork.test" }, body: JSON.stringify(body) }));
 }
 
 const text = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");

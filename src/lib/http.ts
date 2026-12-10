@@ -1,18 +1,44 @@
 import "server-only";
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { AppError, httpStatus, isAppError } from "./errors";
+import { isAllowedOrigin } from "@/config/env";
+import { AppError, httpStatus, isAppError, type ErrorCode } from "./errors";
 import { log } from "./logger";
 
+/** `application/json`, with a charset parameter or without. */
+const JSON_CONTENT_TYPE = /^application\/json\s*(?:;\s*charset=[A-Za-z0-9._-]+\s*)?$/i;
+
 /**
- * Route-handler wrapper: parses the JSON body with a zod schema, maps
- * AppError to a status code, and never leaks internals on 500.
+ * Refuses a write that a page on another site could have sent with the
+ * session cookie (FORBIDDEN, 403). Every method but GET and HEAD must carry
+ * a JSON content type, which a cross-site form cannot send without a CORS
+ * preflight, and an `Origin` that is one of this deployment's origins
+ * (`allowedOrigins` in config/env.ts). Browsers send `Origin` on every such
+ * request, same-site ones included, so a missing header is refused too.
+ *
+ * `jsonRoute` runs this before anything else. A write route that does not use
+ * `jsonRoute` calls it itself. The only routes without it are the ones no
+ * browser calls: POST /api/cron/posts, which takes a bearer secret.
+ */
+export function assertSameSiteWrite(req: Request): void {
+  if (req.method === "GET" || req.method === "HEAD") return;
+  const type = req.headers.get("content-type");
+  const origin = req.headers.get("origin");
+  if (type !== null && JSON_CONTENT_TYPE.test(type.trim()) && origin !== null && isAllowedOrigin(origin)) return;
+  log.warn("cross-site request refused", { method: req.method, path: new URL(req.url).pathname, origin: origin?.slice(0, 200) ?? null, contentType: type?.slice(0, 100) ?? null });
+  throw AppError.forbidden("cross-site request refused");
+}
+
+/**
+ * Route-handler wrapper: refuses cross-site writes, parses the JSON body with
+ * a zod schema, maps AppError to a status code, and never leaks internals on 500.
  */
 type Handler<I> = (input: I, req: Request) => Promise<Response | object>;
 
 export function jsonRoute<S extends z.ZodTypeAny>(schema: S, handler: Handler<z.infer<S>>): (req: Request) => Promise<Response> {
   return async (req) => {
     try {
+      assertSameSiteWrite(req);
       let raw: unknown = {};
       if (req.method !== "GET") {
         const text = await req.text();
@@ -47,10 +73,50 @@ export function parseRouteId(raw: string): string {
   return parsed.data;
 }
 
-/** Maps a thrown error to a JSON error response; never leaks internals on 500. */
+/**
+ * The detail keys a client may see, per error code. Everything else an error
+ * carries (a provider's status, body or sample, raw schema issues, account and
+ * contract ids) stays on the server: it is logged by `errorResponse` and never
+ * sent. The components read `details.issues` of a VALIDATION answer only.
+ */
+const CLIENT_DETAILS: Partial<Record<ErrorCode, readonly string[]>> = {
+  VALIDATION: ["issues"],
+  RATE_LIMITED: ["retryAfter", "resetAt"],
+  // Funder caps, missing wallet items, and which side of an X binding is taken: the 409 copy names these.
+  CONFLICT: ["caps", "missing", "reason"],
+  // "blocked".
+  FORBIDDEN: ["reason"],
+};
+
+const issueSchema = z.object({ path: z.array(z.union([z.string(), z.number()])), message: z.string() });
+
+/** A field path and its message, nothing else: a zod issue also carries what was received. */
+function clientIssues(value: unknown): unknown {
+  if (!Array.isArray(value)) return undefined;
+  return value.flatMap((i) => {
+    const parsed = issueSchema.safeParse(i);
+    return parsed.success ? [{ path: parsed.data.path, message: parsed.data.message }] : [];
+  });
+}
+
+/** The client-safe part of an error's details, or null; whatever is held back is logged. */
+function clientDetails(e: AppError): Record<string, unknown> | null {
+  if (!e.details) return null;
+  const allowed = CLIENT_DETAILS[e.code] ?? [];
+  const out: Record<string, unknown> = {};
+  for (const key of allowed) {
+    const value = key === "issues" ? clientIssues(e.details[key]) : e.details[key];
+    if (value !== undefined) out[key] = value;
+  }
+  const held = Object.keys(e.details).filter((k) => !allowed.includes(k));
+  if (held.length > 0) log.warn("error details kept server-side", { code: e.code, message: e.message, details: e.details });
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/** Maps a thrown error to a JSON error response; never leaks internals on 500, nor details outside `CLIENT_DETAILS`. */
 export function errorResponse(e: unknown): Response {
   if (isAppError(e)) {
-    return NextResponse.json({ error: e.code, message: e.message, details: e.details ?? null }, { status: httpStatus(e.code) });
+    return NextResponse.json({ error: e.code, message: e.message, details: clientDetails(e) }, { status: httpStatus(e.code) });
   }
   log.error("unhandled route error", { err: e instanceof Error ? e.message : String(e) });
   return NextResponse.json({ error: "INTERNAL", message: "internal error" }, { status: 500 });

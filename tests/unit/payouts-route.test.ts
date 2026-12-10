@@ -44,6 +44,7 @@ beforeAll(() => {
   vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
   vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
   vi.stubEnv("SESSION_SECRET", "s".repeat(43));
+  vi.stubEnv("APP_HOSTS", "https://proofwork.test");
 });
 
 const payoutsRoute = await import("@/app/api/campaigns/[id]/payouts/route");
@@ -66,7 +67,7 @@ function as(pubkey: string): void {
 }
 
 function call(route: { POST: (req: Request, ctx: { params: Promise<{ id: string }> }) => Promise<Response> }, body: unknown, id = CAMPAIGN): Promise<Response> {
-  const req = new Request(`https://proofwork.test/api/campaigns/${id}/x`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const req = new Request(`https://proofwork.test/api/campaigns/${id}/x`, { method: "POST", headers: { "content-type": "application/json", origin: "https://proofwork.test" }, body: JSON.stringify(body) });
   return route.POST(req, { params: Promise.resolve({ id }) });
 }
 

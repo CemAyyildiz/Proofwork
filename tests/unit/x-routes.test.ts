@@ -46,6 +46,7 @@ beforeAll(() => {
   vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
   vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
   vi.stubEnv("SESSION_SECRET", "s".repeat(43));
+  vi.stubEnv("APP_HOSTS", "https://proofwork.test");
 });
 
 const { GET: connect } = await import("@/app/api/x/connect/route");
@@ -364,7 +365,7 @@ describe("connect from the profile page", () => {
 describe("POST /api/x/disconnect", () => {
   function post(body = "{}"): Promise<Response> {
     return disconnect(
-      new Request(`${ORIGIN}/api/x/disconnect`, { method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": clientIp }, body }),
+      new Request(`${ORIGIN}/api/x/disconnect`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, "x-forwarded-for": clientIp }, body }),
     );
   }
 

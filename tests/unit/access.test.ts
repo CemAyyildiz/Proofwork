@@ -72,6 +72,7 @@ beforeAll(() => {
   vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
   vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
   vi.stubEnv("SESSION_SECRET", "s".repeat(43));
+  vi.stubEnv("APP_HOSTS", "https://proofwork.test");
 });
 
 const { POST: requestRoute } = await import("@/app/api/access/requests/route");
@@ -494,7 +495,7 @@ function signIn(wallet: string): string {
 function post(path: string, body: unknown): Request {
   return new Request(`${ORIGIN}${path}`, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-forwarded-for": clientIp },
+    headers: { "content-type": "application/json", origin: ORIGIN, "x-forwarded-for": clientIp },
     body: JSON.stringify(body),
   });
 }

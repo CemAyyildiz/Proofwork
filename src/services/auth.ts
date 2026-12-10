@@ -1,6 +1,7 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
 import { and, eq, isNull, sql } from "drizzle-orm";
+import { isAllowedHost } from "@/config/env";
 import { publicEnv } from "@/config/public-env";
 import { db, type Db } from "@/db/client";
 import { accounts, authNonces, profiles, roleGrants, sessionRevocations } from "@/db/schema";
@@ -28,7 +29,17 @@ function messageFor(row: { nonce: string; pubkey: string; expiresAt: Date }, hos
   });
 }
 
+/**
+ * The host goes into the message the wallet signs, so only this deployment's
+ * own hosts are accepted (`allowedOrigins`): a request that reached it under
+ * another Host header gets no challenge and no session.
+ */
+function assertLoginHost(host: string): void {
+  if (!isAllowedHost(host)) throw AppError.validation("sign-in is not available on this host");
+}
+
 export async function issueChallenge(pubkey: string, host: string, conn: Db = db): Promise<{ nonce: string; message: string }> {
+  assertLoginHost(host);
   const pk = pubkeySchema.parse(pubkey);
   const nonce = randomBytes(24).toString("base64url");
   const expiresAt = new Date(Date.now() + NONCE_TTL_MS);
@@ -41,6 +52,7 @@ export async function consumeChallenge(
   host: string,
   conn: Db = db,
 ): Promise<{ pubkey: string }> {
+  assertLoginHost(host);
   const pk = pubkeySchema.parse(input.pubkey);
   const rows = await conn
     .select()
@@ -93,6 +105,16 @@ export async function rolesFor(pubkey: string, campaignId: string | null, conn: 
   return out;
 }
 
+/** True when the wallet holds `role` globally or for at least one campaign. */
+export async function holdsRoleAnywhere(pubkey: string, role: Role, conn: Db = db): Promise<boolean> {
+  const rows = await conn
+    .select({ pubkey: roleGrants.pubkey })
+    .from(roleGrants)
+    .where(and(eq(roleGrants.pubkey, pubkey), eq(roleGrants.role, role)))
+    .limit(1);
+  return rows.length > 0;
+}
+
 export async function requireRole(pubkey: string, role: Role, campaignId: string | null, conn: Db = db): Promise<void> {
   const roles = await rolesFor(pubkey, campaignId, conn);
   if (!roles.has(role)) throw AppError.forbidden(`requires ${role} role`);
@@ -107,9 +129,16 @@ export async function revokeSessions(pubkey: string, conn: Db = db): Promise<voi
     .onConflictDoUpdate({ target: sessionRevocations.pubkey, set: { revokedBefore: now } });
 }
 
-/** True when a token issued at `issuedAt` has been revoked by a later logout. */
-export async function isRevoked(pubkey: string, issuedAt: Date, conn: Db = db): Promise<boolean> {
+/**
+ * True when a token issued at `issuedAt` has been revoked by a later logout.
+ * `toTheSecond` is for a token whose issue time was written in whole seconds:
+ * the logout is then floored to its second too, so a sign-in in the same
+ * second as a logout is not taken for one before it.
+ */
+export async function isRevoked(pubkey: string, issuedAt: Date, conn: Db = db, toTheSecond = false): Promise<boolean> {
   const rows = await conn.select().from(sessionRevocations).where(eq(sessionRevocations.pubkey, pubkey)).limit(1);
   const r = rows[0];
-  return r !== undefined && issuedAt.getTime() < r.revokedBefore.getTime();
+  if (r === undefined) return false;
+  const revokedBefore = toTheSecond ? Math.floor(r.revokedBefore.getTime() / 1000) * 1000 : r.revokedBefore.getTime();
+  return issuedAt.getTime() < revokedBefore;
 }

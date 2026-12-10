@@ -53,6 +53,19 @@ function isCallbackUrl(value: string): boolean {
   return url.pathname === X_CALLBACK_PATH;
 }
 
+/**
+ * A bare origin, written the way a browser sends it in the `Origin` header:
+ * https (http only on this machine), lowercase host, optional port, and
+ * nothing after it, not even a slash.
+ */
+function isOrigin(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  const local = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) return false;
+  return url.origin === value;
+}
+
 /** `.env` templates leave unset values as empty strings; treat those as unset. */
 const blankAsUnset = (v: unknown) => (typeof v === "string" && v.trim() === "" ? undefined : v);
 
@@ -127,6 +140,14 @@ const schema = z.object({
 
   /** Bearer secret of the scheduled post sweep (POST /api/cron/posts). Unset = the endpoint answers 404. It travels in a header, so printable ASCII only. */
   CRON_SECRET: optional(z.string().min(32).regex(/^[\x21-\x7e]+$/, "must be the secret alone, with no spaces or line breaks")),
+
+  /** Origins besides the network's own site that may sign in and write, comma-separated (`allowedOrigins`). */
+  APP_HOSTS: optional(
+    z
+      .string()
+      .transform((v) => v.split(",").map((part) => part.trim()).filter((part) => part !== ""))
+      .pipe(z.array(z.string().refine(isOrigin, "must be an origin such as https://preview.example.com, with no path or trailing slash"))),
+  ),
 });
 
 type Parsed = z.infer<typeof schema>;
@@ -281,4 +302,37 @@ export function xConfig(): XConfig | null {
 /** The post sweep's bearer secret, or null when the deployment runs no sweep. */
 export function cronSecret(): string | null {
   return env.CRON_SECRET ?? null;
+}
+
+/**
+ * Each network's own site. www.proofwork.online only redirects to the apex,
+ * so no page is served from it and it is not listed.
+ */
+export const SITE_ORIGINS = {
+  mainnet: ["https://proofwork.online"],
+  testnet: ["https://testnet.proofwork.online"],
+} as const satisfies Record<"mainnet" | "testnet", readonly string[]>;
+
+const LOCALHOST_ORIGIN = /^http:\/\/localhost(?::\d{1,5})?$/;
+const LOCALHOST_HOST = /^localhost(?::\d{1,5})?$/;
+
+/**
+ * The origins this deployment answers sign-ins and writes from: its network's
+ * site plus APP_HOSTS. Outside production, http://localhost on any port is
+ * accepted as well (`isAllowedOrigin`, `isAllowedHost`).
+ */
+export function allowedOrigins(): readonly string[] {
+  return [...SITE_ORIGINS[env.STELLAR_NETWORK], ...(env.APP_HOSTS ?? [])];
+}
+
+/** True when a browser's `Origin` header names one of `allowedOrigins`. */
+export function isAllowedOrigin(origin: string): boolean {
+  if (env.NODE_ENV !== "production" && LOCALHOST_ORIGIN.test(origin)) return true;
+  return allowedOrigins().includes(origin);
+}
+
+/** True when a request's host (name and port, as in the request URL) is the host of one of `allowedOrigins`. */
+export function isAllowedHost(host: string): boolean {
+  if (env.NODE_ENV !== "production" && LOCALHOST_HOST.test(host)) return true;
+  return allowedOrigins().some((origin) => new URL(origin).host === host);
 }

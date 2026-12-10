@@ -1,7 +1,7 @@
 import "server-only";
 import { cache } from "react";
 import { AppError } from "./errors";
-import { readSession } from "./session";
+import { issuedAt, readSession } from "./session";
 import { isRevoked, rolesFor, type Role } from "@/services/auth";
 
 export interface CurrentUser {
@@ -13,7 +13,8 @@ export interface CurrentUser {
 export const currentUser = cache(async (campaignId: string | null = null): Promise<CurrentUser | null> => {
   const s = await readSession();
   if (!s) return null;
-  if (await isRevoked(s.pk, new Date(s.iat * 1000))) return null;
+  const issued = issuedAt(s);
+  if (await isRevoked(s.pk, issued.at, undefined, issued.toTheSecond)) return null;
   return { pubkey: s.pk, roles: await rolesFor(s.pk, campaignId) };
 });
 

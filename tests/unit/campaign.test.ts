@@ -2,7 +2,7 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { eq } from "drizzle-orm";
 import type { ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
 import { campaigns, decisions, escrowOps, payouts, submissions, type Campaign } from "@/db/schema";
 import { assessFunding, describeMissing, feeFloor, TRUSTLINE_RESERVE_XLM, TX_FEE_FLOOR_XLM, USDC_FAUCET_URL } from "@/domain/funding-readiness";
@@ -75,6 +75,22 @@ const base = {
 };
 
 describe("createCampaignSchema prizes", () => {
+  // The route wrapper checks the request's origin against the deployment's, so it reads the environment.
+  beforeAll(() => {
+    vi.stubEnv("DATABASE_URL", "postgres://u:p@localhost/db");
+    vi.stubEnv("STELLAR_NETWORK", "testnet");
+    vi.stubEnv("TW_API_KEY", "k".repeat(16));
+    vi.stubEnv("PLATFORM_ADMIN_SECRET", Keypair.random().secret());
+    vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
+    vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
+    vi.stubEnv("SESSION_SECRET", "s".repeat(43));
+  });
+  afterAll(() => {
+    vi.unstubAllEnvs();
+  });
+  const routePost = (body: unknown) =>
+    new Request("http://localhost:3000/api/campaigns", { method: "POST", headers: { "content-type": "application/json", origin: "http://localhost:3000" }, body: JSON.stringify(body) });
+
   it("accepts only the founder-sealed mode flag and strips client-supplied reviewer wallets", () => {
     const parsed = createCampaignSchema.parse({
       ...base,
@@ -100,7 +116,7 @@ describe("createCampaignSchema prizes", () => {
 
   it("a route on the schema answers 400 to a body with a per-post reward", async () => {
     const route = jsonRoute(createCampaignSchema, async () => ({ ok: true }));
-    const res = await route(new Request("http://test/api/campaigns", { method: "POST", body: JSON.stringify({ ...base, rewardAmount: "10", budget: "100" }) }));
+    const res = await route(routePost({ ...base, rewardAmount: "10", budget: "100" }));
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ error: "VALIDATION", details: { issues: [{ path: ["rewardAmount"] }] } });
   });
@@ -134,7 +150,7 @@ describe("createCampaignSchema prizes", () => {
 
   it("a route on the schema answers VALIDATION 400", async () => {
     const route = jsonRoute(createCampaignSchema, async () => ({ ok: true }));
-    const res = await route(new Request("http://test/api/campaigns", { method: "POST", body: JSON.stringify({ ...base, budget: "5" }) }));
+    const res = await route(routePost({ ...base, budget: "5" }));
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ error: "VALIDATION", details: { issues: [{ path: ["prizes"] }] } });
   });
@@ -794,6 +810,7 @@ describe("caps and readiness through the routes and pages", () => {
     vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
     vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
     vi.stubEnv("SESSION_SECRET", "s".repeat(43));
+    vi.stubEnv("APP_HOSTS", "https://proofwork.test");
     vi.stubEnv("FUNDER_MAX_OPEN_CAMPAIGNS", "3");
     vi.stubEnv("FUNDER_MAX_OPEN_BUDGET", "250");
 
@@ -818,7 +835,7 @@ describe("caps and readiness through the routes and pages", () => {
   });
 
   const post = (path: string, body: unknown) =>
-    new Request(`${ORIGIN}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    new Request(`${ORIGIN}${path}`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN }, body: JSON.stringify(body) });
   const forCampaign = (id: string) => ({ params: Promise.resolve({ id }) });
   const body = (budget: string) => ({ ...base, title: "Launch week", budget });
 

@@ -11,6 +11,12 @@ import { env } from "@/config/env";
 const COOKIE = "pw_session";
 const TTL_SECONDS = 60 * 60 * 24;
 
+/**
+ * `exp` is in seconds. `iat` is in milliseconds since 2026-12-10; tokens
+ * issued before then carry it in seconds. A seconds value is below 10^12 until
+ * the year 33658 and a milliseconds one above it since 2001, so the size tells
+ * the two apart (`issuedAt`).
+ */
 const payloadSchema = z.object({
   pk: z.string().regex(/^G[A-Z2-7]{55}$/),
   exp: z.number().int(),
@@ -18,12 +24,25 @@ const payloadSchema = z.object({
 });
 export type Session = z.infer<typeof payloadSchema>;
 
+const MS_THRESHOLD = 1e12;
+
+/**
+ * When the token was issued, and whether that is known to the millisecond.
+ * A token written to the second only is compared with a logout at second
+ * granularity (`isRevoked`): its true issue time can be up to a second later
+ * than the value it carries.
+ */
+export function issuedAt(s: Session): { at: Date; toTheSecond: boolean } {
+  return s.iat >= MS_THRESHOLD ? { at: new Date(s.iat), toTheSecond: false } : { at: new Date(s.iat * 1000), toTheSecond: true };
+}
+
 function sign(data: string): string {
   return createHmac("sha256", env.SESSION_SECRET).update(data).digest("base64url");
 }
 
 export function encodeSession(pk: string, now = Date.now()): string {
-  const payload: Session = { pk, iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + TTL_SECONDS };
+  // Milliseconds: a sign-in in the same second as a logout must not count as revoked by it.
+  const payload: Session = { pk, iat: Math.floor(now), exp: Math.floor(now / 1000) + TTL_SECONDS };
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
   return `${body}.${sign(body)}`;
 }

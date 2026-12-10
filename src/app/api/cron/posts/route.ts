@@ -27,6 +27,10 @@ function sameSecret(given: string, secret: string): boolean {
  * before any database read when the header is missing or wrong, and otherwise
  * the run's counts and nothing else: 200, or 502 when X answered for no row
  * the run tried, so the scheduled job goes red.
+ *
+ * Exempt from the cross-site write check (`assertSameSiteWrite`): no browser
+ * calls it, the workflow sends no Origin, and the bearer secret is what
+ * authorizes it, not a cookie a page could ride on.
  */
 export async function POST(req: Request): Promise<Response> {
   try {

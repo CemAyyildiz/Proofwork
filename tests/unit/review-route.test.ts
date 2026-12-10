@@ -48,6 +48,7 @@ beforeAll(() => {
   vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
   vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
   vi.stubEnv("SESSION_SECRET", "s".repeat(43));
+  vi.stubEnv("APP_HOSTS", "https://proofwork.test");
 });
 
 const { POST } = await import("@/app/api/review/route");
@@ -130,7 +131,7 @@ const body = (over: Record<string, unknown> = {}) => ({
 });
 
 const send = (payload: unknown) =>
-  POST(new Request(`${ORIGIN}/api/review`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }));
+  POST(new Request(`${ORIGIN}/api/review`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN }, body: JSON.stringify(payload) }));
 
 const page = async () => renderToStaticMarkup((await ReviewPage()) as ReactElement);
 const text = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
@@ -174,6 +175,37 @@ describe("POST /api/review", () => {
     expect(res.status).toBe(403);
     expect(await res.json()).toMatchObject({ error: "FORBIDDEN" });
     expect(ledger.commits).toHaveLength(0);
+  });
+
+  it("accepts a reviewer scoped to the submission's campaign, and refuses one scoped to another", async () => {
+    await submission("sub_1", "s1aaaaaa");
+    await conn.insert(roleGrants).values({ pubkey: STRANGER, role: "reviewer", campaignId: CAMPAIGN });
+    signIn(STRANGER);
+    const res = await send(body());
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ outcome: "PASS", ledgerKey: "pw:s1aaaaaa" });
+    expect(ledger.commits).toHaveLength(1);
+
+    // Scoped to another campaign: past the route's gate, refused by `decide`.
+    const elsewhere = Keypair.random().publicKey();
+    await conn.insert(campaigns).values({
+      id: "cmp_2",
+      slug: "camp-2",
+      title: "Another campaign",
+      brief: "A brief long enough to pass validation.",
+      rewardAmount: "5",
+      budget: "100",
+      deadlineAt: new Date(Date.now() + 86_400_000),
+      funderPubkey: Keypair.random().publicKey(),
+      disputeResolverPubkey: Keypair.random().publicKey(),
+    });
+    await conn.insert(roleGrants).values({ pubkey: elsewhere, role: "reviewer", campaignId: "cmp_2" });
+    await submission("sub_2", "s2bbbbbb");
+    signIn(elsewhere);
+    const refused = await send(body({ submissionId: "sub_2" }));
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({ error: "FORBIDDEN", message: "requires reviewer role" });
+    expect(ledger.commits).toHaveLength(1);
   });
 
   it("answers 409 for a submission that was already decided, and commits once", async () => {

@@ -260,3 +260,68 @@ describe("server key guards", () => {
     await expect(load(seeds, { SEALED_DUAL_REVIEW_ENABLED: "true", SEALED_REVIEW_ADMIN_PUBKEY: ops })).rejects.toThrow("must be an external wallet");
   });
 });
+
+describe("allowed origins", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /** The environment is parsed once per module instance, so each case loads its own. */
+  async function load(over: Record<string, string>) {
+    vi.resetModules();
+    vi.unstubAllEnvs();
+    vi.stubEnv("DATABASE_URL", "postgres://u:p@localhost/db");
+    vi.stubEnv("STELLAR_NETWORK", "testnet");
+    vi.stubEnv("NEXT_PUBLIC_STELLAR_NETWORK", "testnet");
+    vi.stubEnv("TW_API_KEY", "k".repeat(16));
+    vi.stubEnv("PLATFORM_ADMIN_SECRET", Keypair.random().secret());
+    vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
+    vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
+    vi.stubEnv("SESSION_SECRET", "s".repeat(43));
+    for (const [k, v] of Object.entries(over)) vi.stubEnv(k, v);
+    const mod = await import("@/config/env");
+    return { origins: mod.allowedOrigins(), isAllowedOrigin: mod.isAllowedOrigin, isAllowedHost: mod.isAllowedHost };
+  }
+
+  it("is the network's own site, plus APP_HOSTS", async () => {
+    expect((await load({})).origins).toEqual(["https://testnet.proofwork.online"]);
+    const extra = await load({ APP_HOSTS: " https://preview.example.com, http://localhost:3000," });
+    expect(extra.origins).toEqual(["https://testnet.proofwork.online", "https://preview.example.com", "http://localhost:3000"]);
+    expect(extra.isAllowedHost("preview.example.com")).toBe(true);
+    expect(extra.isAllowedHost("example.com")).toBe(false);
+  });
+
+  it("on mainnet is proofwork.online, never the testnet site", async () => {
+    const mainnet = await load({
+      STELLAR_NETWORK: "mainnet",
+      NEXT_PUBLIC_STELLAR_NETWORK: "mainnet",
+      DEFAULT_DISPUTE_RESOLVER_PUBKEY: Keypair.random().publicKey(),
+      NODE_ENV: "production",
+    });
+    expect(mainnet.origins).toEqual(["https://proofwork.online"]);
+    expect(mainnet.isAllowedOrigin("https://proofwork.online")).toBe(true);
+    expect(mainnet.isAllowedOrigin("https://testnet.proofwork.online")).toBe(false);
+    expect(mainnet.isAllowedOrigin("https://www.proofwork.online")).toBe(false);
+    expect(mainnet.isAllowedHost("proofwork.online")).toBe(true);
+    expect(mainnet.isAllowedHost("testnet.proofwork.online")).toBe(false);
+  });
+
+  it("accepts http://localhost on any port outside production only", async () => {
+    const dev = await load({ NODE_ENV: "development" });
+    expect(dev.isAllowedOrigin("http://localhost:3000")).toBe(true);
+    expect(dev.isAllowedOrigin("http://localhost")).toBe(true);
+    expect(dev.isAllowedHost("localhost:51234")).toBe(true);
+    expect(dev.isAllowedOrigin("http://localhost.evil.example")).toBe(false);
+    expect(dev.isAllowedOrigin("https://localhost:3000")).toBe(false);
+    const prod = await load({ NODE_ENV: "production" });
+    expect(prod.isAllowedOrigin("http://localhost:3000")).toBe(false);
+    expect(prod.isAllowedHost("localhost:3000")).toBe(false);
+  });
+
+  it.each(["preview.example.com", "https://preview.example.com/", "https://preview.example.com/path", "http://preview.example.com", "https://Preview.example.com"])(
+    "refuses APP_HOSTS entry %s instead of dropping it",
+    async (entry) => {
+      await expect(load({ APP_HOSTS: `https://ok.example.com,${entry}` })).rejects.toThrow(/APP_HOSTS/);
+    },
+  );
+});

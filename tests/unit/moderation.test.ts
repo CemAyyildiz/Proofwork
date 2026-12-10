@@ -55,6 +55,7 @@ beforeAll(() => {
   vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
   vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
   vi.stubEnv("SESSION_SECRET", "s".repeat(43));
+  vi.stubEnv("APP_HOSTS", "https://proofwork.test");
   for (const name of ["X_CLIENT_ID", "X_CLIENT_SECRET", "X_REDIRECT_URI", "X_BEARER_TOKEN"]) vi.stubEnv(name, "");
 });
 
@@ -249,7 +250,7 @@ describe("blockWallet / unblockWallet", () => {
 describe("/api/admin/block", () => {
   const call = (method: "POST" | "DELETE", body: unknown) =>
     (method === "POST" ? blockRoute.POST : blockRoute.DELETE)(
-      new Request("https://proofwork.test/api/admin/block", { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+      new Request("https://proofwork.test/api/admin/block", { method, headers: { "content-type": "application/json", origin: "https://proofwork.test" }, body: JSON.stringify(body) }),
     );
   const signIn = (wallet: string) => world.jar.set("pw_session", encodeSession(wallet));
 

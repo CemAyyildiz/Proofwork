@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { Keypair } from "@stellar/stellar-sdk";
 import { sql } from "drizzle-orm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
-import { accounts } from "@/db/schema";
+import { accounts, authNonces } from "@/db/schema";
 import { makeTestDb } from "./db";
 
 /**
@@ -13,14 +13,17 @@ import { makeTestDb } from "./db";
  */
 const world = vi.hoisted(() => ({
   jar: new Map<string, string>(),
+  /** The options each cookie was last set with. */
+  cookieOptions: new Map<string, unknown>(),
   conn: undefined as unknown,
 }));
 
 vi.mock("next/headers", () => ({
   cookies: async () => ({
     get: (name: string) => (world.jar.has(name) ? { name, value: world.jar.get(name) } : undefined),
-    set: (name: string, value: string) => {
+    set: (name: string, value: string, options?: unknown) => {
       world.jar.set(name, value);
+      world.cookieOptions.set(name, options);
     },
     delete: (name: string) => {
       world.jar.delete(name);
@@ -42,6 +45,7 @@ beforeAll(() => {
   vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
   vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
   vi.stubEnv("SESSION_SECRET", "s".repeat(43));
+  vi.stubEnv("APP_HOSTS", "https://proofwork.test,https://other.proofwork.test");
 });
 
 const { consumeChallenge, issueChallenge, recordSignIn } = await import("@/services/auth");
@@ -59,8 +63,9 @@ function sign(kp: Keypair, message: string): string {
   return kp.sign(createHash("sha256").update("Stellar Signed Message:\n" + message, "utf8").digest()).toString("base64");
 }
 
-function post(url: string, body: unknown): Request {
-  return new Request(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+/** A same-site browser write: the Origin is the site the request goes to, unless one is given. */
+function post(url: string, body: unknown, headers: Record<string, string> = {}): Request {
+  return new Request(url, { method: "POST", headers: { "content-type": "application/json", origin: new URL(url).origin, ...headers }, body: JSON.stringify(body) });
 }
 
 let conn: Db;
@@ -70,6 +75,7 @@ beforeEach(async () => {
   ({ db: conn, close } = await makeTestDb());
   world.conn = conn;
   world.jar = new Map();
+  world.cookieOptions = new Map();
 });
 
 afterEach(async () => {
@@ -110,7 +116,7 @@ describe("login challenge", () => {
 
   it("refuses a signature collected for another site", async () => {
     const kp = Keypair.random();
-    const { nonce, message } = await issueChallenge(kp.publicKey(), "evil.example", conn);
+    const { nonce, message } = await issueChallenge(kp.publicKey(), "other.proofwork.test", conn);
     await expect(consumeChallenge({ pubkey: kp.publicKey(), nonce, signature: sign(kp, message) }, HOST, conn)).rejects.toThrow(/does not verify/);
   });
 
@@ -122,8 +128,13 @@ describe("login challenge", () => {
     expect(message).toContain(`${HOST} asks you to sign in`);
     const body = { pubkey: kp.publicKey(), nonce, signature: sign(kp, message) };
 
-    const elsewhere = await verifyRoute.POST(post("https://other.example/api/auth/verify", body));
+    // Another of this deployment's hosts: the signed message names the first one.
+    const elsewhere = await verifyRoute.POST(post("https://other.proofwork.test/api/auth/verify", body));
     expect(elsewhere.status).toBe(401);
+    expect(world.jar.has(COOKIE)).toBe(false);
+    // A host that is not this deployment's at all, from an allowed page: refused before the signature is read.
+    const foreign = await verifyRoute.POST(post("https://other.example/api/auth/verify", body, { origin: `https://${HOST}` }));
+    expect(foreign.status).toBe(400);
     expect(world.jar.has(COOKIE)).toBe(false);
 
     const ok = await verifyRoute.POST(post(`https://${HOST}/api/auth/verify`, body));
@@ -213,5 +224,169 @@ describe("session token", () => {
     // The old token, replayed.
     world.jar.set(COOKIE, token);
     expect((await appeal()).status).toBe(401);
+  });
+});
+
+describe("login hosts", () => {
+  it("gives no challenge and accepts no signature for a host outside the deployment's", async () => {
+    const kp = Keypair.random();
+    await expect(issueChallenge(kp.publicKey(), "evil.example", conn)).rejects.toMatchObject({ code: "VALIDATION" });
+    const { nonce, message } = await issueChallenge(kp.publicKey(), HOST, conn);
+    await expect(consumeChallenge({ pubkey: kp.publicKey(), nonce, signature: sign(kp, message) }, "evil.example", conn)).rejects.toMatchObject({ code: "VALIDATION" });
+    // The nonce was not spent by the refused attempt.
+    await expect(consumeChallenge({ pubkey: kp.publicKey(), nonce, signature: sign(kp, message) }, HOST, conn)).resolves.toEqual({ pubkey: kp.publicKey() });
+  });
+
+  it("answers 400 to a challenge asked for under another Host, and stores no nonce", async () => {
+    const res = await challengeRoute.POST(post("https://evil.example/api/auth/challenge", { pubkey: Keypair.random().publicKey() }, { origin: `https://${HOST}` }));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "VALIDATION" });
+    expect(await conn.select().from(authNonces)).toEqual([]);
+  });
+
+  it("accepts http://localhost on any port outside production", async () => {
+    const kp = Keypair.random();
+    const res = await challengeRoute.POST(post("http://localhost:4123/api/auth/challenge", { pubkey: kp.publicKey() }));
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { message: string }).message).toContain("localhost:4123 asks you to sign in");
+  });
+
+  it("refuses a cross-site login: another site's Origin, no Origin, or a form content type", async () => {
+    const pubkey = Keypair.random().publicKey();
+    const url = `https://${HOST}/api/auth/challenge`;
+    const refused = [
+      await challengeRoute.POST(post(url, { pubkey }, { origin: "https://evil.example" })),
+      await challengeRoute.POST(new Request(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ pubkey }) })),
+      await challengeRoute.POST(post(url, { pubkey }, { "content-type": "text/plain" })),
+    ];
+    for (const res of refused) {
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ error: "FORBIDDEN", message: "cross-site request refused" });
+    }
+    expect(await conn.select().from(authNonces)).toEqual([]);
+  });
+});
+
+/** Challenge and verify through the real routes from one client address. */
+async function signIn(kp: Keypair, ip = "203.0.113.1"): Promise<Response> {
+  const res = await challengeRoute.POST(post(`https://${HOST}/api/auth/challenge`, { pubkey: kp.publicKey() }, { "x-forwarded-for": ip }));
+  const { nonce, message } = (await res.json()) as { nonce: string; message: string };
+  return verifyRoute.POST(post(`https://${HOST}/api/auth/verify`, { pubkey: kp.publicKey(), nonce, signature: sign(kp, message) }, { "x-forwarded-for": ip }));
+}
+
+describe("session cookie", () => {
+  it("is httpOnly, SameSite=Lax, for the whole site, and not Secure outside production", async () => {
+    expect((await signIn(Keypair.random(), "203.0.113.10")).status).toBe(200);
+    expect(world.cookieOptions.get(COOKIE)).toEqual({ httpOnly: true, secure: false, sameSite: "lax", path: "/", maxAge: 86_400 });
+  });
+
+  it("is Secure in production", async () => {
+    vi.resetModules();
+    vi.stubEnv("NODE_ENV", "production");
+    // Production needs Upstash for rate limits (tested in ratelimit.test.ts); this test is about the cookie.
+    vi.doMock("@/lib/ratelimit", () => ({ enforce: async () => undefined, limiters: {} }));
+    try {
+      const challenge = await import("@/app/api/auth/challenge/route");
+      const verify = await import("@/app/api/auth/verify/route");
+      const kp = Keypair.random();
+      const res = await challenge.POST(post(`https://${HOST}/api/auth/challenge`, { pubkey: kp.publicKey() }));
+      const { nonce, message } = (await res.json()) as { nonce: string; message: string };
+      const ok = await verify.POST(post(`https://${HOST}/api/auth/verify`, { pubkey: kp.publicKey(), nonce, signature: sign(kp, message) }));
+      expect(ok.status).toBe(200);
+      expect(world.cookieOptions.get(COOKIE)).toEqual({ httpOnly: true, secure: true, sameSite: "lax", path: "/", maxAge: 86_400 });
+    } finally {
+      vi.doUnmock("@/lib/ratelimit");
+      vi.stubEnv("NODE_ENV", "test");
+      vi.resetModules();
+    }
+  });
+});
+
+describe("logout and the next sign-in", () => {
+  const appeal = () => appealRoute.POST(post(`https://${HOST}/api/submissions/sub_none/appeal`, {}), { params: Promise.resolve({ id: "sub_none" }) });
+
+  /** A token in the form written before issue times were kept in milliseconds: `iat` in whole seconds. */
+  function legacyToken(pk: string, issuedMs: number): string {
+    const body = Buffer.from(JSON.stringify({ pk, iat: Math.floor(issuedMs / 1000), exp: Math.floor(issuedMs / 1000) + 86_400 })).toString("base64url");
+    return `${body}.${createHmac("sha256", "s".repeat(43)).update(body).digest("base64url")}`;
+  }
+
+  it("keeps a sign-in made in the same second as a logout", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const kp = Keypair.random();
+    vi.setSystemTime(new Date("2026-12-10T12:00:00.100Z"));
+    expect((await signIn(kp, "203.0.113.20")).status).toBe(200);
+    vi.setSystemTime(new Date("2026-12-10T12:00:00.400Z"));
+    expect((await logoutRoute.POST(post(`https://${HOST}/api/auth/logout`, {}))).status).toBe(200);
+    vi.setSystemTime(new Date("2026-12-10T12:00:00.700Z"));
+    expect((await signIn(kp, "203.0.113.20")).status).toBe(200);
+    // Past authentication, to a submission that does not exist.
+    expect((await appeal()).status).toBe(404);
+  });
+
+  it("still refuses a token issued earlier in the same second as the logout", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const kp = Keypair.random();
+    vi.setSystemTime(new Date("2026-12-10T12:00:01.100Z"));
+    const token = encodeSession(kp.publicKey());
+    world.jar.set(COOKIE, token);
+    vi.setSystemTime(new Date("2026-12-10T12:00:01.400Z"));
+    expect((await logoutRoute.POST(post(`https://${HOST}/api/auth/logout`, {}))).status).toBe(200);
+    world.jar.set(COOKIE, token);
+    expect((await appeal()).status).toBe(401);
+  });
+
+  it("reads a token with iat in seconds: valid, revoked by a logout a second later, kept within the logout's second", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const kp = Keypair.random();
+    vi.setSystemTime(new Date("2026-12-10T12:00:05.900Z"));
+    const before = legacyToken(kp.publicKey(), Date.now() - 1000);
+    const sameSecond = legacyToken(kp.publicKey(), Date.now());
+    expect(decodeSession(sameSecond)?.pk).toBe(kp.publicKey());
+    world.jar.set(COOKIE, sameSecond);
+    expect((await appeal()).status).toBe(404);
+
+    expect((await logoutRoute.POST(post(`https://${HOST}/api/auth/logout`, {}))).status).toBe(200);
+    world.jar.set(COOKIE, before);
+    expect((await appeal()).status).toBe(401);
+    world.jar.set(COOKIE, sameSecond);
+    expect((await appeal()).status).toBe(404);
+  });
+});
+
+describe("login rate limits", () => {
+  const challengeFrom = (ip: string, pubkey: string) => challengeRoute.POST(post(`https://${HOST}/api/auth/challenge`, { pubkey }, { "x-forwarded-for": ip }));
+
+  it("challenge: the 11th for one address and wallet in ten minutes answers 429", async () => {
+    const pubkey = Keypair.random().publicKey();
+    const statuses: number[] = [];
+    for (let i = 0; i < 11; i++) statuses.push((await challengeFrom("198.51.100.1", pubkey)).status);
+    expect(statuses).toEqual([...Array<number>(10).fill(200), 429]);
+    // Another address asking for the same wallet has its own count.
+    expect((await challengeFrom("198.51.100.2", pubkey)).status).toBe(200);
+  });
+
+  it("challenge: the 61st from one address answers 429 even with a fresh wallet each time", async () => {
+    const statuses: number[] = [];
+    for (let i = 0; i < 61; i++) statuses.push((await challengeFrom("198.51.100.3", Keypair.random().publicKey())).status);
+    expect(statuses.slice(0, 60)).toEqual(Array<number>(60).fill(200));
+    expect(statuses[60]).toBe(429);
+  });
+
+  it("verify: the 11th attempt for one address and wallet answers 429 and reads no challenge", async () => {
+    const pubkey = Keypair.random().publicKey();
+    const attempt = () =>
+      verifyRoute.POST(post(`https://${HOST}/api/auth/verify`, { pubkey, nonce: "n".repeat(32), signature: "s".repeat(88) }, { "x-forwarded-for": "198.51.100.4" }));
+    const statuses: number[] = [];
+    for (let i = 0; i < 11; i++) statuses.push((await attempt()).status);
+    expect(statuses).toEqual([...Array<number>(10).fill(401), 429]);
+    expect(world.jar.has(COOKIE)).toBe(false);
+  });
+
+  it("logout: the 61st from one address answers 429", async () => {
+    const statuses: number[] = [];
+    for (let i = 0; i < 61; i++) statuses.push((await logoutRoute.POST(post(`https://${HOST}/api/auth/logout`, {}, { "x-forwarded-for": "198.51.100.5" }))).status);
+    expect(statuses.slice(0, 60)).toEqual(Array<number>(60).fill(200));
+    expect(statuses[60]).toBe(429);
   });
 });

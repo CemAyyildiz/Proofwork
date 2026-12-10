@@ -24,6 +24,21 @@ const WALLETCONNECT_HOSTS = [
   "https://*.web3modal.com",
 ];
 
+/**
+ * Where the page loads images from besides itself. The app shows no remote
+ * image of its own (no avatars, nothing from X). The wallet picker shows the
+ * Varial and WalletConnect icons from the Stellar Wallets Kit host, and Reown
+ * AppKit fetches wallet images from its API and shows them as blob: URLs.
+ */
+const IMAGE_HOSTS = [
+  "https://stellar.creit.tech",
+  "https://*.walletconnect.com",
+  "https://*.walletconnect.org",
+  "https://*.reown.com",
+  "https://*.web3modal.org",
+  "https://*.web3modal.com",
+];
+
 const csp = [
   "default-src 'self'",
   // Next.js dev needs inline/eval; production build strips them via nonces later if needed.
@@ -31,7 +46,7 @@ const csp = [
     ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'"
     : "script-src 'self' 'unsafe-inline'",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: https:",
+  `img-src 'self' data: blob: ${IMAGE_HOSTS.join(" ")}`,
   // Reown AppKit (WalletConnect, for the Varial mobile app) loads its font from fonts.reown.com.
   "font-src 'self' https://fonts.reown.com",
   // WalletConnect: the relay (wss), the wallet list and Verify API (web3modal / reown), and both relay domains.
