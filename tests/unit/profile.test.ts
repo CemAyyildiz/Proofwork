@@ -5,7 +5,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
 import { campaigns, payouts, profiles, submissions, xAccounts } from "@/db/schema";
-import { COUNTRY_CODES, promptPath, promptTarget, safeNext } from "@/domain/profile";
+import { COUNTRY_CODES, profileTabOf, profileTabPath, promptPath, promptTarget, safeNext } from "@/domain/profile";
+import { handleOfStatusUrl } from "@/domain/submission-url";
+import { avatarTiles } from "@/lib/avatar";
 import { makeTestDb } from "./db";
 
 /**
@@ -53,7 +55,7 @@ const { default: ProfilePage } = await import("@/app/(workspace)/profile/page");
 const { ProfileForm } = await import("@/components/profile-form");
 const { encodeSession } = await import("@/lib/session");
 const { needsProfile } = await import("@/services/auth");
-const { dismissPrompt, getOwnProfile, profileSchema, publicProfile, saveProfile } = await import("@/services/profile");
+const { dismissPrompt, getOwnProfile, profileSchema, profileView, publicProfile, saveProfile } = await import("@/services/profile");
 
 let conn: Db;
 let close: () => Promise<void>;
@@ -236,7 +238,8 @@ describe("promptTarget", () => {
 
 describe("/profile", () => {
   async function page(next: string | string[] | undefined): Promise<ReactElement> {
-    return (await ProfilePage({ searchParams: Promise.resolve(next === undefined ? {} : { next }) })) as ReactElement;
+    // Without `next` the hub opens on Overview: name the Settings tab, where the form is.
+    return (await ProfilePage({ searchParams: Promise.resolve(next === undefined ? { tab: "settings" } : { next }) })) as ReactElement;
   }
 
   /** The ProfileForm element the page hands its props to. */
@@ -317,7 +320,20 @@ describe("publicProfile", () => {
 
     const p = await publicProfile(ME, conn);
     expect(p).not.toBeNull();
-    expect(Object.keys(p ?? {}).sort()).toEqual(["approvedCount", "bio", "displayName", "paidAmount", "payoutCount", "payouts", "pubkey", "submissions", "xUrl"]);
+    expect(Object.keys(p ?? {}).sort()).toEqual([
+      "approvedCount",
+      "bio",
+      "displayName",
+      "funded",
+      "fundedCount",
+      "paidAmount",
+      "payoutCount",
+      "payouts",
+      "pubkey",
+      "submissions",
+      "xHandle",
+      "xUrl",
+    ]);
     expect(p).toMatchObject({ approvedCount: 2, payoutCount: 1, paidAmount: "5.0000000" });
     expect(p).toMatchObject({ displayName: "Ada", bio: FULL.bio, xUrl: "https://x.com/i/user/1234567890" });
     expect(p?.submissions.map((s) => s.workUrl).sort()).toEqual(["https://x.com/ada/status/1", "https://x.com/ada/status/2"]);
@@ -422,5 +438,189 @@ describe("/api/profile", () => {
     as(ME);
     for (let i = 0; i < 20; i++) expect((await call("PUT", FULL)).status).toBe(200);
     expect((await call("PUT", FULL)).status).toBe(429);
+  });
+});
+
+describe("handleOfStatusUrl", () => {
+  it.each([
+    ["https://x.com/ada/status/123", "ada"],
+    ["https://twitter.com/Ada_Writes/status/9?s=20", "Ada_Writes"],
+    ["  https://x.com/ada/status/123/photo/1  ", "ada"],
+    ["https://x.com/i/status/123", null],
+    ["https://x.com/ada", null],
+    ["https://evil.com/ada/status/123", null],
+    ["not a url", null],
+  ])("%j → %j", (url, handle) => {
+    expect(handleOfStatusUrl(url)).toBe(handle);
+  });
+});
+
+describe("profileTabOf", () => {
+  it("opens the named tab, Settings for a settings outcome, else Overview", () => {
+    expect(profileTabOf({})).toBe("overview");
+    expect(profileTabOf({ tab: "submissions" })).toBe("submissions");
+    expect(profileTabOf({ tab: "settings" })).toBe("settings");
+    expect(profileTabOf({ tab: "nope" })).toBe("overview");
+    expect(profileTabOf({ tab: ["settings"] })).toBe("overview");
+    expect(profileTabOf({ next: "/c/x" })).toBe("settings");
+    expect(profileTabOf({ x: "connected" })).toBe("settings");
+    expect(profileTabOf({ erased: "1" })).toBe("settings");
+    expect(profileTabOf({ tab: "submissions", x: "connected" })).toBe("submissions");
+  });
+
+  it("links Overview as the bare hub", () => {
+    expect(profileTabPath("overview")).toBe("/profile");
+    expect(profileTabPath("submissions")).toBe("/profile?tab=submissions");
+  });
+});
+
+describe("avatarTiles", () => {
+  it("draws nine tiles, the same for the same wallet and different for another, always with yellow", () => {
+    const a = avatarTiles(ME);
+    expect(a).toHaveLength(9);
+    expect(avatarTiles(ME)).toEqual(a);
+    expect(avatarTiles(OTHER)).not.toEqual(a);
+    for (let i = 0; i < 40; i++) {
+      const tiles = avatarTiles(Keypair.random().publicKey());
+      expect(tiles.some((t) => t.ground === "#fdda24" || t.ink === "#fdda24")).toBe(true);
+      for (const t of tiles) expect(t.ink).not.toBe(t.ground);
+    }
+  });
+});
+
+describe("profileView", () => {
+  let n = 0;
+  async function campaign(fields: Partial<typeof campaigns.$inferInsert> = {}): Promise<string> {
+    const id = `c_v${++n}`;
+    await conn.insert(campaigns).values({
+      id,
+      slug: `view-${n}`,
+      title: `View ${n}`,
+      brief: "A brief long enough to pass validation.",
+      rewardAmount: "5",
+      budget: "100",
+      deadlineAt: new Date(Date.now() + 86_400_000),
+      fundedAt: new Date(),
+      funderPubkey: "G_FUNDER",
+      disputeResolverPubkey: "G_DR",
+      ...fields,
+    });
+    return id;
+  }
+
+  async function submit(id: string, url: string, at: Date, status: typeof submissions.$inferInsert.status = "pending"): Promise<void> {
+    await conn.insert(submissions).values({ id, shortId: id, campaignId: await campaign(), contributorPubkey: ME, workUrl: url, status, submittedAt: at });
+  }
+
+  it("reads the X handle from the newest post submitted since the account was connected", async () => {
+    const connected = new Date("2026-11-01T00:00:00Z");
+    await submit("s_old", "https://x.com/previous_owner/status/1", new Date("2026-10-01T00:00:00Z"));
+    expect((await profileView(ME, conn)).xHandle).toBeNull();
+    await conn.insert(xAccounts).values({ pubkey: ME, xUserId: "42", connectedAt: connected });
+    expect(await profileView(ME, conn)).toMatchObject({ xUrl: "https://x.com/i/user/42", xHandle: null });
+    await submit("s_a", "https://x.com/ada/status/2", new Date("2026-11-02T00:00:00Z"));
+    await submit("s_b", "https://twitter.com/ada_renamed/status/3", new Date("2026-11-03T00:00:00Z"), "rejected");
+    expect((await profileView(ME, conn)).xHandle).toBe("ada_renamed");
+  });
+
+  it("counts the listed campaigns the wallet funded that reached funded or later, with their payouts", async () => {
+    const open = await campaign({ funderPubkey: ME });
+    const closed = await campaign({ funderPubkey: ME, closedAt: new Date() });
+    await campaign({ funderPubkey: ME, fundedAt: null });
+    await campaign({ funderPubkey: ME, unlistedAt: new Date() });
+    await campaign({ funderPubkey: OTHER });
+    await conn.insert(submissions).values({ id: "s_f", shortId: "s_f", campaignId: open, contributorPubkey: OTHER, workUrl: "https://x.com/bo/status/9", status: "paid" });
+    await conn.insert(payouts).values({ id: "p_f", submissionId: "s_f", amount: "5", status: "released", releaseTxHash: "c".repeat(64), releasedAt: new Date() });
+
+    const v = await profileView(ME, conn);
+    expect(v.fundedCount).toBe(2);
+    expect(v.funded.map((c) => c.slug).sort()).toEqual([`view-${open.slice(3)}`, `view-${closed.slice(3)}`].sort());
+    expect(v.funded.find((c) => c.slug === `view-${open.slice(3)}`)).toMatchObject({ paid: 1, closedAt: null });
+    expect(v.funded.find((c) => c.slug === `view-${closed.slice(3)}`)?.closedAt).toBeInstanceOf(Date);
+    // OTHER was paid from ME's campaign: the payout is OTHER's, the funded campaign ME's.
+    expect(await profileView(OTHER, conn)).toMatchObject({ payoutCount: 1, fundedCount: 1, approvedCount: 1 });
+  });
+
+  it("gives each approved post its released payout, and none while the payout is pending", async () => {
+    await submit("s1", "https://x.com/ada/status/11", new Date("2026-11-02T00:00:00Z"), "paid");
+    await submit("s2", "https://x.com/ada/status/12", new Date("2026-11-03T00:00:00Z"), "decided");
+    await conn.insert(payouts).values([
+      { id: "p1", submissionId: "s1", amount: "10", status: "released", releaseTxHash: "d".repeat(64), releasedAt: new Date() },
+      { id: "p2", submissionId: "s2", amount: "10", status: "approved" },
+    ]);
+    const v = await profileView(ME, conn);
+    expect(v.submissions.map((s) => [s.workUrl, s.payout?.releaseTxHash ?? null])).toEqual([
+      ["https://x.com/ada/status/12", null],
+      ["https://x.com/ada/status/11", "d".repeat(64)],
+    ]);
+    expect(v).toMatchObject({ approvedCount: 2, payoutCount: 1, paidAmount: "10.0000000", displayName: null });
+  });
+});
+
+describe("identity card and hub pages", () => {
+  const renderU = async (pubkey: string) => renderToStaticMarkup((await PublicProfilePage({ params: Promise.resolve({ pubkey }) })) as ReactElement);
+  const renderHub = async (tab?: string) => renderToStaticMarkup((await ProfilePage({ searchParams: Promise.resolve(tab ? { tab } : {}) })) as ReactElement);
+  const short = (k: string) => `${k.slice(0, 4)}…${k.slice(-4)}`;
+
+  it("shows a new named wallet one friendly line and a way in, never a wall of zeros", async () => {
+    await saveProfile({ displayName: "Ada" }, { pubkey: ME }, conn);
+    const html = await renderU(ME);
+    expect(html).toContain("Browse open bounties");
+    expect(html).toContain('href="/explore"');
+    expect(html).toContain("None yet");
+    expect(html).toContain("Nothing yet");
+    expect(html).not.toMatch(/>0</);
+    expect(html).toContain("Copy link");
+  });
+
+  it("shows the owner of an unnamed wallet how to turn the page on; everyone else gets a 404", async () => {
+    await dismissPrompt({ pubkey: ME }, conn);
+    await expect(renderU(ME)).rejects.toThrow("NEXT_NOT_FOUND");
+    as(OTHER);
+    await expect(renderU(ME)).rejects.toThrow("NEXT_NOT_FOUND");
+    as(ME);
+    const html = await renderU(ME);
+    expect(html).toContain("not live yet");
+    expect(html).toContain(short(ME));
+    expect(html).toContain('href="/profile?tab=settings#profile"');
+  });
+
+  it("puts the X handle and the short address on the card, linking the account by its ID", async () => {
+    await saveProfile({ displayName: "Ada" }, { pubkey: ME }, conn);
+    await conn.insert(xAccounts).values({ pubkey: ME, xUserId: "42", connectedAt: new Date(Date.now() - 60_000) });
+    await conn.insert(campaigns).values({
+      id: "c_x",
+      slug: "x-card",
+      title: "X card",
+      brief: "A brief long enough to pass validation.",
+      rewardAmount: "5",
+      budget: "100",
+      deadlineAt: new Date(Date.now() + 86_400_000),
+      fundedAt: new Date(),
+      funderPubkey: "G_FUNDER",
+      disputeResolverPubkey: "G_DR",
+    });
+    await conn.insert(submissions).values({ id: "s_x", shortId: "s_x", campaignId: "c_x", contributorPubkey: ME, workUrl: "https://x.com/ada_writes/status/77", status: "decided" });
+    const html = await renderU(ME);
+    expect(html).toContain("@ada_writes");
+    expect(html).toContain('href="https://x.com/i/user/42"');
+    expect(html).toContain(short(ME));
+    expect(html).toContain("Payout not released yet");
+  });
+
+  it("opens the hub on Overview with the card, and each tab is a linkable URL", async () => {
+    as(ME);
+    let html = await renderHub();
+    expect(html).toContain(short(ME));
+    expect(html).toContain("Set a display name");
+    expect(html).toMatch(/<a href="\/profile"[^>]*aria-current="page"[^>]*>Overview/);
+    expect(html).toContain('href="/profile?tab=submissions"');
+    await saveProfile({ displayName: "Ada" }, { pubkey: ME }, conn);
+    html = await renderHub();
+    expect(html).toContain(`href="/u/${ME}"`);
+    expect(html).toContain("View public page");
+    html = await renderHub("settings");
+    expect(html).toMatch(/<a href="\/profile\?tab=settings"[^>]*aria-current="page"/);
+    expect(html).toContain("Danger zone");
   });
 });

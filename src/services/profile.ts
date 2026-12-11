@@ -1,17 +1,19 @@
 import "server-only";
-import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db, type Db } from "@/db/client";
 import { campaigns, payouts, profiles, submissions, xAccounts } from "@/db/schema";
 import { isCountryCode, PROFILE_LIMITS, TELEGRAM_PATTERN } from "@/domain/profile";
+import { handleOfStatusUrl } from "@/domain/submission-url";
 import { pubkeySchema } from "@/domain/wallet-auth";
 import { AppError } from "@/lib/errors";
 import { contributorPayouts, type RecentPayout } from "./public-directory";
+import { countSubmissionsByCampaign } from "./submission-counts";
 
 /**
  * A wallet's profile. Display name and bio are public; Telegram and
  * city/country are returned only by `getOwnProfile`, which callers use for
- * the session wallet. `publicProfile` selects the public columns by name, so
+ * the session wallet. `profileView` selects the public columns by name, so
  * a contact field cannot reach a public page by accident.
  */
 /**
@@ -121,47 +123,104 @@ export async function eraseProfile(actor: { pubkey: string }, conn: Db = db): Pr
     .onConflictDoUpdate({ target: profiles.pubkey, set: fields });
 }
 
+/** A released payout as a receipt carries it: what left the escrow and the transaction that paid it. */
+export interface WorkPayout {
+  amount: string;
+  releaseTxHash: string;
+  releasedAt: Date;
+}
+
 export interface ApprovedSubmission {
   workUrl: string;
   campaignTitle: string;
   campaignSlug: string;
   submittedAt: Date;
+  /** Null until the payout is released on chain. */
+  payout: WorkPayout | null;
 }
 
-export interface PublicProfile {
+/** A listed campaign the wallet funded that reached funded or later. */
+export interface FundedCampaign {
+  title: string;
+  slug: string;
+  budget: string;
+  fundedAt: Date;
+  closedAt: Date | null;
+  deadlineAt: Date;
+  /** Payouts released from its escrow so far. */
+  paid: number;
+}
+
+/**
+ * Everything the identity card and the activity lists show for one wallet.
+ * Public facts only: the contact fields are never read here.
+ */
+export interface ProfileView {
   pubkey: string;
-  displayName: string;
+  /** Null until the wallet saves a name; the card then shows the short address. */
+  displayName: string | null;
   bio: string | null;
   /** Built from the connected X account's numeric ID; X resolves it to the profile. */
   xUrl: string | null;
-  /** The newest approved posts and released payouts, at most `LIST_LIMIT` each. */
+  /**
+   * The handle in the newest post this wallet submitted while its X account
+   * was connected, read from the stored link (X is not asked). Null when
+   * there is none: the card then just says "X verified".
+   */
+  xHandle: string | null;
+  /** The newest approved posts, each with its payout once released, and the released payouts, at most `LIST_LIMIT` each. */
   submissions: ApprovedSubmission[];
   payouts: RecentPayout[];
+  /** Newest first, at most `LIST_LIMIT`. */
+  funded: FundedCampaign[];
   /** Counted over every row, not just the listed ones. */
   approvedCount: number;
   payoutCount: number;
+  fundedCount: number;
   /** Sum of the released payouts as they left the escrow, a USDC decimal string. */
   paidAmount: string;
 }
 
+export interface PublicProfile extends ProfileView {
+  displayName: string;
+}
+
 const LIST_LIMIT = 50;
 
-/** What `/u/<pubkey>` shows, or null when the wallet never saved a display name. No contact field is read. */
-export async function publicProfile(pubkey: string, conn: Db = db): Promise<PublicProfile | null> {
-  const [row] = await conn
-    .select({ displayName: profiles.displayName, bio: profiles.bio, xUserId: xAccounts.xUserId })
-    .from(profiles)
-    .leftJoin(xAccounts, eq(xAccounts.pubkey, profiles.pubkey))
-    .where(eq(profiles.pubkey, pubkey))
-    .limit(1);
-  if (!row?.displayName) return null;
+/**
+ * One wallet's card and activity, with or without a saved name: the session
+ * wallet's own hub reads it directly, `/u/<pubkey>` through `publicProfile`.
+ */
+export async function profileView(pubkey: string, conn: Db = db): Promise<ProfileView> {
+  const [row] = await conn.select({ displayName: profiles.displayName, bio: profiles.bio }).from(profiles).where(eq(profiles.pubkey, pubkey)).limit(1);
+  const [x] = await conn.select({ xUserId: xAccounts.xUserId, connectedAt: xAccounts.connectedAt }).from(xAccounts).where(eq(xAccounts.pubkey, pubkey)).limit(1);
+  // A post submitted while this X account was connected was written by it (the submission checks the author), so its handle is this account's.
+  const [newest] = x
+    ? await conn
+        .select({ workUrl: submissions.workUrl })
+        .from(submissions)
+        .where(and(eq(submissions.contributorPubkey, pubkey), gte(submissions.submittedAt, x.connectedAt)))
+        .orderBy(desc(submissions.submittedAt))
+        .limit(1)
+    : [];
+
   // A PASS leaves a submission `decided`; its release makes it `paid`.
   // A post removed from X leaves the public list and its count; its payout still counts as paid.
   const isApproved = and(eq(submissions.contributorPubkey, pubkey), inArray(submissions.status, ["decided", "paid"]), isNull(submissions.postRemovedAt));
+  const released = and(eq(payouts.status, "released"), isNotNull(payouts.releaseTxHash), isNotNull(payouts.releasedAt));
   const approved = await conn
-    .select({ workUrl: submissions.workUrl, campaignTitle: campaigns.title, campaignSlug: campaigns.slug, submittedAt: submissions.submittedAt })
+    .select({
+      workUrl: submissions.workUrl,
+      campaignTitle: campaigns.title,
+      campaignSlug: campaigns.slug,
+      submittedAt: submissions.submittedAt,
+      amount: payouts.amount,
+      releaseTxHash: payouts.releaseTxHash,
+      releasedAt: payouts.releasedAt,
+    })
     .from(submissions)
     .innerJoin(campaigns, eq(campaigns.id, submissions.campaignId))
+    .leftJoin(payouts, and(eq(payouts.submissionId, submissions.id), released))
     .where(isApproved)
     .orderBy(desc(submissions.submittedAt))
     .limit(LIST_LIMIT);
@@ -171,16 +230,55 @@ export async function publicProfile(pubkey: string, conn: Db = db): Promise<Publ
     .select({ n: sql<number>`count(*)::int`, amount: sql<string>`coalesce(sum(${payouts.amount}), 0)::text` })
     .from(payouts)
     .innerJoin(submissions, eq(submissions.id, payouts.submissionId))
-    .where(and(eq(submissions.contributorPubkey, pubkey), eq(payouts.status, "released"), isNotNull(payouts.releaseTxHash), isNotNull(payouts.releasedAt)));
+    .where(and(eq(submissions.contributorPubkey, pubkey), released));
+
+  // Funded or later: a closed campaign was funded first. Unlisted test runs stay off profiles, as off every public list.
+  const isFunded = and(eq(campaigns.funderPubkey, pubkey), isNotNull(campaigns.fundedAt), isNull(campaigns.unlistedAt));
+  const fundedRows = await conn
+    .select({
+      id: campaigns.id,
+      title: campaigns.title,
+      slug: campaigns.slug,
+      budget: campaigns.budget,
+      fundedAt: campaigns.fundedAt,
+      closedAt: campaigns.closedAt,
+      deadlineAt: campaigns.deadlineAt,
+    })
+    .from(campaigns)
+    .where(isFunded)
+    .orderBy(desc(campaigns.fundedAt))
+    .limit(LIST_LIMIT);
+  const [fundedTotal] = await conn.select({ n: sql<number>`count(*)::int` }).from(campaigns).where(isFunded);
+  const counts = await countSubmissionsByCampaign(
+    fundedRows.map((c) => c.id),
+    conn,
+  );
+
   return {
     pubkey,
-    displayName: row.displayName,
-    bio: row.bio,
-    xUrl: row.xUserId ? `https://x.com/i/user/${row.xUserId}` : null,
-    submissions: approved,
+    displayName: row?.displayName ?? null,
+    bio: row?.bio ?? null,
+    xUrl: x ? `https://x.com/i/user/${x.xUserId}` : null,
+    xHandle: newest ? handleOfStatusUrl(newest.workUrl) : null,
+    submissions: approved.map(({ amount, releaseTxHash, releasedAt, ...s }) => ({
+      ...s,
+      payout: amount !== null && releaseTxHash !== null && releasedAt !== null ? { amount, releaseTxHash, releasedAt } : null,
+    })),
     payouts: await contributorPayouts(pubkey, LIST_LIMIT, conn),
+    funded: fundedRows.flatMap(({ id, fundedAt, ...c }) => (fundedAt ? [{ ...c, fundedAt, paid: counts.get(id)?.paid ?? 0 }] : [])),
     approvedCount: approvedTotal?.n ?? 0,
     payoutCount: paid?.n ?? 0,
+    fundedCount: fundedTotal?.n ?? 0,
     paidAmount: paid?.amount ?? "0",
   };
+}
+
+/** What `/u/<pubkey>` shows, or null when the wallet never saved a display name. No contact field is read. */
+export async function publicProfile(pubkey: string, conn: Db = db): Promise<PublicProfile | null> {
+  // A wallet without a name is not read any further.
+  const [named] = await conn.select({ n: profiles.displayName }).from(profiles).where(and(eq(profiles.pubkey, pubkey), isNotNull(profiles.displayName))).limit(1);
+  if (!named) return null;
+  const view = await profileView(pubkey, conn);
+  const { displayName } = view;
+  return displayName ? { ...view, displayName } : null;
 }

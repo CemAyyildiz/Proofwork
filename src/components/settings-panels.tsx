@@ -2,9 +2,10 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { settingsCard } from "@/components/settings-section";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { dangerCard, settingsCard } from "@/components/settings-section";
 import { Button } from "@/components/ui/button";
+import { HashChip } from "@/components/ui/hash-chip";
 import { publicEnv } from "@/config/public-env";
 import { logout } from "@/wallet/kit";
 import { readAccount, type AccountState } from "@/wallet/onboarding";
@@ -25,6 +26,8 @@ const TRUSTLINE_TEXT: Record<AccountState["kind"], string> = {
  */
 export function WalletSection({ address }: { address: string }) {
   const [check, setCheck] = useState<Check>({ status: "checking" });
+  const [fullShown, setFullShown] = useState(false);
+  const fullId = useId();
   const seq = useRef(0);
 
   const recheck = useCallback(async () => {
@@ -44,23 +47,34 @@ export function WalletSection({ address }: { address: string }) {
 
   return (
     <div className={settingsCard}>
-      <dl className="grid gap-4 text-[14px]">
-        <div>
+      <dl className="grid gap-x-8 gap-y-6 text-[14px] md:grid-cols-[minmax(0,1.3fr)_minmax(0,0.7fr)]">
+        <div className="min-w-0">
           <dt className="font-mono text-[11px] font-medium uppercase tracking-[0.16em] text-white/60">Address</dt>
-          <dd className="mt-1.5 font-mono text-[13px] text-white [overflow-wrap:anywhere]">
-            {address}{" "}
-            <a href={publicEnv.explorerAccountUrl(address)} target="_blank" rel="noreferrer" className="whitespace-nowrap font-sans text-[13px] font-semibold text-accent hover:underline">
-              View on explorer ↗
-            </a>
+          <dd className="mt-2 space-y-2">
+            <span className="flex flex-wrap items-center gap-2">
+              <HashChip value={address} head={6} tail={6} href={publicEnv.explorerAccountUrl(address)} className="h-11 md:h-9" />
+              <button
+                type="button"
+                aria-expanded={fullShown}
+                aria-controls={fullId}
+                onClick={() => setFullShown((v) => !v)}
+                className="inline-flex min-h-11 items-center rounded-full px-3 text-[13px] font-semibold text-white/60 hover:bg-white/[0.05] hover:text-white"
+              >
+                {fullShown ? "Hide full address" : "Show full address"}
+              </button>
+            </span>
+            <code id={fullId} hidden={!fullShown} className="block rounded-[14px] bg-white/[0.04] px-3.5 py-2.5 font-mono text-[12.5px] text-white/85 [overflow-wrap:anywhere]">
+              {address}
+            </code>
           </dd>
         </div>
         <div>
           <dt className="font-mono text-[11px] font-medium uppercase tracking-[0.16em] text-white/60">Network</dt>
-          <dd className="mt-1.5 text-white/80">{publicEnv.networkName}</dd>
+          <dd className="mt-2 text-white/80">{publicEnv.networkName}</dd>
         </div>
-        <div>
+        <div className="md:col-span-2">
           <dt className="font-mono text-[11px] font-medium uppercase tracking-[0.16em] text-white/60">USDC trustline</dt>
-          <dd className="mt-1.5 text-white/80" aria-live="polite">
+          <dd className="mt-2 text-white/80" aria-live="polite">
             {check.status === "checking" ? (
               "Reading the wallet on Stellar…"
             ) : check.status === "unreachable" ? (
@@ -135,9 +149,12 @@ async function failure(res: Response): Promise<string> {
   return json?.message ?? `request failed (${res.status})`;
 }
 
+type DataAction = "download" | "erase";
+
 /**
- * Download the wallet's data as JSON, and erase the profile fields after an
- * inline second confirm. What is stored is on `/data`.
+ * Download the wallet's data as JSON, and, in a red-bordered danger zone after
+ * it, erase the profile fields after an inline second confirm. One action runs
+ * at a time. What is stored is on `/data`.
  */
 export function DataSection({
   erased,
@@ -145,9 +162,9 @@ export function DataSection({
   /** The page was loaded right after an erase (`?erased=1`). */
   erased: boolean;
 }) {
-  const [busy, setBusy] = useState<"download" | "erase" | null>(null);
+  const [busy, setBusy] = useState<DataAction | null>(null);
   const [confirming, setConfirming] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ on: DataAction; text: string } | null>(null);
 
   async function download() {
     setBusy("download");
@@ -155,7 +172,7 @@ export function DataSection({
     try {
       const res = await fetch("/api/me/export", { credentials: "same-origin", cache: "no-store" });
       if (!res.ok) {
-        setError(await failure(res));
+        setError({ on: "download", text: await failure(res) });
         return;
       }
       const url = URL.createObjectURL(await res.blob());
@@ -168,7 +185,7 @@ export function DataSection({
       // Revoked well after the click: some browsers cancel a download whose URL is revoked at once.
       setTimeout(() => URL.revokeObjectURL(url), 30_000);
     } catch {
-      setError("The request did not reach Proofwork. Try again.");
+      setError({ on: "download", text: "The request did not reach Proofwork. Try again." });
     } finally {
       setBusy(null);
     }
@@ -180,73 +197,96 @@ export function DataSection({
     try {
       const res = await fetch("/api/profile/erase", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
       if (!res.ok) {
-        setError(await failure(res));
+        setError({ on: "erase", text: await failure(res) });
         setBusy(null);
         return;
       }
       // A full load, not a refresh: the profile form's fields keep what was typed until the page is rebuilt.
       // The buttons stay busy until the new page replaces this one, which says the fields were erased.
       // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- a full load is the point, see above
-      window.location.assign("/profile?erased=1#data");
+      window.location.assign("/profile?tab=settings&erased=1#data");
     } catch {
-      setError("The request did not reach Proofwork. Try again.");
+      setError({ on: "erase", text: "The request did not reach Proofwork. Try again." });
       setBusy(null);
     }
   }
 
+  const alert = (on: DataAction) =>
+    error?.on === on ? (
+      <p role="alert" className="text-[13px] font-medium text-fail">
+        {error.text}
+      </p>
+    ) : null;
 
   return (
-    <div className={settingsCard}>
-      <p className="text-[14px] text-white/75">
-        Download everything Proofwork stores about this wallet as a JSON file: profile, X connection history, submissions with their decisions and
-        payouts, funder requests and roles.
-      </p>
-      <Button variant="secondary" size="sm" busy={busy === "download"} busyLabel="Preparing…" disabled={busy !== null} onClick={() => void download()}>
-        Download your data
-      </Button>
-      <hr className="border-white/[0.07]" />
-      <p className="text-[14px] text-white/75">
-        Erasing clears your name, bio, Telegram, city and country, and takes down your public page. Submissions, review decisions and payouts stay:
-        they are records other people rely on, and decisions and payouts are on Stellar.
-      </p>
-      <div className="flex flex-wrap items-center gap-3">
-        {confirming ? (
-          <>
-            <Button variant="danger" size="sm" busy={busy === "erase"} busyLabel="Erasing…" disabled={busy !== null} onClick={() => void erase()}>
-              Erase profile fields
-            </Button>
-            <Button variant="secondary" size="sm" disabled={busy !== null} onClick={() => setConfirming(false)}>
-              Keep them
-            </Button>
-          </>
-        ) : (
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={busy !== null}
-            onClick={() => {
-              setError(null);
-              setConfirming(true);
-            }}
-          >
-            Erase profile
+    <>
+      <div className={settingsCard}>
+        <p className="max-w-[68ch] text-[14px] text-white/75">
+          Download everything Proofwork stores about this wallet as a JSON file: profile, X connection history, submissions with their decisions and
+          payouts, funder requests and roles.
+        </p>
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+          <Button variant="secondary" size="sm" busy={busy === "download"} busyLabel="Preparing…" disabled={busy !== null} onClick={() => void download()}>
+            Download your data
           </Button>
-        )}
+          <Link href="/data" className="inline-flex min-h-11 items-center rounded-sm text-[13px] font-semibold text-accent underline-offset-4 hover:underline">
+            What Proofwork stores, and who sees it →
+          </Link>
+        </div>
+        {alert("download")}
       </div>
-      {error ? (
-        <p role="alert" className="text-[13px] font-medium text-fail">
-          {error}
-        </p>
-      ) : erased && !confirming ? (
-        <p role="status" className="text-[13px] text-white/75">
-          Profile fields erased.
-        </p>
-      ) : null}
-      <p className="text-[13px] text-white/55">
-        <Link href="/data" className="font-semibold text-accent underline-offset-4 hover:underline">
-          What Proofwork stores, and who sees it →
-        </Link>
-      </p>
-    </div>
+
+      <div className={dangerCard}>
+        <h3 className="flex items-center gap-2.5 font-mono text-[11px] font-semibold uppercase tracking-[0.18em] text-fail">
+          <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+            <path d="M12 3l10 18H2z" />
+            <path d="M12 10v5M12 18h.01" />
+          </svg>
+          Danger zone
+        </h3>
+        <div className="grid gap-5 md:grid-cols-[minmax(0,1fr)_auto] md:items-center md:gap-10">
+          <div>
+            <p className="font-display text-[1.35rem] leading-tight text-white" style={{ fontVariationSettings: '"wdth" 90, "wght" 780' }}>
+              Erase your profile
+            </p>
+            <p className="mt-2 max-w-[68ch] text-[14px] text-white/70">
+              Clears your name, bio, Telegram, city and country, and takes down your public page. Submissions, review decisions and payouts stay: they
+              are records other people rely on, and decisions and payouts are on Stellar.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 md:justify-end">
+            {confirming ? (
+              <>
+                <Button variant="danger" size="sm" busy={busy === "erase"} busyLabel="Erasing…" disabled={busy !== null} onClick={() => void erase()}>
+                  Erase profile fields
+                </Button>
+                <Button variant="secondary" size="sm" disabled={busy !== null} onClick={() => setConfirming(false)}>
+                  Keep them
+                </Button>
+              </>
+            ) : (
+              <Button
+                variant="danger"
+                size="sm"
+                disabled={busy !== null}
+                onClick={() => {
+                  setError(null);
+                  setConfirming(true);
+                }}
+              >
+                Erase profile
+              </Button>
+            )}
+          </div>
+        </div>
+        {error?.on === "erase" ? (
+          alert("erase")
+        ) : erased && !confirming ? (
+          <p role="status" className="text-[13px] text-white/75">
+            Profile fields erased.
+          </p>
+        ) : null}
+      </div>
+    </>
   );
 }

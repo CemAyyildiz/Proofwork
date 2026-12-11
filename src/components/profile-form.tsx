@@ -108,73 +108,76 @@ export function ProfileForm({
   }
 
   return (
-    <form onSubmit={onSubmit} className="max-w-[720px] space-y-6 rounded-[30px] border border-white/[0.07] bg-[#0d0d0d] p-5 sm:p-8">
-      <fieldset className="space-y-5">
-        <legend className={legend} style={{ fontVariationSettings: '"wdth" 88, "wght" 800' }}>
-          Public
-        </legend>
-        <label className="block">
-          <span className={labelText}>Display name</span>
-          <input
-            name="displayName"
-            required
-            maxLength={PROFILE_LIMITS.displayName}
-            defaultValue={initial.displayName}
-            autoComplete="nickname"
-            placeholder="How contributors and funders see you"
-            className={field}
-          />
-        </label>
-        <label className="block">
-          <span className={labelText}>Bio</span>
-          <textarea
-            name="bio"
-            maxLength={PROFILE_LIMITS.bio}
-            rows={3}
-            defaultValue={initial.bio}
-            placeholder="One or two lines about what you build or write"
-            className={cx(field, "leading-relaxed")}
-          />
-        </label>
-      </fieldset>
-
-      <hr className="border-white/[0.07]" />
-
-      <fieldset className="space-y-5">
-        <legend className={legend} style={{ fontVariationSettings: '"wdth" 88, "wght" 800' }}>
-          Private
-        </legend>
-        <p className="-mt-3 text-[13.5px] text-white/55">Only you and the Proofwork operator see your Telegram, city and country. They never appear on your public page.</p>
-        <label className="block">
-          <span className={labelText}>Telegram</span>
-          <input
-            name="telegram"
-            defaultValue={initial.telegram}
-            autoComplete="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            placeholder="@username"
-            className={field}
-          />
-        </label>
-        <div className="grid gap-4 sm:grid-cols-2">
+    <form onSubmit={onSubmit} className="space-y-6 rounded-[28px] border border-white/[0.07] bg-[#0d0d0d] p-5 sm:p-8">
+      {/* Public and private side by side once there is room for both; stacked, with a rule between them, below that. */}
+      <div className="grid gap-6 xl:grid-cols-2 xl:gap-0">
+        <fieldset className="min-w-0 space-y-5 xl:pr-10">
+          <legend className={legend} style={{ fontVariationSettings: '"wdth" 88, "wght" 800' }}>
+            Public
+          </legend>
           <label className="block">
-            <span className={labelText}>City</span>
-            <input name="city" maxLength={PROFILE_LIMITS.city} defaultValue={initial.city} autoComplete="address-level2" className={field} />
+            <span className={labelText}>Display name</span>
+            <input
+              name="displayName"
+              required
+              maxLength={PROFILE_LIMITS.displayName}
+              defaultValue={initial.displayName}
+              autoComplete="nickname"
+              placeholder="How contributors and funders see you"
+              className={field}
+            />
           </label>
           <label className="block">
-            <span className={labelText}>Country</span>
-            <select name="country" defaultValue={initial.country} className={cx(field, "h-[54px] py-0")}>
-              <option value="">Not set</option>
-              {countries.map((c) => (
-                <option key={c.code} value={c.code}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
+            <span className={labelText}>Bio</span>
+            <textarea
+              name="bio"
+              maxLength={PROFILE_LIMITS.bio}
+              rows={3}
+              defaultValue={initial.bio}
+              placeholder="One or two lines about what you build or write"
+              className={cx(field, "leading-relaxed")}
+            />
           </label>
-        </div>
-      </fieldset>
+        </fieldset>
+
+        <hr className="border-white/[0.07] xl:hidden" />
+
+        <fieldset className="min-w-0 space-y-5 xl:border-l xl:border-white/[0.07] xl:pl-10">
+          <legend className={legend} style={{ fontVariationSettings: '"wdth" 88, "wght" 800' }}>
+            Private
+          </legend>
+          <p className="-mt-3 text-[13.5px] text-white/55">Only you and the Proofwork operator see your Telegram, city and country. They never appear on your public page.</p>
+          <label className="block">
+            <span className={labelText}>Telegram</span>
+            <input
+              name="telegram"
+              defaultValue={initial.telegram}
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder="@username"
+              className={field}
+            />
+          </label>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className="block">
+              <span className={labelText}>City</span>
+              <input name="city" maxLength={PROFILE_LIMITS.city} defaultValue={initial.city} autoComplete="address-level2" className={field} />
+            </label>
+            <label className="block">
+              <span className={labelText}>Country</span>
+              <select name="country" defaultValue={initial.country} className={cx(field, "h-[54px] py-0")}>
+                <option value="">Not set</option>
+                {countries.map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </fieldset>
+      </div>
 
       {error ? (
         <p role="alert" className="text-[13px] font-medium text-fail">

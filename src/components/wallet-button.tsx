@@ -4,7 +4,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { publicEnv } from "@/config/public-env";
-import { promptTarget } from "@/domain/profile";
+import { profileTabPath, promptTarget } from "@/domain/profile";
+import { Avatar } from "@/components/profile/avatar";
 import { shortKey } from "@/lib/format";
 import { login, logout, WalletCancelled } from "@/wallet/kit";
 import { Button } from "@/components/ui/button";
@@ -130,7 +131,7 @@ export function WalletButton({
             onClick={() => setOpen((o) => !o)}
             className="flex h-11 items-center gap-2.5 rounded-full border border-white/10 bg-white/[0.06] pl-[5px] pr-3.5 font-mono text-[12.5px] font-medium text-text transition-colors duration-200 hover:bg-white/[0.12] disabled:opacity-50 md:h-[38px]"
           >
-            <span aria-hidden="true" className="avatar-gradient h-7 w-7 rounded-full" />
+            <Avatar pubkey={pubkey} className="size-7 rounded-full" />
             <span aria-hidden="true">{busy ? "Disconnecting…" : shortKey(pubkey)}</span>
           </button>
           {open ? (
@@ -145,47 +146,19 @@ export function WalletButton({
                 menuPlacement === "up" ? "bottom-full left-0 mb-2" : "right-0 top-full mt-2",
               )}
             >
-              <button type="button" role="menuitem" tabIndex={-1} className={itemClass} onClick={() => onCopy(pubkey)}>
-                Copy address
-                <span className="font-mono text-[11px] text-muted" aria-live="polite">
-                  {copied === "copied" ? "Copied" : copied === "failed" ? "Copy failed" : ""}
-                </span>
-              </button>
-              <Link role="menuitem" tabIndex={-1} href="/me/submissions" className={itemClass} onClick={() => setOpen(false)}>
-                My submissions
-              </Link>
-              <Link role="menuitem" tabIndex={-1} href="/profile" className={itemClass} onClick={() => setOpen(false)}>
-                Settings
-              </Link>
-              <a
-                role="menuitem"
-                tabIndex={-1}
-                href={publicEnv.explorerAccountUrl(pubkey)}
-                target="_blank"
-                rel="noreferrer"
-                className={itemClass}
-                onClick={() => setOpen(false)}
-              >
-                View on explorer
-                <span aria-hidden="true" className="text-muted">
-                  ↗
-                </span>
-              </a>
-              <button
-                type="button"
-                role="menuitem"
-                tabIndex={-1}
-                className={cx(itemClass, "text-fail hover:text-fail focus-visible:text-fail")}
-                onClick={() => {
+              <WalletMenuItems
+                pubkey={pubkey}
+                copied={copied}
+                onCopy={() => void onCopy(pubkey)}
+                onNavigate={() => setOpen(false)}
+                onDisconnect={() => {
                   close();
                   void run(async () => {
                     await logout();
                     return null;
                   });
                 }}
-              >
-                Disconnect
-              </button>
+              />
             </div>
           ) : null}
         </>
@@ -195,5 +168,55 @@ export function WalletButton({
         </Button>
       )}
     </div>
+  );
+}
+
+/**
+ * The wallet menu's items, in order: the wallet's own pages first (Profile,
+ * My submissions, Settings), then what acts on the address (copy, explorer),
+ * then Disconnect.
+ */
+export function WalletMenuItems({
+  pubkey,
+  copied,
+  onCopy,
+  onNavigate,
+  onDisconnect,
+}: {
+  pubkey: string;
+  copied: "idle" | "copied" | "failed";
+  onCopy: () => void;
+  onNavigate: () => void;
+  onDisconnect: () => void;
+}) {
+  return (
+    <>
+      <Link role="menuitem" tabIndex={-1} href={profileTabPath("overview")} className={cx(itemClass, "font-semibold text-text")} onClick={onNavigate}>
+        Profile
+        <Avatar pubkey={pubkey} className="size-5 rounded-[6px]" />
+      </Link>
+      <Link role="menuitem" tabIndex={-1} href={profileTabPath("submissions")} className={itemClass} onClick={onNavigate}>
+        My submissions
+      </Link>
+      <Link role="menuitem" tabIndex={-1} href={profileTabPath("settings")} className={itemClass} onClick={onNavigate}>
+        Settings
+      </Link>
+      <span role="separator" className="mx-3 my-1 block h-px bg-white/[0.08]" />
+      <button type="button" role="menuitem" tabIndex={-1} className={itemClass} onClick={onCopy}>
+        Copy address
+        <span className="font-mono text-[11px] text-muted" aria-live="polite">
+          {copied === "copied" ? "Copied" : copied === "failed" ? "Copy failed" : ""}
+        </span>
+      </button>
+      <a role="menuitem" tabIndex={-1} href={publicEnv.explorerAccountUrl(pubkey)} target="_blank" rel="noreferrer" className={itemClass} onClick={onNavigate}>
+        View on explorer
+        <span aria-hidden="true" className="text-muted">
+          ↗
+        </span>
+      </a>
+      <button type="button" role="menuitem" tabIndex={-1} className={cx(itemClass, "text-fail hover:text-fail focus-visible:text-fail")} onClick={onDisconnect}>
+        Disconnect
+      </button>
+    </>
   );
 }

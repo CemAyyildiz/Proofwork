@@ -48,6 +48,9 @@ vi.mock("next/navigation", () => ({
   notFound: () => {
     throw new Error("NEXT_NOT_FOUND");
   },
+  redirect: (to: string) => {
+    throw new Error(`NEXT_REDIRECT ${to}`);
+  },
 }));
 
 beforeAll(() => {
@@ -257,8 +260,12 @@ describe("mySubmissions", () => {
   });
 });
 
-describe("/me/submissions", () => {
-  const render = async () => renderToStaticMarkup((await MySubmissionsPage()) as ReactElement);
+describe("/profile?tab=submissions", () => {
+  const render = async () => renderToStaticMarkup((await ProfilePage({ searchParams: Promise.resolve({ tab: "submissions" }) })) as ReactElement);
+
+  it("is where the old /me/submissions address now leads", () => {
+    expect(() => MySubmissionsPage()).toThrow("NEXT_REDIRECT /profile?tab=submissions");
+  });
 
   it("asks a visitor without a session to connect", async () => {
     expect(text(await render())).toContain("Connect your Stellar wallet to continue.");
@@ -288,8 +295,8 @@ describe("/me/submissions", () => {
   });
 });
 
-describe("/me/submissions edited flag", () => {
-  const render = async () => renderToStaticMarkup((await MySubmissionsPage()) as ReactElement);
+describe("/profile?tab=submissions edited flag", () => {
+  const render = async () => renderToStaticMarkup((await ProfilePage({ searchParams: Promise.resolve({ tab: "submissions" }) })) as ReactElement);
 
   it("notes a post edited after submission with a link to its newest version; an unedited or removed one has none", async () => {
     const c1 = await addCampaign(1);
@@ -436,6 +443,11 @@ describe("profile erase", () => {
     expect(await render()).toContain("Ada");
     as(A);
     expect((await postErase()).status).toBe(200);
+    // Its owner still finds the page, as a prompt to choose a name again; nobody else does.
+    expect(await render()).toContain("not live yet");
+    world.jar = new Map();
+    await expect(render()).rejects.toThrow("NEXT_NOT_FOUND");
+    as(B);
     await expect(render()).rejects.toThrow("NEXT_NOT_FOUND");
   });
 
@@ -456,7 +468,7 @@ describe("/profile settings", () => {
   it("names every section with a heading and anchor, and the X and data actions are named buttons", async () => {
     await conn.insert(xAccounts).values({ pubkey: A, xUserId: "x1" });
     as(A);
-    const html = renderToStaticMarkup((await ProfilePage({ searchParams: Promise.resolve({}) })) as ReactElement);
+    const html = renderToStaticMarkup((await ProfilePage({ searchParams: Promise.resolve({ tab: "settings" }) })) as ReactElement);
     for (const [id, title] of [
       ["profile", "Who is behind this wallet?"],
       ["x", "X account"],

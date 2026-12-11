@@ -1,0 +1,177 @@
+import Link from "next/link";
+import type { ReactNode } from "react";
+import { amount, netOfFee } from "@/components/site/amount";
+import { Stamp } from "@/components/site/stamp";
+import { cx } from "@/components/ui/cx";
+import { HashChip } from "@/components/ui/hash-chip";
+import { ax, Label } from "@/components/workspace/kit";
+import { publicEnv } from "@/config/public-env";
+import { formatDateShort, formatDay, formatUsdc, truncateMiddle } from "@/lib/format";
+import type { RecentPayout } from "@/services/public-directory";
+import type { ApprovedSubmission, FundedCampaign } from "@/services/profile";
+
+/*
+ * The activity under the identity card, shared by the profile hub and the
+ * public page so both read as one site: approved posts as receipts, the
+ * payout ledger in yellow, funded campaigns on paper.
+ */
+
+/** A section of the profile: a display-face title, an optional count and link on its right, then its body. */
+export function ProfileSection({ id, title, count, action, children, className }: { id: string; title: string; count?: number; action?: ReactNode; children: ReactNode; className?: string }) {
+  return (
+    <section aria-labelledby={`${id}-title`} className={cx("min-w-0", className)}>
+      <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-2">
+        <h2 id={`${id}-title`} className="font-display text-[clamp(1.9rem,3.2vw,2.6rem)] leading-[0.95]" style={{ fontVariationSettings: ax(84, 860) }}>
+          {title}
+          {count !== undefined && count > 0 ? <span className="ml-2 align-top font-mono text-[12px] font-medium tracking-normal text-white/45">{count}</span> : null}
+        </h2>
+        {action}
+      </div>
+      <div className="mt-5">{children}</div>
+    </section>
+  );
+}
+
+/**
+ * One approved post as a receipt: the PASS stamp, the campaign, when it was
+ * submitted and a link to the post; under the tear line, what reached the
+ * wallet with its transaction, or that the payout is still to come.
+ */
+export function ReceiptCard({ item, index = 0 }: { item: ApprovedSubmission; index?: number }) {
+  const paid = item.payout;
+  return (
+    <li className="relative flex min-w-0 flex-col overflow-hidden rounded-[24px] border border-white/[0.07] bg-[#0e0e0e]">
+      <div className="flex-1 p-5 sm:p-6">
+        <div className="flex items-start justify-between gap-3">
+          <Label className="pt-1">
+            Approved ·{" "}
+            <time dateTime={item.submittedAt.toISOString()} title={formatDateShort(item.submittedAt)}>
+              {formatDay(item.submittedAt)}
+            </time>
+          </Label>
+          <Stamp outcome="PASS" size="sm" delay={250 + index * 90} className="-mr-1 shrink-0" />
+        </div>
+        <Link href={`/c/${item.campaignSlug}`} className="mt-3 block rounded-sm font-display text-[1.45rem] leading-[1.02] [overflow-wrap:anywhere] hover:underline" style={{ fontVariationSettings: ax(88, 780) }}>
+          {item.campaignTitle}
+        </Link>
+        <a href={item.workUrl} target="_blank" rel="noreferrer" className="mt-2 inline-flex min-h-11 items-center gap-1.5 rounded-sm text-[13.5px] font-semibold text-white/70 hover:text-white">
+          View the post <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+      <div className="relative border-t border-dashed border-white/15 px-5 py-4 sm:px-6">
+        <span aria-hidden="true" className="absolute -left-2.5 -top-2.5 size-5 rounded-full bg-canvas" />
+        <span aria-hidden="true" className="absolute -right-2.5 -top-2.5 size-5 rounded-full bg-canvas" />
+        {paid ? (
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+            <p className="flex items-baseline gap-2">
+              <span className="font-display text-[1.9rem] leading-none text-accent" style={{ fontVariationSettings: ax(70, 900) }}>
+                +{amount(netOfFee(paid.amount))}
+              </span>
+              <span className="whitespace-nowrap text-[12.5px] text-white/55">
+                USDC ·{" "}
+                <time dateTime={paid.releasedAt.toISOString()} title={formatDateShort(paid.releasedAt)}>
+                  {formatDay(paid.releasedAt)}
+                </time>
+              </span>
+            </p>
+            <HashChip value={paid.releaseTxHash} href={publicEnv.explorerTxUrl(paid.releaseTxHash)} />
+          </div>
+        ) : (
+          <p className="flex min-h-8 items-center gap-2 text-[13px] text-white/55">
+            <span aria-hidden="true" className="size-1.5 rounded-full bg-white/40" />
+            Payout not released yet
+          </p>
+        )}
+      </div>
+    </li>
+  );
+}
+
+export function ReceiptGrid({ items, label }: { items: ApprovedSubmission[]; label: string }) {
+  return (
+    <ul aria-label={label} className="grid grid-cols-1 gap-4 sm:grid-cols-2 2xl:grid-cols-3">
+      {items.map((s, i) => (
+        <ReceiptCard key={s.workUrl} item={s} index={i} />
+      ))}
+    </ul>
+  );
+}
+
+/** Released payouts as the landing's ledger: yellow, each amount with its transaction. */
+export function PayoutLedger({ payouts }: { payouts: RecentPayout[] }) {
+  return (
+    <ul data-surface="yellow" className="overflow-hidden rounded-[24px] bg-accent px-5 text-black sm:px-6">
+      {payouts.map((p) => (
+        <li key={p.releaseTxHash} className="border-b border-black/15 last:border-b-0">
+          <a href={publicEnv.explorerTxUrl(p.releaseTxHash)} target="_blank" rel="noreferrer" className="group flex min-h-16 items-center gap-4 py-3">
+            <span className="min-w-14 shrink-0 font-display text-[1.75rem] leading-none" style={{ fontVariationSettings: ax(72, 900) }}>
+              +{amount(netOfFee(p.amount))}
+            </span>
+            <span className="min-w-0 flex-1 leading-tight">
+              <span className="block truncate text-[14px] font-semibold">{p.campaignTitle}</span>
+              <span className="mt-0.5 block font-mono text-[11.5px] text-black/65">
+                <span className="underline decoration-black/25 underline-offset-4 group-hover:decoration-black">{truncateMiddle(p.releaseTxHash, 6, 6)}</span> ·{" "}
+                <time dateTime={p.releasedAt.toISOString()}>{formatDay(p.releasedAt)}</time>
+              </span>
+            </span>
+            <span aria-hidden="true" className="text-[15px]">
+              ↗
+            </span>
+          </a>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** A campaign the wallet funded, on paper: what it put in escrow, when, and what has been paid from it. */
+export function FundedCard({ c, now }: { c: FundedCampaign; now: Date }) {
+  const state = c.closedAt ? "Closed" : c.deadlineAt.getTime() <= now.getTime() ? "Deadline passed" : "Open";
+  return (
+    <li data-surface="paper" className="relative min-w-0 rounded-[24px] bg-paper p-5 text-paper-ink sm:p-6">
+      <div className="flex items-center justify-between gap-3">
+        <p className="font-mono text-[11px] font-medium uppercase tracking-[0.18em] text-black/55">
+          Funded ·{" "}
+          <time dateTime={c.fundedAt.toISOString()} title={formatDateShort(c.fundedAt)}>
+            {formatDay(c.fundedAt)}
+          </time>
+        </p>
+        <span className={cx("inline-flex h-6 items-center gap-1.5 rounded-full px-2.5 font-mono text-[10.5px] font-semibold uppercase tracking-[0.12em]", state === "Open" ? "bg-black text-accent" : "bg-black/[0.07] text-black/60")}>
+          <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
+          {state}
+        </span>
+      </div>
+      <Link href={`/c/${c.slug}`} className="mt-3 block rounded-sm font-display text-[1.45rem] leading-[1.02] [overflow-wrap:anywhere] hover:underline" style={{ fontVariationSettings: ax(88, 800) }}>
+        {c.title}
+      </Link>
+      <p className="mt-4 flex flex-wrap items-baseline gap-x-4 gap-y-1 border-t border-black/15 pt-3 text-[13px] text-black/65">
+        <span>
+          <span className="font-semibold text-black">{formatUsdc(c.budget)}</span> in escrow
+        </span>
+        <span>{c.paid === 0 ? "No payouts yet" : `${c.paid} ${c.paid === 1 ? "payout" : "payouts"} released`}</span>
+      </p>
+    </li>
+  );
+}
+
+export function FundedGrid({ items, now, className }: { items: FundedCampaign[]; now: Date; className?: string }) {
+  return (
+    <ul aria-label="Campaigns funded" className={cx("grid grid-cols-1 gap-4", className)}>
+      {items.map((c) => (
+        <FundedCard key={c.slug} c={c} now={now} />
+      ))}
+    </ul>
+  );
+}
+
+/** The one line a profile with nothing to show yet gets, and where to start. */
+export function EmptyActivity({ text, cta = { href: "/explore", label: "Browse open bounties" } }: { text: string; cta?: { href: string; label: string } }) {
+  return (
+    <div className="flex flex-col items-start gap-4 rounded-[28px] border border-dashed border-white/15 px-6 py-8 sm:flex-row sm:items-center sm:justify-between sm:px-9">
+      <p className="max-w-[52ch] text-[16px] leading-relaxed text-white/70">{text}</p>
+      <Link href={cta.href} className="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-full bg-accent px-5 text-[14px] font-semibold text-accent-ink transition-transform duration-150 ease-expo hover:scale-[1.03]">
+        {cta.label} <span aria-hidden="true">→</span>
+      </Link>
+    </div>
+  );
+}

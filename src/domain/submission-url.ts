@@ -31,6 +31,16 @@ export function canonicalizeSubmissionUrl(input: string): { url: string; handle:
   return { url: `https://x.com/${handle}/status/${statusId}`, handle, statusId };
 }
 
+/**
+ * The handle in a status link (`x.com/<handle>/status/<id>`), or null when
+ * the link is not one or names no handle (`x.com/i/status/<id>`). Read from a
+ * link already stored, never looked up on X.
+ */
+export function handleOfStatusUrl(url: string): string | null {
+  const handle = STATUS_URL.exec(url.trim())?.[1];
+  return handle && handle.toLowerCase() !== "i" ? handle : null;
+}
+
 /** Where X shows a post by its ID alone: the link to a newer version of a submitted post, whose handle is not stored. */
 export function postVersionUrl(postId: string): string {
   return `https://x.com/i/status/${postId}`;

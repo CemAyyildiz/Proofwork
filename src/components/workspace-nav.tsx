@@ -29,6 +29,19 @@ const iconProps = {
 
 const under = (base: string) => (p: string) => p === base || p.startsWith(`${base}/`);
 
+/** The signed-in wallet's own hub: its card, submissions and settings. */
+const PROFILE: NavItem = {
+  href: "/profile",
+  label: "Profile",
+  match: (p) => under("/profile")(p) || under("/me")(p),
+  icon: (
+    <svg {...iconProps}>
+      <circle cx="12" cy="8" r="4" />
+      <path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6" />
+    </svg>
+  ),
+};
+
 const CAMPAIGNS: NavItem = {
   href: "/campaigns",
   label: "Campaigns",
@@ -122,10 +135,15 @@ export interface WorkspaceNavProps {
 
 type ItemProps = Pick<WorkspaceNavProps, "campaigns" | "reviewer" | "admin" | "metrics" | "showPublic">;
 
-/** The items a wallet sees, in the sidebar's two groups. */
+/**
+ * The items a wallet sees, in the sidebar's two groups. Profile leads the
+ * Workspace group for any signed-in wallet (`campaigns` is non-null exactly
+ * when one is signed in).
+ */
 function navGroups({ campaigns, reviewer, admin, metrics = false, showPublic = true }: ItemProps): { workspace: NavItem[]; pub: NavItem[] } {
   const campaignsItem = campaigns === "manage" ? CAMPAIGNS : campaigns === "request" ? { ...CAMPAIGNS, label: "Run a campaign" } : null;
-  const workspace = [campaignsItem, reviewer ? REVIEW : null, admin ? ADMIN : null, admin && metrics ? METRICS : null].filter((i): i is NavItem => i !== null);
+  const profile = campaigns !== null ? PROFILE : null;
+  const workspace = [profile, campaignsItem, reviewer ? REVIEW : null, admin ? ADMIN : null, admin && metrics ? METRICS : null].filter((i): i is NavItem => i !== null);
   return { workspace, pub: showPublic ? [EXPLORE, HOME] : [EXPLORE] };
 }
 
@@ -134,7 +152,8 @@ export function WorkspaceNav({ variant, ...props }: WorkspaceNavProps) {
   const { workspace, pub } = navGroups(props);
 
   if (variant === "top") {
-    const items = [...workspace, ...pub];
+    // The public pill stays one row: Profile is the first item of the wallet menu beside it.
+    const items = [...workspace.filter((i) => i !== PROFILE), ...pub];
     if (items.length === 0) return null;
     return (
       <nav aria-label="Main" className="flex min-w-0 items-center gap-1 overflow-x-auto">

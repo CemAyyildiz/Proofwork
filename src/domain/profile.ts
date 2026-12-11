@@ -55,6 +55,27 @@ export function profilePath(pubkey: string): string {
   return `/u/${pubkey}`;
 }
 
+/** The profile hub's tabs, in order. */
+export const PROFILE_TABS = ["overview", "submissions", "settings"] as const;
+export type ProfileTab = (typeof PROFILE_TABS)[number];
+
+/** A tab's own URL. Overview is the bare `/profile`. */
+export function profileTabPath(tab: ProfileTab): string {
+  return tab === "overview" ? "/profile" : `/profile?tab=${tab}`;
+}
+
+/**
+ * Which tab `/profile` opens on. An explicit, known `tab` wins. Without one,
+ * a visit that carries a settings outcome (the first-sign-in prompt's `next`,
+ * the X connect result, the erase confirmation) opens Settings, where that
+ * outcome is shown; anything else opens Overview.
+ */
+export function profileTabOf(params: { tab?: unknown; next?: unknown; x?: unknown; erased?: unknown }): ProfileTab {
+  const tab = PROFILE_TABS.find((t) => t === params.tab);
+  if (tab) return tab;
+  return params.next !== undefined || params.x !== undefined || params.erased !== undefined ? "settings" : "overview";
+}
+
 /** The prompt, sent from wherever the visitor signed in. */
 export function promptPath(current: string): string {
   return `/profile?next=${encodeURIComponent(current)}`;

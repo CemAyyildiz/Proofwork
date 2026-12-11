@@ -37,6 +37,11 @@ export function formatDateShort(d: Date): string {
   return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()] ?? ""} · ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
 }
 
+/** The UTC day alone, e.g. "2 Oct", for tight rows where `formatDateShort` would wrap; the full time goes in a `title`. */
+export function formatDay(d: Date): string {
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()] ?? ""}`;
+}
+
 /**
  * Escrow budget meter for the contributor page: the share of the budget still
  * held, clamped to 0–100. Null when the balance could not be read or there is
