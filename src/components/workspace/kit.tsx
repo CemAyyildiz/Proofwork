@@ -56,15 +56,16 @@ export function Display({
 
 /**
  * A headline whose words rise from their line, staggered, once on load. The
- * clipping box reaches 0.2em above the line (padding, cancelled by a negative
- * margin) so a dotted capital such as "İ" keeps its dot.
+ * clipping box reaches 0.2em above the line so a dotted capital such as "İ"
+ * keeps its dot, and 0.24em below it so a descender (the "y" of "My") keeps
+ * its tail; negative margins cancel both, so the line sits where it would.
  */
 export function RiseWords({ text, delay = 60 }: { text: string; delay?: number }) {
   const words = text.split(/\s+/).filter(Boolean);
   return (
     <>
       {words.map((w, i) => (
-        <span key={i} className="-mt-[0.2em] mr-[0.22em] inline-block overflow-y-clip pb-[0.08em] pt-[0.2em] align-top last:mr-0">
+        <span key={i} className="-mb-[0.24em] -mt-[0.2em] mr-[0.22em] inline-block overflow-y-clip pb-[0.24em] pt-[0.2em] align-top last:mr-0">
           <span className="inline-block animate-rise" style={{ animationDelay: `${delay + i * 45}ms` }}>
             {w}
           </span>
