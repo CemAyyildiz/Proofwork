@@ -6,6 +6,7 @@
 ![Network](https://img.shields.io/badge/network-Stellar%20mainnet%20%2B%20testnet-1f2937)
 ![Escrow](https://img.shields.io/badge/escrow-Trustless%20Work%20v1-1f2937)
 ![Program](https://img.shields.io/badge/Stellar%20Instawards-T%C3%BCrkiye%20chapter-1f2937)
+[![License](https://img.shields.io/badge/license-MIT-1f2937)](LICENSE)
 
 A project funds a campaign budget into a [Trustless Work](https://trustlesswork.com) escrow. Contributors complete a task on X and submit the link to their post. A human reviewer checks every submission against a written six-signal rubric, and each decision is written to the Stellar ledger with a reason code and a hash of the full record. Approved contributors are paid in USDC straight from the escrow, and what is left goes back to the funder when the campaign closes.
 
@@ -28,6 +29,7 @@ Proofwork never holds the funds and has no authority to release them.
 - [Getting started](#getting-started)
 - [Deployment](#deployment)
 - [Project layout](#project-layout)
+- [License](#license)
 
 ---
 
@@ -96,7 +98,7 @@ With `SEALED_DUAL_REVIEW_ENABLED=true`, a campaign funder or operator can assign
                                    │                                   │
                         Soroban escrow contract              decision ledger account
                         (USDC, multi-release)               (manage_data + memo_hash)
-                                   └────────── Stellar testnet ────────┘
+                                   └──── Stellar mainnet or testnet ───┘
 ```
 
 **Key design decisions**
@@ -115,7 +117,7 @@ With `SEALED_DUAL_REVIEW_ENABLED=true`, a campaign funder or operator can assign
 | `manage_data` value | `v2\|<PASS or FAIL>\|<reason code>\|<first 16 hex of the record hash>`; decisions scored under rubric v1 start with `v1` |
 | `memo_hash` | SHA-256 of the canonical decision JSON |
 
-**Stack:** Next.js (App Router, TypeScript strict) · Postgres + Drizzle · Trustless Work Core API v1 · Stellar Wallets Kit (Varial, formerly Freighter) · `@stellar/stellar-sdk` · X API v2 · Upstash Redis (rate limits) · Vercel + Neon.
+**Stack:** Next.js (App Router, TypeScript strict) · Postgres + Drizzle · Trustless Work Core API v1 · Stellar Wallets Kit (Varial, formerly Freighter) · `@stellar/stellar-sdk` · X API v2 · Upstash Redis (rate limits) · Vercel · Supabase Postgres (mainnet) and Neon Postgres (testnet).
 
 ---
 
@@ -266,7 +268,7 @@ The whole Month 2 path, run once in the app's own pages with three Freighter wal
 | before 11:25 | Contributor | Connects X (`users.read tweet.read`) | "X account connected" ([screenshot](docs/screenshots/live-07-sign-in-with-x.jpg)) |
 | 11:25 | Contributor | Submits a post written by another account | Refused, nothing stored ([screenshot](docs/screenshots/live-08-other-account-refused.jpg)) |
 | 11:25 | Contributor | Submits a post written by the connected account | In review ([screenshot](docs/screenshots/live-09-own-post-accepted.jpg)) |
-| 11:25–11:28 | Operator | Reviews: six signals pass, PASS recorded on-chain | Decision [`dec_rkKU9cVIsC-L1GJKPdmVDw`](https://proofwork.online/verify/dec_rkKU9cVIsC-L1GJKPdmVDw) ([screenshot](docs/screenshots/live-10-review.jpg)) |
+| 11:25–11:28 | Operator | Reviews: six signals pass, PASS recorded on-chain | Decision [`dec_rkKU9cVIsC-L1GJKPdmVDw`](https://testnet.proofwork.online/verify/dec_rkKU9cVIsC-L1GJKPdmVDw) ([screenshot](docs/screenshots/live-10-review.jpg)) |
 | 11:28–11:29 | Team | Approves and releases the payout | Paid, 1 of 1 released ([screenshot](docs/screenshots/live-11-paid.jpg), [on-chain activity](docs/screenshots/live-12-on-chain-activity.jpg)) |
 
 | Transaction | Hash |
@@ -327,11 +329,13 @@ Canonical decision record of step 6. Its SHA-256 is the memo hash of that transa
 
 You need no code, account or wallet.
 
-1. Open [proofwork.online/verify/dec_rkKU9cVIsC-L1GJKPdmVDw](https://proofwork.online/verify/dec_rkKU9cVIsC-L1GJKPdmVDw), the decision from the live run. The page shows the canonical record and hashes it again in your browser. Wait for "Matches the recorded hash" and note the 64-character hash.
+1. Open [testnet.proofwork.online/verify/dec_rkKU9cVIsC-L1GJKPdmVDw](https://testnet.proofwork.online/verify/dec_rkKU9cVIsC-L1GJKPdmVDw), the decision from the Month 2 live run on testnet. The page shows the canonical record and hashes it again in your browser. Wait for "Matches the recorded hash" and note the 64-character hash.
 2. Click **Open transaction**. stellar.expert opens [e2002f4f…](https://stellar.expert/explorer/testnet/tx/e2002f4f0fc9d098023095075a7eeb4d61a3a14548efa9d40b425dd25231281c).
 3. Check that the transaction's **memo** (type hash) equals the hash from step 1. Then check that the **manage data** value is `v1|PASS|R00_PASS|<first 16 characters of that hash>`.
 
 If both match, the decision you saw in the app is the one written to Stellar when it was made, and it has not changed since.
+
+A mainnet decision checks the same way: [proofwork.online/verify/dec_Xs8rHEvtfdicjA14CsA7lg](https://proofwork.online/verify/dec_Xs8rHEvtfdicjA14CsA7lg) is the Builder Day decision, written in tx [867be230…](https://stellar.expert/explorer/public/tx/867be2309098367727b718453881f3f049385cc1afe0a90ad8aa251e17b43140). Its manage data value starts with `v2`.
 
 **Worked example (Week 1 spike).** Tx [1be85aa3…](https://stellar.expert/explorer/testnet/tx/1be85aa3bc199d8643aefe9c17b1f0ed97d8e7c05b863bb94ed541ac3a72d19e) carries memo hash `6a72919fdfbd4426a88b50a293779bede72201987328912e593acbffd721220f`. Explorers that show it in base64 display `anKRn9+9RCaoi1Cik3eb7eciAZhzKJEuWTrL/9chIg8=`, which is the same bytes. Its manage data is `pw:spike001` = `v1|PASS|R00_PASS|6a72919fdfbd4426`. That hash is the SHA-256 of the canonical JSON above.
 
@@ -398,7 +402,7 @@ Website traffic, last 30 days to 2026-10-29 (Vercel Web Analytics): 77 visitors,
 
 ## Getting started
 
-Requirements: Node.js 22, pnpm, Postgres, and a Trustless Work testnet API key.
+Requirements: Node.js 22, pnpm, Postgres, and a Trustless Work testnet API key. These steps set up a testnet build; [Mainnet](#mainnet) lists what a mainnet deployment needs.
 
 ```bash
 pnpm install
@@ -439,11 +443,11 @@ pnpm check                    # typecheck + lint + unit tests
 
 | What | Where |
 |---|---|
-| App | Vercel. `main` deploys to production, and every other branch gets a protected preview |
-| Domain | [proofwork.online](https://proofwork.online) (`www` redirects to the apex) |
-| Database | Neon Postgres, with separate `main` and `preview` branches |
-| Rate limiting | Upstash Redis, one database per environment |
-| Chain | Stellar testnet (Horizon, Soroban RPC), Trustless Work `dev.api.trustlesswork.com`. A mainnet build uses `horizon.stellar.org` and `api.trustlesswork.com` |
+| App | Vercel, one project per network. `main` deploys both to production, and every other branch gets a protected preview |
+| Domain | Mainnet: [proofwork.online](https://proofwork.online) (`www` redirects to the apex). Testnet: [testnet.proofwork.online](https://testnet.proofwork.online) |
+| Database | Mainnet: Supabase Postgres. Testnet: Neon Postgres. The two share nothing |
+| Rate limiting | Upstash Redis, keys prefixed by network (`pw:mainnet`, `pw:testnet`) |
+| Chain | Mainnet: `horizon.stellar.org`, Soroban RPC, Trustless Work `api.trustlesswork.com`. Testnet: testnet Horizon and Soroban RPC, Trustless Work `dev.api.trustlesswork.com` |
 | X | `x.com` (authorize redirect) and `api.x.com` (token, account and post lookup), fixed in code |
 | CI | Typecheck, lint, unit tests, `pnpm audit`, repo hygiene and `next build` on every push and pull request |
 
@@ -451,7 +455,7 @@ pnpm check                    # typecheck + lint + unit tests
 - **X credentials** (`X_CLIENT_ID`, `X_CLIENT_SECRET`, `X_REDIRECT_URI`, `X_BEARER_TOKEN`) are set all together or not at all. Without them the app runs but takes no submissions.
 - **Funder caps.** `FUNDER_MAX_OPEN_CAMPAIGNS` (default 2) and `FUNDER_MAX_OPEN_BUDGET` (default 100 USDC).
 - **Site origins.** Sign-in and every write (POST, PUT, PATCH, DELETE with a JSON body) are accepted only from the network's own site, `https://proofwork.online` or `https://testnet.proofwork.online`, on a Vercel preview from its own deployment and branch URLs, and outside production from `http://localhost`, `127.0.0.1` or `[::1]` on any port; anything else gets 403 "cross-site request refused". Any other address must be listed in `APP_HOSTS` (comma-separated origins, e.g. `https://staging.example.com`).
-- **Migrations** are run by hand, never in the build: preview branch first, then production, before the deploy that needs them. They are written to stay backward compatible, so a Vercel Instant Rollback is always safe. Neon point-in-time restore is the recovery path for the database.
+- **Migrations** are run by hand, never in the build: preview branch first, then production, before the deploy that needs them. They are written to stay backward compatible, so a Vercel Instant Rollback is always safe. Neon point-in-time restore is the recovery path for the testnet database.
 - **On-chain state is never rolled back.** An escrow operation that was in flight is reconciled against the chain the next time it is prepared or submitted.
 
 ### Mainnet
@@ -462,7 +466,7 @@ What a mainnet deployment needs, none of it shared with testnet:
 
 | What | How |
 |---|---|
-| Database | A new, empty Neon database. Testnet campaigns and their contract IDs mean nothing on mainnet |
+| Database | A new, empty Postgres database (the live one is on Supabase). Testnet campaigns and their contract IDs mean nothing on mainnet |
 | Trustless Work key | A mainnet API key, requested from their dApp. A testnet key is refused by `api.trustlesswork.com` |
 | Server keys | `pnpm keys:gen --mainnet` prints the platform admin, platform ops and decision ledger keys and a session secret. Each account needs a few XLM to exist and pay network fees; none of them ever holds USDC |
 | Dispute resolver | Created in a wallet, never in an env file. Only its public key is configured (`DEFAULT_DISPUTE_RESOLVER_PUBKEY`); it signs the remainder return in the app |
@@ -490,5 +494,11 @@ src/app        /campaigns (funder), /c/[slug] (contributor), /review, /verify/[i
 src/wallet     browser wallet layer (Wallets Kit), account reads
 scripts        keys, account prep, spike, escrow close, role grant, results, evidence dump, X lookup check
 tests/unit     unit tests, no network
-docs           screenshots from the live run
+docs           screenshots from the live run, Sub Rosa integration guide and testnet evidence
 ```
+
+---
+
+## License
+
+[MIT](LICENSE).
