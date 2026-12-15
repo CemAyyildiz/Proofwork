@@ -3,7 +3,7 @@
 **Human-verified bounties, settled on Stellar.**
 
 [![Live app](https://img.shields.io/badge/live-proofwork.online-0b7a4b)](https://proofwork.online)
-![Network](https://img.shields.io/badge/network-Stellar%20testnet-1f2937)
+![Network](https://img.shields.io/badge/network-Stellar%20mainnet%20%2B%20testnet-1f2937)
 ![Escrow](https://img.shields.io/badge/escrow-Trustless%20Work%20v1-1f2937)
 ![Program](https://img.shields.io/badge/Stellar%20Instawards-T%C3%BCrkiye%20chapter-1f2937)
 
@@ -33,23 +33,23 @@ Proofwork never holds the funds and has no authority to release them.
 
 ## Status
 
-Built during the Stellar Instawards sprint, Stellar Türkiye chapter. **Testnet only.** Live at **[proofwork.online](https://proofwork.online)**.
+Built during the Stellar Instawards sprint, Stellar Türkiye chapter. Live on **Stellar mainnet** at **[proofwork.online](https://proofwork.online)** since 2026-11-25, with real USDC. The testnet build stays at [testnet.proofwork.online](https://testnet.proofwork.online).
 
 | Month | Scope | Status |
 |---|---|---|
 | 1 · Sep 2026 | Escrow and submission, review layer with on-chain decisions, one campaign run end to end by Proofwork | Delivered |
-| 2 · Oct 1 – Nov 1, 2026 | Campaigns run by other teams: funder access approved in the app, X account verification, multi-account warnings, rubric v2, team interviews, a pilot campaign | Built and live since 2026-10-21; pilot campaign with SubRosa on testnet being scheduled |
-| 3 · Nov 2026 | Campaigns on mainnet, run by Stellar teams | In progress: the app now builds for testnet or mainnet from one setting ([Mainnet](#mainnet)); the live site moves once the Trustless Work mainnet key is issued |
+| 2 · Oct 1 – Nov 1, 2026 | Campaigns run by other teams: funder access approved in the app, X account verification, multi-account warnings, rubric v2, team interviews, a pilot campaign | Built and live since 2026-10-21. SubRosa's integration (sealed dual review) merged on 2026-11-07 and run on testnet |
+| 3 · Nov 7 – Dec 7, 2026 | Mainnet launch, campaigns on mainnet, rubric v3 and pricing | Mainnet live since 2026-11-25, launch campaign run end to end. Stellar Builder Day İzmir campaign run on mainnet (funded by Proofwork). Winners by place, built from the event's feedback ([evidence](#on-chain-evidence)). Open: a campaign funded by another team, rubric v3, pricing |
 
 **Month 2 at a glance**
 
 - **Funder access without the operator.** A team connects a wallet and asks for funder access in the app. The operator approves or rejects the request on `/admin`. Every grant and revocation goes into an append-only access log. Each funder is capped on open campaigns and total budget, and its wallet's USDC trustline and balance are checked before it can fund.
 - **X account verification.** Contributors connect X (OAuth 2.0 with PKCE, read-only scopes). The app accepts only a post written by the contributor's connected account, checked by post ID through the X API. The only thing it stores is the X account ID.
 - **Multi-account warning.** The reviewer sees how many other submissions in the same campaign come from wallets first funded by the same Stellar account. Friendbot and other public faucets don't count.
-- **End-to-end live run** on proofwork.online on 2026-10-29: new wallets, access request through payout, nothing done outside the app's pages ([below](#month-2--live-run-on-proofworkonline-2026-10-29)).
+- **End-to-end live run** on proofwork.online (then on testnet) on 2026-10-29: new wallets, access request through payout, nothing done outside the app's pages ([below](#month-2--live-run-on-proofworkonline-2026-10-29)).
 
 - **Rubric v2.** The six signals and the gate stay. v2 adds guidance where Month 2 changed what the app checks before a reviewer sees a post, and every decision now records the rubric it was scored under ([Review rubric](#review-rubric)).
-- **Team pilot campaign.** Being scheduled with SubRosa: a campaign on testnet run with SubRosa's own wallet, from the access request to the remainder return, reviewed under rubric v2. The full path was first [rehearsed](#month-2--team-path-rehearsal-2026-10-13) with a funder wallet that never had a role.
+- **Team path.** The full path a team takes was [rehearsed](#month-2--team-path-rehearsal-2026-10-13) with a funder wallet that never had a role. SubRosa built its sealed dual review into Proofwork; it was merged on 2026-11-07 and run on testnet ([Experimental: sealed dual review](#experimental-sealed-dual-review)).
 
 ---
 
@@ -204,11 +204,38 @@ Month 1 gave no basis for changing a signal: 2 decisions, both PASS, no FAIL and
 
 ## On-chain evidence
 
-Every hash below opens on [stellar.expert](https://stellar.expert/explorer/testnet) (Stellar testnet).
+Mainnet hashes open on [stellar.expert](https://stellar.expert/explorer/public) (Stellar public network); testnet hashes on [stellar.expert testnet](https://stellar.expert/explorer/testnet). Each section names its network.
 
-### Month 3 · Winners by place, testnet run, 2026-12-08
+### Month 3 · Stellar Builder Day İzmir, mainnet, 2026-11-26 – 2026-12-02
 
-A winner campaign run once through the app's own services against Trustless Work's testnet API: prizes 3 / 2 / 1 USDC, budget 7 USDC, five eligible passes. A place given before the deadline was refused ("winners are picked after the deadline"). After the deadline the funder gave places 1–3 to three of the five; one `update-escrow` appended three milestones of different amounts, each described `<shortId> #<place> <url>`, and the descriptions read back unchanged from chain. Submissions and PASS decisions were written to the run's database directly: the X check and the review screen are unchanged by this feature and covered by the Month 2 run. Escrow [`CDGN2QFL…NIS5PJXYZ`](https://stellar.expert/explorer/testnet/contract/CDGN2QFL4VELMOD2JGJB7HWMYQ5VV4G7XVJG7OZULFJGW3LNIS5PJXYZ).
+The first campaign on mainnet that contributors could enter: share your day at Stellar Builder Day İzmir on X. Run with Overblock and Stellar Türkiye; the budget was funded from Proofwork's funder wallet. Budget 50 USDC, reward 10 USDC, five places. One post was submitted, passed review and was paid; the rest came back to the funder when the campaign closed. Escrow [`CCY4B3Y7…WNZQT4I`](https://stellar.expert/explorer/public/contract/CCY4B3Y7G3ED3FZDVTNBEIKG74NI4STDCSVMFKKM3ZH3ARIIPWNZQT4I).
+
+| Transaction | Hash |
+|---|---|
+| Escrow deployed | [1481eec1…](https://stellar.expert/explorer/public/tx/1481eec1ba876b83224ef4a043d2c6cf925be6091c777bb4b4d988a0cae750e9) |
+| Budget funded (50 USDC) | [3aa75ef8…](https://stellar.expert/explorer/public/tx/3aa75ef895d978a94d4ad0b538cc4c338d586e35c83abf208d9b5d0eddfe6b27) |
+| Decision recorded ([verify](https://proofwork.online/verify/dec_Xs8rHEvtfdicjA14CsA7lg)) | [867be230…](https://stellar.expert/explorer/public/tx/867be2309098367727b718453881f3f049385cc1afe0a90ad8aa251e17b43140) |
+| Payout released (9.97 USDC to the contributor, 0.03 fee) | [289cb08d…](https://stellar.expert/explorer/public/tx/289cb08d65c31e501a01393d12f8c711a37d5bdc110031db3b511bc77812ba72) |
+| Campaign closed by the funder | [f078bc9d…](https://stellar.expert/explorer/public/tx/f078bc9d93cd321e79ff22a00d876143e16db955505a04c1b6766818b79c5e17) |
+| Remainder returned to the funder (39.88 USDC, 0.12 fee) | [6bb466f8…](https://stellar.expert/explorer/public/tx/6bb466f84dffeeeba0ddd4e26fb7138483982c75464e3a12509e6113122d091a) |
+
+50 USDC in = 9.97 to the contributor + 39.88 back to the funder + 0.15 Trustless Work fee (0.3% of each transfer out, the remainder included). This confirms the 0.3% rate on mainnet.
+
+### Month 3 · Mainnet launch campaign, 2026-11-25 – 2026-11-26
+
+The launch check before any team funds: a small campaign funded by Proofwork's funder wallet, run end to end on mainnet. Budget 0.6 USDC, one post approved and paid, which emptied the escrow, so no remainder was left to return. Escrow [`CDCLMSWX…LXNMZYM`](https://stellar.expert/explorer/public/contract/CDCLMSWXIF54MZ5KKOLACVOHEPNEP5KNUCOP4MWA5MDQAEMRYLXNMZYM).
+
+| Transaction | Hash |
+|---|---|
+| Escrow deployed | [279dcfed…](https://stellar.expert/explorer/public/tx/279dcfed24dd1ce4784811aa952f3efbd8b6eac296393de333dff6722aff5901) |
+| Budget funded (0.6 USDC) | [da4b63c8…](https://stellar.expert/explorer/public/tx/da4b63c8a08cc1f8ab26ef365b8b605940979c6af78941fbd7af8b2af2b675c2) |
+| Decision recorded | [4bc0ae98…](https://stellar.expert/explorer/public/tx/4bc0ae988ed53fdf62bf652d5a5c6328f4fdcba53bcc2b71aa6687cf3a3eb573) |
+| Payout released (0.5982 USDC to the contributor, 0.0018 fee) | [1bd3d2c7…](https://stellar.expert/explorer/public/tx/1bd3d2c77da8136f89a462c4e9d0f1b34e31db4b872023cd430983e9e23b2964) |
+| Campaign closed by the funder | [37e9a824…](https://stellar.expert/explorer/public/tx/37e9a8245f441c83d8ac3c7720352ed27a1702c62b34a1514226fe593eb18228) |
+
+### Month 3 · Winners by place, testnet, 2026-12-08
+
+Built from the Builder Day feedback: let the funder set the prizes and pick the winners after the deadline. A winner campaign run once through the app's own services against Trustless Work's testnet API: prizes 3 / 2 / 1 USDC, budget 7 USDC, five eligible passes. A place given before the deadline was refused ("winners are picked after the deadline"). After the deadline the funder gave places 1–3 to three of the five; one `update-escrow` appended three milestones of different amounts, each described `<shortId> #<place> <url>`, and the descriptions read back unchanged from chain. Submissions and PASS decisions were written to the run's database directly: the X check and the review screen are unchanged by this feature and covered by the Month 2 run. Escrow [`CDGN2QFL…NIS5PJXYZ`](https://stellar.expert/explorer/testnet/contract/CDGN2QFL4VELMOD2JGJB7HWMYQ5VV4G7XVJG7OZULFJGW3LNIS5PJXYZ).
 
 | Transaction | Hash |
 |---|---|
@@ -222,6 +249,8 @@ A winner campaign run once through the app's own services against Trustless Work
 | Remainder returned to the funder | [6d971286…](https://stellar.expert/explorer/testnet/tx/6d971286744387062760628a3b9c35fffb268051727d5ceb5614ff9bb5724515) |
 
 The winners received 2.991, 1.994 and 0.997 USDC (each prize less the 0.3% Trustless Work fee); the two passes left without a place received nothing, and the unassigned 1 USDC went back to the funder with the remainder.
+
+The Month 1 and Month 2 runs below are on Stellar testnet; proofwork.online served testnet until 2026-11-25.
 
 ### Month 2 · Live run on proofwork.online, 2026-10-29
 
@@ -346,7 +375,7 @@ Website traffic, last 30 days to 2026-10-29 (Vercel Web Analytics): 77 visitors,
 
 ## Known limits
 
-- **The live site is still on testnet.** Testnet USDC has no value, and the server keys are sprint keys. Mainnet runs as its own deployment with its own keys and database ([Mainnet](#mainnet)).
+- **Mainnet is new.** Two campaigns have run on mainnet so far, both funded by Proofwork. Mainnet runs as its own deployment with its own keys and database ([Mainnet](#mainnet)); testnet stays at testnet.proofwork.online, where USDC has no value.
 - **One release transaction per payout.** Trustless Work v1 builds one transaction per milestone, so N payouts need N funder signatures. v2 batch approve-and-release is on the roadmap.
 - **The close is manual.** The remainder returns only after the funder closes and the resolver signs. There is no timer. The 0.3% protocol fee also applies to the remainder.
 - **Small review sample.** One reviewer, and campaigns in the tens of submissions, so the review results are a first signal, not a fraud benchmark.
