@@ -11,7 +11,7 @@ const LABELS: Record<ProfileTab, string> = { overview: "Overview", submissions: 
  */
 export function ProfileTabs({ current }: { current: ProfileTab }) {
   return (
-    <nav aria-label="Profile" className="-mx-4 overflow-x-auto px-4 md:mx-0 md:px-0">
+    <nav aria-label="Account" className="-mx-4 overflow-x-auto px-4 md:mx-0 md:px-0">
       <ul className="flex min-w-max gap-1 border-b border-white/[0.08]">
         {PROFILE_TABS.map((tab) => {
           const active = tab === current;

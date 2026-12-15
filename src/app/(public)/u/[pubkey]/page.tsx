@@ -6,7 +6,7 @@ import { EmptyActivity, FundedGrid, PayoutLedger, ProfileSection, ReceiptGrid } 
 import { IdentityCard } from "@/components/profile/identity-card";
 import { ShareButton } from "@/components/profile/share-button";
 import { publicEnv } from "@/config/public-env";
-import { profilePath, profileTabPath } from "@/domain/profile";
+import { profilePath, settingsPath } from "@/domain/profile";
 import { currentUser } from "@/lib/current-user";
 import { profileView, publicProfile, type ProfileView } from "@/services/profile";
 
@@ -68,7 +68,7 @@ export default async function PublicProfilePage({ params }: Params) {
             <IdentityCard view={view} eyebrow="Your public page · not live yet" />
             <EmptyActivity
               text="Only you can see this. Your page goes public, at this address, as soon as you save a display name."
-              cta={{ href: `${profileTabPath("settings")}#profile`, label: "Choose a display name" }}
+              cta={{ href: settingsPath("profile"), label: "Choose a display name" }}
             />
           </>
         ) : (

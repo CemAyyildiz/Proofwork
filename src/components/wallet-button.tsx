@@ -172,7 +172,7 @@ export function WalletButton({
 }
 
 /**
- * The wallet menu's items, in order: the wallet's own pages first (Profile,
+ * The wallet menu's items, in order: the wallet's own pages first (Account,
  * My submissions, Settings), then what acts on the address (copy, explorer),
  * then Disconnect.
  */
@@ -192,7 +192,7 @@ export function WalletMenuItems({
   return (
     <>
       <Link role="menuitem" tabIndex={-1} href={profileTabPath("overview")} className={cx(itemClass, "font-semibold text-text")} onClick={onNavigate}>
-        Profile
+        Account
         <Avatar pubkey={pubkey} className="size-5 rounded-[6px]" />
       </Link>
       <Link role="menuitem" tabIndex={-1} href={profileTabPath("submissions")} className={itemClass} onClick={onNavigate}>

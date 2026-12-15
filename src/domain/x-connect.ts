@@ -39,12 +39,16 @@ export const xOutcomeSchema = z.enum(X_OUTCOMES);
  */
 export const PROFILE_RETURN = "profile";
 
+/** The return target a connect started from the welcome flow carries; like `PROFILE_RETURN`, no campaign slug can match it. */
+export const WELCOME_RETURN = "welcome";
+
 /**
  * The campaign page's submit panel with the outcome attached, or the profile
- * page's X section for `PROFILE_RETURN`. Both parts come from fixed alphabets.
+ * account's Connections section for `PROFILE_RETURN`, or the welcome flow's X step for `WELCOME_RETURN`. Both parts come from fixed alphabets.
  */
 export function returnPath(slug: string, outcome: XOutcome): string {
-  if (slug === PROFILE_RETURN) return `/profile?x=${outcome}#x`;
+  if (slug === PROFILE_RETURN) return `/profile?tab=settings&section=connections&x=${outcome}`;
+  if (slug === WELCOME_RETURN) return `/welcome?step=x&x=${outcome}`;
   return `/c/${slug}?x=${outcome}#submit`;
 }
 

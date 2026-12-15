@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
 import { campaigns, payouts, profiles, submissions, xAccounts } from "@/db/schema";
-import { COUNTRY_CODES, profileTabOf, profileTabPath, promptPath, promptTarget, safeNext } from "@/domain/profile";
+import { COUNTRY_CODES, profileTabOf, profileTabPath, promptPath, promptTarget, safeNext, settingsPath, settingsSectionOf, welcomePath, welcomeStepOf } from "@/domain/profile";
 import { avatarTiles } from "@/lib/avatar";
 import { makeTestDb } from "./db";
 
@@ -51,7 +51,6 @@ beforeAll(() => {
 const route = await import("@/app/api/profile/route");
 const { default: PublicProfilePage } = await import("@/app/(public)/u/[pubkey]/page");
 const { default: ProfilePage } = await import("@/app/(workspace)/profile/page");
-const { ProfileForm } = await import("@/components/profile-form");
 const { encodeSession } = await import("@/lib/session");
 const { needsProfile } = await import("@/services/auth");
 const { dismissPrompt, getOwnProfile, profileHeader, profileSchema, profileView, publicProfile, saveProfile } = await import("@/services/profile");
@@ -218,60 +217,67 @@ describe("safeNext", () => {
     expect(safeNext("/" + "a".repeat(2048))).toBe("/");
   });
 
-  it("round-trips the prompt link the wallet button builds", () => {
+  it("round-trips the welcome link the wallet button builds", () => {
     const next = new URL(promptPath("/c/launch-week?x=connected"), "https://proofwork.test").searchParams.get("next");
     expect(safeNext(next)).toBe("/c/launch-week?x=connected");
   });
 });
 
 describe("promptTarget", () => {
-  it("sends a wallet that needs a profile to the prompt with its full location", () => {
-    expect(promptTarget(true, "/c/x", "?y=1", "#a")).toBe("/profile?next=%2Fc%2Fx%3Fy%3D1%23a");
+  it("sends a wallet that needs a profile to the welcome flow with its full location", () => {
+    expect(promptTarget(true, "/c/x", "?y=1", "#a")).toBe("/welcome?next=%2Fc%2Fx%3Fy%3D1%23a");
+    // The account page is not the prompt any more: a first sign-in there still gets the welcome.
+    expect(promptTarget(true, "/profile", "", "")).toBe("/welcome?next=%2Fprofile");
   });
 
-  it("stays put when no prompt is due or the prompt is already open", () => {
+  it("stays put when no welcome is due or the welcome is already open", () => {
     expect(promptTarget(false, "/c/x", "?y=1", "#a")).toBeNull();
-    expect(promptTarget(true, "/profile", "", "")).toBeNull();
+    expect(promptTarget(true, "/welcome", "?step=x", "")).toBeNull();
   });
 });
 
-describe("/profile", () => {
-  async function page(next: string | string[] | undefined): Promise<ReactElement> {
-    // Without `next` the hub opens on Overview: name the Settings tab, where the form is.
-    return (await ProfilePage({ searchParams: Promise.resolve(next === undefined ? { tab: "settings" } : { next }) })) as ReactElement;
-  }
-
-  /** The ProfileForm element the page hands its props to. */
-  function formOf(tree: ReactElement): { next: string | null; saved: boolean } {
-    const found: Array<{ next: string | null; saved: boolean }> = [];
-    const walk = (node: unknown): void => {
-      if (Array.isArray(node)) return node.forEach(walk);
-      if (node && typeof node === "object" && "props" in node) {
-        const el = node as ReactElement<{ children?: unknown; next: string | null; saved: boolean }>;
-        if (el.type === ProfileForm) found.push(el.props);
-        walk(el.props.children);
-      }
-    };
-    walk(tree);
-    expect(found).toHaveLength(1);
-    return found[0] as { next: string | null; saved: boolean };
-  }
-
-  it("hands the form a sanitized next: / for an off-site value, null for a repeated one or none", async () => {
-    as(ME);
-    expect(formOf(await page("//evil.com")).next).toBe("/");
-    expect(formOf(await page(["/a", "/b"])).next).toBeNull();
-    expect(formOf(await page(undefined)).next).toBeNull();
-    expect(formOf(await page("/c/x?y=1")).next).toBe("/c/x?y=1");
+describe("welcome steps", () => {
+  it("starts a nameless wallet on the name, a named one on X, and shows an X outcome on the X step", () => {
+    expect(welcomeStepOf({}, false)).toBe("name");
+    expect(welcomeStepOf({}, true)).toBe("x");
+    expect(welcomeStepOf({ step: "done" }, false)).toBe("done");
+    expect(welcomeStepOf({ step: "nope" }, false)).toBe("name");
+    expect(welcomeStepOf({ step: ["x"] }, false)).toBe("name");
+    expect(welcomeStepOf({ step: "done", x: "connected" }, true)).toBe("x");
   });
 
-  it("offers Later only while no name is saved", async () => {
+  it("carries where the flow ends, and leaves out the default", () => {
+    expect(welcomePath("x", "/c/launch?y=1")).toBe("/welcome?step=x&next=%2Fc%2Flaunch%3Fy%3D1");
+    expect(welcomePath("done", "/")).toBe("/welcome?step=done");
+  });
+});
+
+describe("/profile settings", () => {
+  async function page(params: Record<string, string>): Promise<string> {
+    return renderToStaticMarkup((await ProfilePage({ searchParams: Promise.resolve({ tab: "settings", ...params }) })) as ReactElement);
+  }
+
+  it("shows one section at a time, Profile by default, and marks it in the section nav", async () => {
     as(ME);
-    expect(renderToStaticMarkup(await page("/c/x"))).toContain(">Later<");
-    await dismissPrompt({ pubkey: ME }, conn);
-    expect(renderToStaticMarkup(await page("/c/x"))).toContain(">Later<");
-    await saveProfile(FULL, { pubkey: ME }, conn);
-    expect(renderToStaticMarkup(await page("/c/x"))).not.toContain(">Later<");
+    let html = await page({});
+    expect(html).toContain('name="displayName"');
+    expect(html).not.toContain("Danger zone");
+    expect(html).toMatch(/<a href="\/profile\?tab=settings"[^>]*aria-current="page"/);
+    html = await page({ section: "privacy" });
+    expect(html).toContain("Danger zone");
+    expect(html).not.toContain('name="displayName"');
+    expect(html).toMatch(/<a href="\/profile\?tab=settings&amp;section=privacy"[^>]*aria-current="page"/);
+  });
+
+  it("opens the section an outcome belongs to: X on Connections, an erase on Privacy", async () => {
+    as(ME);
+    expect(await page({ x: "connected" })).toContain("Connections");
+    expect(await page({ erased: "1" })).toContain("Profile fields erased.");
+  });
+
+  it("never offers Later in settings: skipping belongs to the welcome flow", async () => {
+    as(ME);
+    expect(await page({})).not.toContain(">Later<");
   });
 });
 
@@ -446,9 +452,17 @@ describe("profileTabOf", () => {
     expect(profileTabOf({ tab: "settings" })).toBe("settings");
     expect(profileTabOf({ tab: "nope" })).toBe("overview");
     expect(profileTabOf({ tab: ["settings"] })).toBe("overview");
-    expect(profileTabOf({ next: "/c/x" })).toBe("settings");
+    // The first sign-in goes to /welcome now: a stray `next` opens nothing special.
+    expect(profileTabOf({ next: "/c/x" } as { tab?: unknown })).toBe("overview");
     expect(profileTabOf({ x: "connected" })).toBe("settings");
     expect(profileTabOf({ erased: "1" })).toBe("settings");
+    expect(settingsSectionOf({})).toBe("profile");
+    expect(settingsSectionOf({ section: "wallet" })).toBe("wallet");
+    expect(settingsSectionOf({ section: "nope" })).toBe("profile");
+    expect(settingsSectionOf({ section: "profile", x: "connected" })).toBe("connections");
+    expect(settingsSectionOf({ erased: "1" })).toBe("privacy");
+    expect(settingsPath("profile")).toBe("/profile?tab=settings");
+    expect(settingsPath("privacy")).toBe("/profile?tab=settings&section=privacy");
     // The outcome is only shown on Settings, so it wins over a named tab.
     expect(profileTabOf({ tab: "submissions", x: "connected" })).toBe("settings");
     expect(profileTabOf({ tab: "overview", erased: "1" })).toBe("settings");
@@ -635,7 +649,7 @@ describe("identity card and hub pages", () => {
     const html = await renderU(ME);
     expect(html).toContain("not live yet");
     expect(html).toContain(short(ME));
-    expect(html).toContain('href="/profile?tab=settings#profile"');
+    expect(html).toContain('href="/profile?tab=settings"');
   });
 
   it("says X verified, never a handle from a submitted link, and links the account by its ID", async () => {
@@ -666,9 +680,10 @@ describe("identity card and hub pages", () => {
     as(ME);
     let html = await renderHub();
     expect(html).toContain(short(ME));
-    expect(html).toContain("Set a display name");
+    expect(html).toContain("Finish setting up your account");
+    expect(html).toContain('href="/welcome?step=name&amp;next=%2Fprofile"');
     // The tabs come right after the one-line header on every tab, so they never move.
-    expect(html.indexOf('aria-label="Profile"')).toBeLessThan(html.indexOf("Set a display name"));
+    expect(html.indexOf('aria-label="Account"')).toBeLessThan(html.indexOf("Finish setting up"));
     expect(html).toMatch(/<a href="\/profile"[^>]*aria-current="page"[^>]*>Overview/);
     expect(html).toContain('href="/profile?tab=submissions"');
     await saveProfile({ displayName: "Ada" }, { pubkey: ME }, conn);
@@ -677,6 +692,6 @@ describe("identity card and hub pages", () => {
     expect(html).toContain("View public page");
     html = await renderHub("settings");
     expect(html).toMatch(/<a href="\/profile\?tab=settings"[^>]*aria-current="page"/);
-    expect(html).toContain("Danger zone");
+    expect(html).toContain('href="/profile?tab=settings&amp;section=privacy"');
   });
 });

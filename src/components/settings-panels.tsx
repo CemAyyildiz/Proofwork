@@ -214,7 +214,7 @@ export function DataSection({
       // A full load, not a refresh: the profile form's fields keep what was typed until the page is rebuilt.
       // The buttons stay busy until the new page replaces this one, which says the fields were erased.
       // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- a full load is the point, see above
-      window.location.assign("/profile?tab=settings&erased=1#data");
+      window.location.assign("/profile?tab=settings&section=privacy&erased=1");
     } catch {
       setError({ on: "erase", text: "The request did not reach Proofwork. Try again." });
       setBusy(null);

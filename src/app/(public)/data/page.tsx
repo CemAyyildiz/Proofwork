@@ -111,7 +111,7 @@ export default function DataPage() {
           <p>
             Signed in, you can download every record keyed to your wallet as a JSON file, except sign-in challenges, rate-limit counters and server
             logs, and erase your profile fields from{" "}
-            <Link href="/profile?tab=settings#data" className="font-semibold text-accent underline-offset-4 hover:underline">
+            <Link href="/profile?tab=settings&section=privacy" className="font-semibold text-accent underline-offset-4 hover:underline">
               Settings › Your data
             </Link>
             .

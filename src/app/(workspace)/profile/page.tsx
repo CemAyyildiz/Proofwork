@@ -5,7 +5,8 @@ import { xNotice } from "@/components/contributor-state";
 import { EmptyActivity, FundedGrid, ProfileSection, ReceiptGrid } from "@/components/profile/activity";
 import { IdentityCard, IdentityHeader } from "@/components/profile/identity-card";
 import { ProfileTabs } from "@/components/profile/profile-tabs";
-import { SectionNav } from "@/components/profile/section-nav";
+import { SettingsNav } from "@/components/profile/settings-nav";
+import { SetupChecklist } from "@/components/profile/setup-checklist";
 import { ShareButton } from "@/components/profile/share-button";
 import { SubmissionsList } from "@/components/profile/submissions-list";
 import { ProfileForm, type CountryOption } from "@/components/profile-form";
@@ -14,7 +15,7 @@ import { DataSection, SessionsSection, WalletSection } from "@/components/settin
 import { SignedOut } from "@/components/signed-out";
 import { XAccountSection } from "@/components/x-account-section";
 import { xConfig } from "@/config/env";
-import { COUNTRY_CODES, profilePath, profileTabOf, profileTabPath, safeNext, type ProfileTab } from "@/domain/profile";
+import { COUNTRY_CODES, profilePath, profileTabOf, profileTabPath, settingsSectionOf, type ProfileTab, type SettingsSection as Section } from "@/domain/profile";
 import { xOutcomeSchema } from "@/domain/x-connect";
 import { currentUser } from "@/lib/current-user";
 import { formatDate } from "@/lib/format";
@@ -24,9 +25,9 @@ import { xAccountFor } from "@/services/x-account";
 
 export const dynamic = "force-dynamic";
 
-type Search = { tab?: string | string[]; next?: string | string[]; x?: string | string[]; erased?: string | string[] };
+type Search = { tab?: string | string[]; section?: string | string[]; x?: string | string[]; erased?: string | string[] };
 
-const TITLES: Record<ProfileTab, string> = { overview: "Profile", submissions: "My submissions", settings: "Settings" };
+const TITLES: Record<ProfileTab, string> = { overview: "Account", submissions: "My submissions", settings: "Account settings" };
 
 export async function generateMetadata({ searchParams }: { searchParams: Promise<Search> }): Promise<Metadata> {
   return { title: TITLES[profileTabOf(await searchParams)] };
@@ -38,26 +39,17 @@ function countryOptions(): CountryOption[] {
   return COUNTRY_CODES.map((code) => ({ code, name: names.of(code) ?? code })).sort((a, b) => a.name.localeCompare(b.name, "en"));
 }
 
-/** In-page links to the settings sections, in page order. */
-const SECTIONS = [
-  { id: "profile", title: "Profile" },
-  { id: "x", title: "X account" },
-  { id: "wallet", title: "Wallet" },
-  { id: "sessions", title: "Sessions" },
-  { id: "data", title: "Your data" },
-] as const;
-
 /** How many approved posts and funded campaigns the overview shows before "see all". */
 const RECENT = { work: 4, funded: 3 } as const;
 
 /**
- * The session wallet's hub: a one-line header and the tabs at the top of
+ * The session wallet's account: a one-line header and the tabs at the top of
  * every tab, so the tabs never move, then the tab itself, each its own URL.
- * Overview holds the identity card and the latest activity; Submissions every
- * post the wallet submitted; Settings the profile, X, wallet, sessions and
- * data sections. Settings is also where the first sign-in's prompt lands
- * (`?next=`), Sign in with X comes back to (`?x=`) and an erase reloads to
- * (`?erased=1`).
+ * Overview holds the identity card, or the setup checklist while the account
+ * is not set up, and the latest activity; Submissions every post the wallet
+ * submitted; Settings one section at a time (profile, connections, wallet,
+ * privacy). Sign in with X comes back to Connections (`?x=`) and an erase
+ * reloads to Privacy (`?erased=1`). The first sign-in goes to `/welcome`.
  */
 export default async function ProfilePage({ searchParams }: { searchParams: Promise<Search> }) {
   const user = await currentUser();
@@ -84,7 +76,7 @@ export default async function ProfilePage({ searchParams }: { searchParams: Prom
 
   return (
     <div className="space-y-8">
-      <IdentityHeader view={header} eyebrow="Your profile" />
+      <IdentityHeader view={header} eyebrow="Your account" />
       <ProfileTabs current={tab} />
       {body}
     </div>
@@ -105,6 +97,7 @@ function Overview({ view }: { view: ProfileView }) {
 
   return (
     <div className="space-y-10">
+      {named && view.xUrl !== null ? null : <SetupChecklist named={named} xConnected={view.xUrl !== null} />}
       {named ? (
         <IdentityCard
           view={view}
@@ -119,13 +112,7 @@ function Overview({ view }: { view: ProfileView }) {
           )}
         />
       ) : (
-        <>
-          <EmptyActivity
-            text="Your public page is off until you choose a display name. Your activity already counts; the name puts it on a page you can share."
-            cta={{ href: `${profileTabPath("settings")}#profile`, label: "Set a display name" }}
-          />
-          <IdentityCard view={view} identity={false} />
-        </>
+        <IdentityCard view={view} identity={false} />
       )}
       {empty ? (
         named ? (
@@ -163,50 +150,57 @@ function Submissions({ rows }: { rows: MySubmissionRow[] }) {
   );
 }
 
-/** The Settings tab, called rather than rendered, so the form and the sections are elements of the page itself. */
+const SECTION_INTRO: Record<Section, { title: string; lead: string }> = {
+  profile: {
+    title: "Profile",
+    lead: "Your name and bio go on a public page with your approved work, your payouts and the listed campaigns you funded. Telegram, city and country stay private.",
+  },
+  connections: { title: "Connections", lead: "Accounts linked to this wallet. Proofwork pays only for posts written by the connected X account." },
+  wallet: { title: "Wallet and sessions", lead: "The Stellar wallet you signed in with, and where it is signed in." },
+  privacy: { title: "Privacy and data", lead: "What Proofwork keeps about this wallet: download it, or erase your profile." },
+};
+
+/** The Settings tab, called rather than rendered, so the form and the sections are elements of the page itself. One section shows at a time. */
 function settingsTab({ pubkey, params, profile, x }: { pubkey: string; params: Search; profile: OwnProfile | null; x: { xUserId: string; connectedAt: Date } | null }) {
-  const raw = params.next;
-  const next = typeof raw === "string" ? safeNext(raw) : null;
-  const saved = profile?.displayName != null;
-  const xOutcome = xOutcomeSchema.safeParse(params.x);
-  const notice = xNotice(xOutcome.success ? xOutcome.data : null, { signedIn: true, connected: x !== null });
+  const section = settingsSectionOf(params);
+  const intro = SECTION_INTRO[section];
+  let content: ReactNode;
+  if (section === "profile") {
+    content = (
+      <ProfileForm
+        pubkey={pubkey}
+        saved={profile?.displayName != null}
+        countries={countryOptions()}
+        initial={{
+          displayName: profile?.displayName ?? "",
+          bio: profile?.bio ?? "",
+          telegram: profile?.telegram ?? "",
+          country: profile?.country ?? "",
+          city: profile?.city ?? "",
+        }}
+      />
+    );
+  } else if (section === "connections") {
+    const xOutcome = xOutcomeSchema.safeParse(params.x);
+    const notice = xNotice(xOutcome.success ? xOutcome.data : null, { signedIn: true, connected: x !== null });
+    content = <XAccountSection connectedSince={x ? formatDate(x.connectedAt) : null} available={xConfig() !== null} notice={notice} />;
+  } else if (section === "wallet") {
+    content = (
+      <div className="space-y-5">
+        <WalletSection key={pubkey} address={pubkey} />
+        <SessionsSection />
+      </div>
+    );
+  } else {
+    content = <DataSection erased={params.erased === "1"} />;
+  }
 
   return (
-    <div className="grid grid-cols-1 gap-8 lg:grid-cols-[200px_minmax(0,1fr)] lg:gap-12">
-      <SectionNav sections={SECTIONS} />
-      <div className="min-w-0 space-y-14">
-        <SettingsSection
-          id="profile"
-          title={saved ? "Profile" : "Who is behind this wallet?"}
-          lead="Your name and bio go on a public page with your approved work, your payouts and the listed campaigns you funded. All of it is optional: nothing here is needed to submit, review or fund."
-        >
-          <ProfileForm
-            pubkey={pubkey}
-            next={next}
-            saved={saved}
-            countries={countryOptions()}
-            initial={{
-              displayName: profile?.displayName ?? "",
-              bio: profile?.bio ?? "",
-              telegram: profile?.telegram ?? "",
-              country: profile?.country ?? "",
-              city: profile?.city ?? "",
-            }}
-          />
-        </SettingsSection>
-        <SettingsSection id="x" title="X account">
-          <XAccountSection connectedSince={x ? formatDate(x.connectedAt) : null} available={xConfig() !== null} notice={notice} />
-        </SettingsSection>
-        <SettingsSection id="wallet" title="Wallet">
-          <WalletSection key={pubkey} address={pubkey} />
-        </SettingsSection>
-        <SettingsSection id="sessions" title="Sessions">
-          <SessionsSection />
-        </SettingsSection>
-        <SettingsSection id="data" title="Your data">
-          <DataSection erased={params.erased === "1"} />
-        </SettingsSection>
-      </div>
+    <div className="grid grid-cols-1 gap-8 lg:grid-cols-[220px_minmax(0,1fr)] lg:gap-12">
+      <SettingsNav current={section} />
+      <SettingsSection id={section} title={intro.title} lead={intro.lead}>
+        {content}
+      </SettingsSection>
     </div>
   );
 }

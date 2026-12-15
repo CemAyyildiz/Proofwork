@@ -92,22 +92,22 @@ describe("workspace nav", () => {
 describe("profile in the nav", () => {
   const labels = (html: string) => [...html.matchAll(/<a href="([^"]+)"/g)].map((m) => m[1]);
 
-  it("leads the Workspace group with Profile for any signed-in wallet, on the rail and in the phone menu", () => {
+  it("leads the Workspace group with Account for any signed-in wallet, on the rail and in the phone menu", () => {
     for (const campaigns of ["manage", "request"] as const) {
       const side = renderToStaticMarkup(createElement(WorkspaceNav, { campaigns, reviewer: true, admin: false, variant: "side" }));
       expect(labels(side)[0]).toBe("/profile");
-      expect(side).toMatch(/href="\/profile"[^>]*>.*?Profile<\/a>/);
+      expect(side).toMatch(/href="\/profile"[^>]*>.*?Account<\/a>/);
       const menu = renderToStaticMarkup(createElement(WorkspaceMenu, { campaigns, reviewer: false, admin: false }));
       expect(labels(menu)[0]).toBe("/profile");
     }
   });
 
-  it("has no Profile item when signed out", () => {
+  it("has no Account item when signed out", () => {
     expect(renderToStaticMarkup(createElement(WorkspaceNav, { campaigns: null, reviewer: false, admin: false, variant: "side" }))).not.toContain('href="/profile"');
     expect(renderToStaticMarkup(createElement(WorkspaceMenu, { campaigns: null, reviewer: false, admin: false }))).not.toContain('href="/profile"');
   });
 
-  it("marks Profile current on the hub and on the old submissions path", () => {
+  it("marks Account current on the hub and on the old submissions path", () => {
     for (const path of ["/profile", "/me/submissions"]) {
       nav.pathname = path;
       const html = renderToStaticMarkup(createElement(WorkspaceNav, { campaigns: "request", reviewer: false, admin: false, variant: "side" }));
@@ -115,17 +115,17 @@ describe("profile in the nav", () => {
     }
   });
 
-  it("keeps the public pill to one row: Profile lives in the wallet menu there", () => {
+  it("keeps the public pill to one row: Account lives in the wallet menu there", () => {
     const html = renderToStaticMarkup(createElement(WorkspaceNav, { campaigns: "manage", reviewer: false, admin: false, variant: "top", showPublic: false }));
     expect(html).not.toContain('href="/profile"');
     expect(html).toContain('href="/campaigns"');
   });
 
-  it("orders the wallet menu Profile, My submissions, Settings, Copy address, View on explorer, Disconnect", () => {
+  it("orders the wallet menu Account, My submissions, Settings, Copy address, View on explorer, Disconnect", () => {
     const fn = () => undefined;
     const html = renderToStaticMarkup(createElement(WalletMenuItems, { pubkey: WALLET, copied: "idle", onCopy: fn, onNavigate: fn, onDisconnect: fn }));
     const items = [...html.matchAll(/role="menuitem"[^>]*>([^<]+)/g)].map((m) => m[1]?.trim());
-    expect(items).toEqual(["Profile", "My submissions", "Settings", "Copy address", "View on explorer", "Disconnect"]);
+    expect(items).toEqual(["Account", "My submissions", "Settings", "Copy address", "View on explorer", "Disconnect"]);
     expect(html).toContain('href="/profile"');
     expect(html).toContain('href="/profile?tab=submissions"');
     expect(html).toContain('href="/profile?tab=settings"');
@@ -183,7 +183,7 @@ describe("workspace shell", () => {
     session.user = { pubkey: WALLET, roles: new Set() };
     const html = await renderWorkspace();
     expect(html).toContain("Workspace");
-    expect(html).toMatch(/href="\/profile"[^>]*>.*?Profile<\/a>/);
+    expect(html).toMatch(/href="\/profile"[^>]*>.*?Account<\/a>/);
     expect(html).toMatch(/href="\/campaigns"[^>]*>.*?Run a campaign<\/a>/);
     expect(html).not.toContain("Campaigns");
     expect(html).not.toContain('href="/review"');

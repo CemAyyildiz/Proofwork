@@ -64,25 +64,63 @@ export function profileTabPath(tab: ProfileTab): string {
   return tab === "overview" ? "/profile" : `/profile?tab=${tab}`;
 }
 
+/** The settings tab's sections, in order. Each is its own URL, so one shows at a time. */
+export const SETTINGS_SECTIONS = ["profile", "connections", "wallet", "privacy"] as const;
+export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
+
+/** A settings section's own URL. Profile is the bare settings tab. */
+export function settingsPath(section: SettingsSection): string {
+  return section === "profile" ? profileTabPath("settings") : `${profileTabPath("settings")}&section=${section}`;
+}
+
 /**
  * Which tab `/profile` opens on. A visit that carries a settings outcome (the
- * first-sign-in prompt's `next`, the X connect result, the erase
- * confirmation) opens Settings, whatever `tab` says, since that is the only
- * place the outcome is shown. Otherwise a known `tab` wins, and anything else
- * opens Overview.
+ * X connect result, the erase confirmation) opens Settings, whatever `tab`
+ * says, since that is the only place the outcome is shown. Otherwise a known
+ * `tab` wins, and anything else opens Overview.
  */
-export function profileTabOf(params: { tab?: unknown; next?: unknown; x?: unknown; erased?: unknown }): ProfileTab {
-  if (params.next !== undefined || params.x !== undefined || params.erased !== undefined) return "settings";
+export function profileTabOf(params: { tab?: unknown; x?: unknown; erased?: unknown }): ProfileTab {
+  if (params.x !== undefined || params.erased !== undefined) return "settings";
   return PROFILE_TABS.find((t) => t === params.tab) ?? "overview";
 }
 
-/** The prompt, sent from wherever the visitor signed in. */
-export function promptPath(current: string): string {
-  return `/profile?next=${encodeURIComponent(current)}`;
+/** Which settings section shows: the one an outcome belongs to, else a known `section`, else Profile. */
+export function settingsSectionOf(params: { section?: unknown; x?: unknown; erased?: unknown }): SettingsSection {
+  if (params.x !== undefined) return "connections";
+  if (params.erased !== undefined) return "privacy";
+  return SETTINGS_SECTIONS.find((s) => s === params.section) ?? "profile";
 }
 
-/** Where a fresh sign-in goes: the prompt, carrying the full current location, or nowhere (null) when no prompt is due or it is already shown. */
+/** The welcome flow's steps, in order. */
+export const WELCOME_STEPS = ["name", "x", "done"] as const;
+export type WelcomeStep = (typeof WELCOME_STEPS)[number];
+
+/** A welcome step's URL, carrying where the visitor goes once it is over. */
+export function welcomePath(step: WelcomeStep, next: string): string {
+  const q = new URLSearchParams({ step });
+  if (next !== "/") q.set("next", next);
+  return `/welcome?${q.toString()}`;
+}
+
+/**
+ * Which welcome step shows. An X connect outcome lands on the X step, which
+ * shows it. A named step wins otherwise. With none named, a wallet that
+ * already has a name starts at X.
+ */
+export function welcomeStepOf(params: { step?: unknown; x?: unknown }, named: boolean): WelcomeStep {
+  if (params.x !== undefined) return "x";
+  const chosen = WELCOME_STEPS.find((s) => s === params.step);
+  if (chosen) return chosen;
+  return named ? "x" : "name";
+}
+
+/** The welcome flow, sent from wherever the visitor signed in. */
+export function promptPath(current: string): string {
+  return `/welcome?next=${encodeURIComponent(current)}`;
+}
+
+/** Where a fresh sign-in goes: the welcome flow, carrying the full current location, or nowhere (null) when no welcome is due or it is already shown. */
 export function promptTarget(needsProfile: boolean, pathname: string, search: string, hash: string): string | null {
-  if (!needsProfile || pathname === "/profile") return null;
+  if (!needsProfile || pathname === "/welcome") return null;
   return promptPath(pathname + search + hash);
 }

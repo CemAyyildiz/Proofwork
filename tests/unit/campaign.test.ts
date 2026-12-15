@@ -10,7 +10,7 @@ import { FakeEscrow } from "@/escrow/fake";
 import { BALANCE_TIMEOUT_MS, EscrowBalance } from "@/components/escrow-balance";
 import { slotParts } from "@/components/workspace/campaign-list";
 import { NO_SUBMISSIONS } from "@/domain/campaign-status";
-import { PROFILE_RETURN, returnSlugSchema } from "@/domain/x-connect";
+import { PROFILE_RETURN, returnSlugSchema, WELCOME_RETURN } from "@/domain/x-connect";
 import { shortKey } from "@/lib/format";
 import { jsonRoute } from "@/lib/http";
 import { log } from "@/lib/logger";
@@ -1763,6 +1763,7 @@ describe("slugify", () => {
       for (let i = 0; i < 20; i++) {
         const slug = slugify(title);
         expect(slug).not.toBe(PROFILE_RETURN);
+        expect(slug).not.toBe(WELCOME_RETURN);
         expect(returnSlugSchema.safeParse(slug).success).toBe(true);
       }
     }

@@ -32,7 +32,7 @@ const under = (base: string) => (p: string) => p === base || p.startsWith(`${bas
 /** The signed-in wallet's own hub: its card, submissions and settings. */
 const PROFILE: NavItem = {
   href: "/profile",
-  label: "Profile",
+  label: "Account",
   match: (p) => under("/profile")(p) || under("/me")(p),
   icon: (
     <svg {...iconProps}>
@@ -136,7 +136,7 @@ export interface WorkspaceNavProps {
 type ItemProps = Pick<WorkspaceNavProps, "campaigns" | "reviewer" | "admin" | "metrics" | "showPublic">;
 
 /**
- * The items a wallet sees, in the sidebar's two groups. Profile leads the
+ * The items a wallet sees, in the sidebar's two groups. Account leads the
  * Workspace group for any signed-in wallet (`campaigns` is non-null exactly
  * when one is signed in).
  */
@@ -152,7 +152,7 @@ export function WorkspaceNav({ variant, ...props }: WorkspaceNavProps) {
   const { workspace, pub } = navGroups(props);
 
   if (variant === "top") {
-    // The public pill stays one row: Profile is the first item of the wallet menu beside it.
+    // The public pill stays one row: Account is the first item of the wallet menu beside it.
     const items = [...workspace.filter((i) => i !== PROFILE), ...pub];
     if (items.length === 0) return null;
     return (

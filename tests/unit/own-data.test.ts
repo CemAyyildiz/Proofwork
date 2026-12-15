@@ -465,25 +465,28 @@ describe("profile erase", () => {
 });
 
 describe("/profile settings", () => {
-  it("names every section with a heading and anchor, and the X and data actions are named buttons", async () => {
+  it("names each section with a heading, one section per URL, and the X and data actions are named buttons", async () => {
     await conn.insert(xAccounts).values({ pubkey: A, xUserId: "x1" });
     as(A);
-    const html = renderToStaticMarkup((await ProfilePage({ searchParams: Promise.resolve({ tab: "settings" }) })) as ReactElement);
-    for (const [id, title] of [
-      ["profile", "Who is behind this wallet?"],
-      ["x", "X account"],
-      ["wallet", "Wallet"],
-      ["sessions", "Sessions"],
-      ["data", "Your data"],
+    const render = async (section?: string) =>
+      renderToStaticMarkup((await ProfilePage({ searchParams: Promise.resolve(section ? { tab: "settings", section } : { tab: "settings" }) })) as ReactElement);
+    const shown: Record<string, string> = {};
+    for (const [section, id, title, buttons] of [
+      [undefined, "profile", "Profile", []],
+      ["connections", "connections", "Connections", ["Disconnect"]],
+      ["wallet", "wallet", "Wallet and sessions", ["Sign out on all devices"]],
+      ["privacy", "privacy", "Privacy and data", ["Download your data", "Erase profile"]],
     ] as const) {
+      const html = await render(section);
+      shown[id] = html;
       expect(html).toContain(`<section id="${id}" aria-labelledby="${id}-heading"`);
-      expect(html).toMatch(new RegExp(`<h2 id="${id}-heading"[^>]*>${title.replace("?", "\\?")}</h2>`));
+      expect(html).toMatch(new RegExp(`<h2 id="${id}-heading"[^>]*>${title}</h2>`));
+      expect(html).toContain('href="/profile?tab=settings&amp;section=wallet"');
+      for (const name of buttons) expect(html).toMatch(new RegExp(`<button[^>]*>(<span[^>]*>)?${name}(</span>)?</button>`));
     }
-    expect(html).toContain('href="#wallet"');
-    for (const name of ["Disconnect", "Sign out on all devices", "Download your data", "Erase profile"]) {
-      expect(html).toMatch(new RegExp(`<button[^>]*>(<span[^>]*>)?${name}(</span>)?</button>`));
-    }
-    expect(html).toContain(A);
-    expect(html).toContain('href="/data"');
+    expect(shown.wallet).toContain(A);
+    expect(shown.privacy).toContain('href="/data"');
+    // The danger zone shows only where it belongs.
+    expect(shown.profile).not.toContain("Erase profile");
   });
 });

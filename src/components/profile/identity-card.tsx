@@ -196,7 +196,12 @@ export function IdentityCard({
               </div>
             </div>
           ) : null}
-          {view.bio ? <p className="max-w-[60ch] whitespace-pre-line text-[16px] leading-relaxed text-white/70 [overflow-wrap:anywhere]">{view.bio}</p> : null}
+          {view.bio ? (
+            <p className="max-w-[60ch] whitespace-pre-line text-[16px] leading-relaxed text-white/70 [overflow-wrap:anywhere]">{view.bio}</p>
+          ) : identity ? null : (
+            // The account's own card without a bio: name what the figures below are, so the panel does not open blank.
+            <Label>Your activity on Proofwork</Label>
+          )}
         </div>
         {counted || actions ? (
           <div className={cx("flex flex-wrap items-end justify-between gap-x-10 gap-y-6", counted && (identity || view.bio) && "border-t border-dashed border-white/15 pt-6")}>
