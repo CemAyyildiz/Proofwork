@@ -165,6 +165,16 @@ export function DataSection({
   const [busy, setBusy] = useState<DataAction | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<{ on: DataAction; text: string } | null>(null);
+  const eraseId = useId();
+  const keepId = useId();
+  // Where focus goes once the confirm row opens or closes: the button that replaced the one just pressed, which is gone.
+  const focusNext = useRef<string | null>(null);
+
+  useEffect(() => {
+    const id = focusNext.current;
+    focusNext.current = null;
+    if (id) document.getElementById(id)?.focus();
+  }, [confirming]);
 
   async function download() {
     setBusy("download");
@@ -260,17 +270,29 @@ export function DataSection({
                 <Button variant="danger" size="sm" busy={busy === "erase"} busyLabel="Erasing…" disabled={busy !== null} onClick={() => void erase()}>
                   Erase profile fields
                 </Button>
-                <Button variant="secondary" size="sm" disabled={busy !== null} onClick={() => setConfirming(false)}>
+                <Button
+                  id={keepId}
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy !== null}
+                  onClick={() => {
+                    focusNext.current = eraseId;
+                    setConfirming(false);
+                  }}
+                >
                   Keep them
                 </Button>
               </>
             ) : (
               <Button
+                id={eraseId}
                 variant="danger"
                 size="sm"
                 disabled={busy !== null}
                 onClick={() => {
                   setError(null);
+                  // The safe choice takes focus, so a second Enter keeps the fields.
+                  focusNext.current = keepId;
                   setConfirming(true);
                 }}
               >

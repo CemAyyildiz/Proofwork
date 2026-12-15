@@ -65,15 +65,15 @@ export function profileTabPath(tab: ProfileTab): string {
 }
 
 /**
- * Which tab `/profile` opens on. An explicit, known `tab` wins. Without one,
- * a visit that carries a settings outcome (the first-sign-in prompt's `next`,
- * the X connect result, the erase confirmation) opens Settings, where that
- * outcome is shown; anything else opens Overview.
+ * Which tab `/profile` opens on. A visit that carries a settings outcome (the
+ * first-sign-in prompt's `next`, the X connect result, the erase
+ * confirmation) opens Settings, whatever `tab` says, since that is the only
+ * place the outcome is shown. Otherwise a known `tab` wins, and anything else
+ * opens Overview.
  */
 export function profileTabOf(params: { tab?: unknown; next?: unknown; x?: unknown; erased?: unknown }): ProfileTab {
-  const tab = PROFILE_TABS.find((t) => t === params.tab);
-  if (tab) return tab;
-  return params.next !== undefined || params.x !== undefined || params.erased !== undefined ? "settings" : "overview";
+  if (params.next !== undefined || params.x !== undefined || params.erased !== undefined) return "settings";
+  return PROFILE_TABS.find((t) => t === params.tab) ?? "overview";
 }
 
 /** The prompt, sent from wherever the visitor signed in. */

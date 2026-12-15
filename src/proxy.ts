@@ -26,6 +26,8 @@ export function proxy(request: NextRequest): NextResponse {
 
   const response = NextResponse.next({ request: { headers: requestHeaders } });
   response.headers.set("Content-Security-Policy", csp);
+  // A public profile is rendered for the session that asks (its owner sees an unnamed page as a preview): no shared cache may keep it.
+  if (request.nextUrl.pathname.startsWith("/u/")) response.headers.set("Cache-Control", "private, no-store");
   return response;
 }
 

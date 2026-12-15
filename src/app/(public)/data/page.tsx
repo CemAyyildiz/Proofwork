@@ -28,7 +28,7 @@ const ROWS: Row[] = [
   },
   {
     what: "Display name and bio",
-    why: "Your public page, with your approved work and payouts.",
+    why: "Your public page, with your approved work, your payouts and the listed campaigns you funded.",
     who: "Anyone, on /u/<your wallet>.",
     erase: "Settings › Your data › Erase profile. Your public page goes away.",
   },
@@ -65,7 +65,7 @@ const ROWS: Row[] = [
   {
     what: "Campaigns you funded and decisions you made as a reviewer",
     why: "To run the campaign's escrow and payouts, and to let anyone check each decision.",
-    who: "Anyone: a campaign is public on its page and its escrow, with your wallet, on Stellar; a decision is public on its /verify page with your wallet.",
+    who: "Anyone: a campaign is public on its page and its escrow, with your wallet, on Stellar, and a listed one you funded also on your public page; a decision is public on its /verify page with your wallet.",
     erase: "Not erasable: escrows, payouts and decision hashes depend on them.",
   },
   {
@@ -111,7 +111,7 @@ export default function DataPage() {
           <p>
             Signed in, you can download every record keyed to your wallet as a JSON file, except sign-in challenges, rate-limit counters and server
             logs, and erase your profile fields from{" "}
-            <Link href="/profile?tab=settings#data"className="font-semibold text-accent underline-offset-4 hover:underline">
+            <Link href="/profile?tab=settings#data" className="font-semibold text-accent underline-offset-4 hover:underline">
               Settings › Your data
             </Link>
             .

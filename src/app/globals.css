@@ -192,17 +192,6 @@
   }
 }
 
-/* Wallet avatar: a deterministic brand gradient, not an identicon. */
-@utility avatar-gradient {
-  background: conic-gradient(
-    from 200deg,
-    var(--color-accent),
-    var(--color-text) 30%,
-    var(--color-faint) 60%,
-    var(--color-accent)
-  );
-}
-
 /* Everything renders in its final state when the OS asks for less motion. */
 @media (prefers-reduced-motion: reduce) {
   *,

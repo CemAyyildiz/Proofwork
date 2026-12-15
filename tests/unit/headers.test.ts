@@ -132,4 +132,10 @@ describe("proxy", () => {
     const prod = (await loadProxy("testnet")).proxy(new NextRequest("http://localhost:3000/"));
     expect(directive(prod.headers.get("content-security-policy"), "script-src")).not.toContain("'unsafe-eval'");
   });
+
+  it("keeps a public profile, rendered per session, out of every shared cache", async () => {
+    const { proxy } = await loadProxy("testnet");
+    expect(proxy(new NextRequest("https://testnet.proofwork.online/u/GABC")).headers.get("cache-control")).toBe("private, no-store");
+    expect(proxy(new NextRequest("https://testnet.proofwork.online/explore")).headers.get("cache-control")).toBeNull();
+  });
 });

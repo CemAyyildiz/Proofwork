@@ -1,58 +1,83 @@
 import Link from "next/link";
-import { Pill, type PillTone } from "@/components/ui/pill";
+import { cx } from "@/components/ui/cx";
 import { HashChip } from "@/components/ui/hash-chip";
+import { ax, Label } from "@/components/workspace/kit";
 import { publicEnv } from "@/config/public-env";
 import { submissionStateLabel, type SubmissionState } from "@/domain/submission-state";
 import { postVersionUrl } from "@/domain/submission-url";
-import { formatDateShort, formatUsdc } from "@/lib/format";
+import { formatDateShort, formatDay } from "@/lib/format";
 import type { MySubmissionRow } from "@/services/my-submissions";
-import { EmptyActivity } from "./activity";
+import { EmptyActivity, NetAmount } from "./activity";
 
-const TONES: Record<SubmissionState["kind"], PillTone> = {
-  paid: "chain",
-  won: "pass",
+type Tone = "accent" | "fail" | "wait";
+
+/** Passed, won and paid read in the accent, as on every receipt; a refusal in red; the rest quiet. */
+const TONES: Record<SubmissionState["kind"], Tone> = {
+  paid: "accent",
+  won: "accent",
+  passed: "accent",
   "payment-failed": "fail",
-  "closed-unreviewed": "wait",
-  passed: "pass",
-  "in-review": "wait",
   "not-passed": "fail",
-  "not-selected": "wait",
   removed: "fail",
+  "closed-unreviewed": "wait",
+  "in-review": "wait",
+  "not-selected": "wait",
 };
 
-/** The session wallet's submissions across campaigns, newest first, each with where it stands and a link to its campaign. */
+const DOT: Record<Tone, string> = { accent: "bg-accent", fail: "bg-fail", wait: "bg-white/40" };
+const WORD: Record<Tone, string> = { accent: "text-accent", fail: "text-fail", wait: "text-white/60" };
+
+/**
+ * The session wallet's submissions across campaigns, newest first, each as a
+ * receipt: when it was submitted (or approved) and its campaign above the
+ * tear line, where it stands under it, with the payout and its transaction
+ * once paid.
+ */
 export function SubmissionsList({ rows }: { rows: MySubmissionRow[] }) {
   if (rows.length === 0) return <EmptyActivity text="No submissions yet. Pick a bounty, post on X, and your entries show up here with where each one stands." />;
   return (
-    <ul aria-label="Submissions" className="divide-y divide-white/[0.07] overflow-hidden rounded-[28px] border border-white/[0.07] bg-[#0d0d0d]">
+    <ul aria-label="Submissions" className="space-y-3">
       {rows.map((r) => {
-        const label = submissionStateLabel(r.state);
+        const tone = TONES[r.state.kind];
+        const approved = tone === "accent";
         return (
-          <li key={r.id} className="grid gap-x-6 gap-y-3 px-5 py-5 sm:px-8 md:grid-cols-[minmax(0,1fr)_auto] md:items-center">
-            <div className="min-w-0">
-              <Link href={`/c/${r.campaign.slug}`} className="rounded-sm font-display text-[1.3rem] leading-[1.05] [overflow-wrap:anywhere] hover:underline" style={{ fontVariationSettings: '"wdth" 90, "wght" 760' }}>
+          <li key={r.id} className="grid overflow-hidden rounded-[24px] border border-white/[0.07] bg-[#0e0e0e] md:grid-cols-[minmax(0,1fr)_minmax(260px,320px)]">
+            <div className="min-w-0 px-5 py-5 sm:px-6">
+              <Label>
+                {approved ? "Approved" : "Submitted"} ·{" "}
+                <time dateTime={r.submittedAt.toISOString()} title={formatDateShort(r.submittedAt)}>
+                  {formatDay(r.submittedAt)}
+                </time>
+              </Label>
+              <Link href={`/c/${r.campaign.slug}`} className="mt-2.5 inline-block rounded-sm font-display text-[1.35rem] leading-[1.05] [overflow-wrap:anywhere] hover:underline" style={{ fontVariationSettings: ax(90, 780) }}>
                 {r.campaign.title}
               </Link>
-              <p className="mt-1.5 text-[13px] text-white/55">
-                Submitted <time dateTime={r.submittedAt.toISOString()}>{formatDateShort(r.submittedAt)}</time>
-                {r.postRemoved && r.state.kind !== "removed" ? " · Post removed from X" : null}
-                {r.postLatestId ? (
-                  <>
-                    {" · Edited after submission: "}
-                    <a href={postVersionUrl(r.postLatestId)} target="_blank" rel="noreferrer" className="font-semibold text-accent hover:underline">
-                      latest version <span aria-hidden="true">↗</span>
-                    </a>
-                  </>
-                ) : null}
-              </p>
+              {(r.postRemoved && r.state.kind !== "removed") || r.postLatestId ? (
+                <p className="mt-1.5 text-[13px] text-white/55">
+                  {r.postRemoved && r.state.kind !== "removed" ? "Post removed from X" : null}
+                  {r.postLatestId ? (
+                    <>
+                      {"Edited after submission: "}
+                      <a href={postVersionUrl(r.postLatestId)} target="_blank" rel="noreferrer" className="font-semibold text-accent hover:underline">
+                        latest version <span aria-hidden="true">↗</span>
+                      </a>
+                    </>
+                  ) : null}
+                </p>
+              ) : null}
             </div>
-            <div className="flex flex-wrap items-center gap-3 md:justify-end">
-              <Pill tone={TONES[r.state.kind]}>{label}</Pill>
+            <div className="flex min-w-0 flex-col justify-center gap-2 border-t border-dashed border-white/15 px-5 py-4 sm:px-6 md:border-l md:border-t-0">
+              <p className={cx("flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-[0.14em]", WORD[tone])}>
+                <span aria-hidden="true" className={cx("size-1.5 rounded-full", DOT[tone])} />
+                {submissionStateLabel(r.state)}
+              </p>
               {r.state.kind === "paid" ? (
-                <>
-                  <span className="text-[13px] text-white/75">{formatUsdc(r.state.amount)}</span>
+                <div className="flex flex-col items-start gap-2">
+                  <NetAmount gross={r.state.amount} />
                   <HashChip value={r.state.releaseTxHash} href={publicEnv.explorerTxUrl(r.state.releaseTxHash)} />
-                </>
+                </div>
+              ) : r.state.kind === "won" || r.state.kind === "passed" ? (
+                <p className="text-[13px] text-white/55">Payout not released yet</p>
               ) : null}
             </div>
           </li>

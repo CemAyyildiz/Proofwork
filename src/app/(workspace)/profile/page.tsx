@@ -1,8 +1,9 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import type { ReactNode } from "react";
 import { xNotice } from "@/components/contributor-state";
-import { EmptyActivity, FundedGrid, PayoutLedger, ProfileSection, ReceiptGrid } from "@/components/profile/activity";
-import { IdentityCard, stubPrimary, stubSecondary } from "@/components/profile/identity-card";
+import { EmptyActivity, FundedGrid, ProfileSection, ReceiptGrid } from "@/components/profile/activity";
+import { IdentityCard, IdentityHeader } from "@/components/profile/identity-card";
 import { ProfileTabs } from "@/components/profile/profile-tabs";
 import { SectionNav } from "@/components/profile/section-nav";
 import { ShareButton } from "@/components/profile/share-button";
@@ -18,7 +19,7 @@ import { xOutcomeSchema } from "@/domain/x-connect";
 import { currentUser } from "@/lib/current-user";
 import { formatDate } from "@/lib/format";
 import { mySubmissions, type MySubmissionRow } from "@/services/my-submissions";
-import { getOwnProfile, profileView, type ProfileView } from "@/services/profile";
+import { getOwnProfile, profileHeader, profileView, xProfileUrl, type OwnProfile, type ProfileHeader, type ProfileView } from "@/services/profile";
 import { xAccountFor } from "@/services/x-account";
 
 export const dynamic = "force-dynamic";
@@ -46,14 +47,15 @@ const SECTIONS = [
   { id: "data", title: "Your data" },
 ] as const;
 
-/** How many approved posts, payouts and funded campaigns the overview shows before "see all". */
-const RECENT = { work: 4, payouts: 5, funded: 3 } as const;
+/** How many approved posts and funded campaigns the overview shows before "see all". */
+const RECENT = { work: 4, funded: 3 } as const;
 
 /**
- * The session wallet's hub: its identity card over three tabs, each its own
- * URL. Overview shows the card in full and the latest activity; Submissions
- * every post it submitted; Settings the profile, X, wallet, sessions and data
- * sections. Settings is also where the first sign-in's prompt lands
+ * The session wallet's hub: a one-line header and the tabs at the top of
+ * every tab, so the tabs never move, then the tab itself, each its own URL.
+ * Overview holds the identity card and the latest activity; Submissions every
+ * post the wallet submitted; Settings the profile, X, wallet, sessions and
+ * data sections. Settings is also where the first sign-in's prompt lands
  * (`?next=`), Sign in with X comes back to (`?x=`) and an erase reloads to
  * (`?erased=1`).
  */
@@ -62,45 +64,39 @@ export default async function ProfilePage({ searchParams }: { searchParams: Prom
   if (!user) return <SignedOut />;
   const params = await searchParams;
   const tab = profileTabOf(params);
-  const view = await profileView(user.pubkey);
-  const named = view.displayName !== null;
+
+  let header: ProfileHeader;
+  let body: ReactNode;
+  if (tab === "overview") {
+    const view = await profileView(user.pubkey);
+    header = view;
+    body = <Overview view={view} />;
+  } else if (tab === "submissions") {
+    const [h, rows] = await Promise.all([profileHeader(user.pubkey), mySubmissions(user.pubkey)]);
+    header = h;
+    body = <Submissions rows={rows} />;
+  } else {
+    // Settings reads the profile and the X account anyway: the header is built from those reads.
+    const [profile, x] = await Promise.all([getOwnProfile(user.pubkey), xAccountFor(user.pubkey)]);
+    header = { pubkey: user.pubkey, displayName: profile?.displayName ?? null, xUrl: x ? xProfileUrl(x.xUserId) : null };
+    body = settingsTab({ pubkey: user.pubkey, params, profile, x });
+  }
 
   return (
     <div className="space-y-8">
-      {tab === "overview" ? (
-        <IdentityCard
-          view={view}
-          eyebrow="Your profile"
-          actions={
-            <>
-              {named ? (
-                <Link href={profilePath(user.pubkey)} className={stubPrimary}>
-                  View public page <span aria-hidden="true">→</span>
-                </Link>
-              ) : (
-                <Link href={`${profileTabPath("settings")}#profile`} className={stubPrimary}>
-                  Set a display name <span aria-hidden="true">→</span>
-                </Link>
-              )}
-              {named ? <ShareButton path={profilePath(user.pubkey)} label="Copy link" className={stubSecondary} /> : null}
-            </>
-          }
-        />
-      ) : (
-        <IdentityCard view={view} eyebrow="Your profile" variant="compact" />
-      )}
+      <IdentityHeader view={header} eyebrow="Your profile" />
       <ProfileTabs current={tab} />
-      {tab === "overview" ? <Overview view={view} named={named} /> : tab === "submissions" ? <Submissions rows={await mySubmissions(user.pubkey)} /> : await settings(user.pubkey, params)}
+      {body}
     </div>
   );
 }
 
-function Overview({ view, named }: { view: ProfileView; named: boolean }) {
+function Overview({ view }: { view: ProfileView }) {
   const now = new Date();
+  const named = view.displayName !== null;
   const work = view.submissions.slice(0, RECENT.work);
-  const payouts = view.payouts.slice(0, RECENT.payouts);
   const funded = view.funded.slice(0, RECENT.funded);
-  const side = payouts.length > 0 || funded.length > 0;
+  const empty = work.length === 0 && funded.length === 0;
   const seeAll = (href: string, label: string) => (
     <Link href={href} className="inline-flex min-h-11 items-center rounded-sm text-[13.5px] font-semibold text-white/60 underline-offset-4 hover:text-white hover:underline">
       {label} <span aria-hidden="true">&nbsp;→</span>
@@ -109,16 +105,34 @@ function Overview({ view, named }: { view: ProfileView; named: boolean }) {
 
   return (
     <div className="space-y-10">
-      {named ? null : (
-        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[22px] border border-accent-line bg-accent-soft px-5 py-4 text-[14px] text-white/80">
-          <span aria-hidden="true" className="size-2 rounded-full bg-accent" />
-          Your public page is off until you choose a display name. Your activity already counts; the name puts it on a page you can share.
-        </p>
-      )}
-      {work.length === 0 && !side ? (
-        <EmptyActivity text="Nothing here yet. Your approved posts, payouts and the campaigns you fund will build up this page, one receipt at a time." />
+      {named ? (
+        <IdentityCard
+          view={view}
+          identity={false}
+          actions={({ primary, secondary }) => (
+            <>
+              <Link href={profilePath(view.pubkey)} className={primary}>
+                View public page <span aria-hidden="true">→</span>
+              </Link>
+              <ShareButton path={profilePath(view.pubkey)} className={secondary} />
+            </>
+          )}
+        />
       ) : (
-        <div className={side ? "grid grid-cols-1 gap-10 xl:grid-cols-[minmax(0,1fr)_minmax(320px,400px)] xl:gap-12" : undefined}>
+        <>
+          <EmptyActivity
+            text="Your public page is off until you choose a display name. Your activity already counts; the name puts it on a page you can share."
+            cta={{ href: `${profileTabPath("settings")}#profile`, label: "Set a display name" }}
+          />
+          <IdentityCard view={view} identity={false} />
+        </>
+      )}
+      {empty ? (
+        named ? (
+          <EmptyActivity text="Nothing here yet. Your approved posts, payouts and the campaigns you fund build up this page, one receipt at a time." />
+        ) : null
+      ) : (
+        <div className={funded.length > 0 && work.length > 0 ? "grid grid-cols-1 gap-10 xl:grid-cols-[minmax(0,1fr)_minmax(300px,380px)] xl:gap-12" : "space-y-10"}>
           {work.length > 0 ? (
             <ProfileSection
               id="recent-work"
@@ -126,26 +140,13 @@ function Overview({ view, named }: { view: ProfileView; named: boolean }) {
               count={view.approvedCount}
               action={view.approvedCount > work.length ? seeAll(profileTabPath("submissions"), "All submissions") : undefined}
             >
-              <ReceiptGrid items={work} label="Latest approved posts" />
+              <ReceiptGrid items={work} label="Latest approved posts" columns={2} />
             </ProfileSection>
-          ) : (
-            <ProfileSection id="recent-work" title="Approved work">
-              <EmptyActivity text="No approved posts yet. Each one shows up here as a receipt, with its payout." />
+          ) : null}
+          {funded.length > 0 ? (
+            <ProfileSection id="recent-funded" title="Campaigns funded" small={work.length > 0} count={view.fundedCount} action={seeAll("/campaigns", "Your campaigns")}>
+              <FundedGrid items={funded} now={now} className={work.length > 0 ? undefined : "sm:grid-cols-2 lg:grid-cols-3"} />
             </ProfileSection>
-          )}
-          {side ? (
-            <div className="space-y-10">
-              {payouts.length > 0 ? (
-                <ProfileSection id="recent-payouts" title="Payouts" count={view.payoutCount}>
-                  <PayoutLedger payouts={payouts} />
-                </ProfileSection>
-              ) : null}
-              {funded.length > 0 ? (
-                <ProfileSection id="recent-funded" title="Campaigns funded" count={view.fundedCount} action={seeAll("/campaigns", "Your campaigns")}>
-                  <FundedGrid items={funded} now={now} />
-                </ProfileSection>
-              ) : null}
-            </div>
           ) : null}
         </div>
       )}
@@ -162,13 +163,11 @@ function Submissions({ rows }: { rows: MySubmissionRow[] }) {
   );
 }
 
-/** The Settings tab, built inline so the form and the sections are elements of the page itself. */
-async function settings(pubkey: string, params: Search) {
+/** The Settings tab, called rather than rendered, so the form and the sections are elements of the page itself. */
+function settingsTab({ pubkey, params, profile, x }: { pubkey: string; params: Search; profile: OwnProfile | null; x: { xUserId: string; connectedAt: Date } | null }) {
   const raw = params.next;
   const next = typeof raw === "string" ? safeNext(raw) : null;
-  const profile = await getOwnProfile(pubkey);
   const saved = profile?.displayName != null;
-  const x = await xAccountFor(pubkey);
   const xOutcome = xOutcomeSchema.safeParse(params.x);
   const notice = xNotice(xOutcome.success ? xOutcome.data : null, { signedIn: true, connected: x !== null });
 
@@ -179,7 +178,7 @@ async function settings(pubkey: string, params: Search) {
         <SettingsSection
           id="profile"
           title={saved ? "Profile" : "Who is behind this wallet?"}
-          lead="Your name and bio go on a public page with your approved work and payouts. Telegram, city and country are only seen by you and the Proofwork operator, to reach you about your bounties. All of it is optional: nothing here is needed to submit, review or fund."
+          lead="Your name and bio go on a public page with your approved work, your payouts and the listed campaigns you funded. All of it is optional: nothing here is needed to submit, review or fund."
         >
           <ProfileForm
             pubkey={pubkey}

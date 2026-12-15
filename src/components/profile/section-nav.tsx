@@ -21,7 +21,7 @@ export function SectionNav({ sections }: { sections: ReadonlyArray<{ id: string;
     const pick = () => {
       const atFoot = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2;
       const id = atFoot && last ? last : sections.find((s) => visible.get(s.id))?.id;
-      if (id) setCurrent(id);
+      setCurrent(id ?? null);
     };
     const io = new IntersectionObserver(
       (entries) => {
@@ -39,8 +39,12 @@ export function SectionNav({ sections }: { sections: ReadonlyArray<{ id: string;
   }, [sections]);
 
   return (
-    <nav aria-label="Settings sections" className="-mx-4 overflow-x-auto px-4 [scrollbar-width:none] md:mx-0 md:px-0 lg:sticky lg:top-10 lg:self-start lg:overflow-visible">
-      <ul className="flex min-w-max gap-2 lg:min-w-0 lg:flex-col lg:gap-0.5">
+    // Below lg the chips scroll sideways; the right edge fades out so a cut-off chip reads as "more this way".
+    <nav
+      aria-label="Settings sections"
+      className="-mx-4 overflow-x-auto px-4 [mask-image:linear-gradient(to_right,#000_calc(100%-3rem),transparent)] [scrollbar-width:none] md:mx-0 md:px-0 lg:sticky lg:top-10 lg:self-start lg:overflow-visible lg:[mask-image:none]"
+    >
+      <ul className="flex min-w-max gap-2 pr-10 lg:min-w-0 lg:flex-col lg:gap-0.5 lg:pr-0">
         {sections.map((s, i) => {
           const active = current === s.id;
           return (
