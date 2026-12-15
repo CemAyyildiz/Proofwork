@@ -93,8 +93,38 @@ export async function signAndSubmit(
   }
 }
 
+export type SignOutcome =
+  | ReturnOutcome
+  /** The fresh prepare read another amount or funder than the panel shows: nothing was signed. */
+  | { kind: "changed"; prepared: PreparedReturn }
+  /** The fresh prepare was refused: nothing was built to sign. */
+  | { kind: "prepare_failed"; message: string };
+
+/** The line for a fresh prepare whose figures differ from the ones the resolver confirmed. */
+export const CHANGED_NOTICE = "The escrow changed since this was shown. Check the amount and receiver, then press Sign and return again. Nothing was signed.";
+
+/**
+ * Prepare again, then sign and submit. Trustless Work's transaction expires
+ * about 2 minutes after it is built, so it is built right before the wallet
+ * asks, not when the panel opened. The wallet signs only figures the panel
+ * already showed: different ones stop here.
+ */
+export async function prepareSignAndSubmit(
+  shown: Pick<PreparedReturn, "amount" | "funder">,
+  deps: Parameters<typeof signAndSubmit>[1] & { prepare: () => Promise<PreparedReturn> },
+): Promise<SignOutcome> {
+  let fresh: PreparedReturn;
+  try {
+    fresh = await deps.prepare();
+  } catch (e) {
+    return { kind: "prepare_failed", message: message(e) };
+  }
+  if (fresh.amount !== shown.amount || fresh.funder !== shown.funder) return { kind: "changed", prepared: fresh };
+  return signAndSubmit(fresh, deps);
+}
+
 /** The line shown for an outcome that is not a return. */
-export function describeOutcome(o: Exclude<ReturnOutcome, { kind: "returned" }>): { tone: "muted" | "fail"; text: string } {
+export function describeOutcome(o: Exclude<SignOutcome, { kind: "returned" }>): { tone: "muted" | "fail"; text: string } {
   switch (o.kind) {
     case "cancelled":
       return { tone: "muted", text: "Signature cancelled in your wallet. Nothing was sent." };
@@ -102,19 +132,23 @@ export function describeOutcome(o: Exclude<ReturnOutcome, { kind: "returned" }>)
       return { tone: "fail", text: `${clause(o.message)}. Nothing was sent.` };
     case "unknown":
       return { tone: "fail", text: `The return may have reached the chain; refresh to see (${o.message}).` };
+    case "changed":
+      return { tone: "fail", text: CHANGED_NOTICE };
+    case "prepare_failed":
+      return { tone: "fail", text: describePrepareFailure(o.message) };
   }
 }
 
 type Notice = { tone: "muted" | "fail"; text: string };
 
 /**
- * Where the panel goes after an outcome that is not a return. A cancel or a
- * refusal before sending leaves the same transaction to sign again; an
- * unknown answer or an expired one does not, so the return is prepared again.
+ * Where the panel goes after an outcome that is not a return. "Sign and
+ * return" builds a fresh transaction on every press, so the confirm panel
+ * stays with its figures for anything that sent nothing, an expired signature
+ * included. Only an unknown answer, which may be on chain, starts over.
  */
-export function afterOutcome(o: Exclude<ReturnOutcome, { kind: "returned" }>): { phase: "idle" | "confirm"; keepPrepared: boolean } {
-  const rebuild = o.kind === "unknown" || (o.kind === "not_sent" && o.expired === true);
-  return rebuild ? { phase: "idle", keepPrepared: false } : { phase: "confirm", keepPrepared: true };
+export function afterOutcome(o: Exclude<SignOutcome, { kind: "returned" }>): { phase: "idle" | "confirm"; keepPrepared: boolean } {
+  return o.kind === "unknown" ? { phase: "idle", keepPrepared: false } : { phase: "confirm", keepPrepared: true };
 }
 
 /**
@@ -131,11 +165,13 @@ export function RemainderReturn({ campaignId, resolver }: { campaignId: string; 
   const [notice, setNotice] = useState<Notice | null>(null);
   const [done, setDone] = useState<{ txHash: string; amount: string } | null>(null);
 
+  const prepareCall = () => remainderCall<PreparedReturn>(campaignId, { action: "prepare" });
+
   async function prepare() {
     setPhase("preparing");
     setNotice(null);
     try {
-      setPrepared(await remainderCall<PreparedReturn>(campaignId, { action: "prepare" }));
+      setPrepared(await prepareCall());
       setPhase("confirm");
     } catch (e) {
       const text = message(e);
@@ -145,21 +181,24 @@ export function RemainderReturn({ campaignId, resolver }: { campaignId: string; 
     }
   }
 
-  async function signAndReturn(op: PreparedReturn) {
+  async function signAndReturn(shown: PreparedReturn) {
     setPhase("signing");
     setNotice(null);
-    const outcome = await signAndSubmit(op, {
+    const outcome = await prepareSignAndSubmit(shown, {
+      prepare: prepareCall,
       sign: (xdr) => signTransaction(resolver, xdr),
       submit: (body) => remainderCall<{ txHash: string }>(campaignId, { action: "submit", ...body }),
     });
     if (outcome.kind === "returned") {
-      setDone({ txHash: outcome.txHash, amount: op.amount });
+      setDone({ txHash: outcome.txHash, amount: shown.amount });
       return;
     }
     setNotice(describeOutcome(outcome));
     const next = afterOutcome(outcome);
     setPhase(next.phase);
     if (!next.keepPrepared) setPrepared(null);
+    else if (outcome.kind === "changed") setPrepared(outcome.prepared);
+    if (outcome.kind === "prepare_failed" && alreadyReturned(outcome.message)) router.refresh();
   }
 
   if (done) {

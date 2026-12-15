@@ -6,7 +6,8 @@ import { EXPIRED_MESSAGE } from "@/lib/errors";
 vi.mock("@/wallet/kit", () => ({ signTransaction: async () => "" }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => undefined }) }));
 
-const { afterOutcome, alreadyReturned, describeOutcome, describePrepareFailure, remainderCall, RemainderRequestError, RemainderReturn, signAndSubmit } = await import(
+const { afterOutcome, alreadyReturned, CHANGED_NOTICE, describeOutcome, describePrepareFailure, prepareSignAndSubmit, remainderCall, RemainderRequestError, RemainderReturn, signAndSubmit } =
+  await import(
   "@/components/workspace/remainder-return"
 );
 
@@ -79,6 +80,43 @@ describe("signAndSubmit", () => {
   });
 });
 
+describe("prepareSignAndSubmit", () => {
+  const SHOWN = { amount: "12.5", funder: "G_FUNDER" };
+  const FRESH = { opId: "op_1", unsignedXdr: "xdr_fresh", ...SHOWN };
+
+  it("prepares again right before the wallet asks and signs the fresh XDR, not the one the panel opened with", async () => {
+    const order: string[] = [];
+    const prepare = vi.fn(async () => (order.push("prepare"), FRESH));
+    const d = deps({ sign: async () => (order.push("sign"), "signed_fresh") });
+    expect(await prepareSignAndSubmit(SHOWN, { prepare, ...d })).toEqual({ kind: "returned", txHash: HASH });
+    expect(order).toEqual(["prepare", "sign"]);
+    expect(d.sign).toHaveBeenCalledWith("xdr_fresh");
+    expect(d.submit).toHaveBeenCalledWith({ opId: "op_1", signedXdr: "signed_fresh" });
+  });
+
+  it.each([
+    ["amount", { ...FRESH, amount: "10" }],
+    ["funder", { ...FRESH, funder: "G_OTHER" }],
+  ])("a different %s from the fresh prepare signs nothing and hands back the new figures", async (_, fresh) => {
+    const d = deps();
+    expect(await prepareSignAndSubmit(SHOWN, { prepare: async () => fresh, ...d })).toEqual({ kind: "changed", prepared: fresh });
+    expect(d.sign).not.toHaveBeenCalled();
+    expect(d.submit).not.toHaveBeenCalled();
+  });
+
+  it("a refused fresh prepare signs nothing and carries the server's message", async () => {
+    const d = deps();
+    const prepare = () => Promise.reject(new RemainderRequestError("the remainder was already returned (tx abc)", 409));
+    expect(await prepareSignAndSubmit(SHOWN, { prepare, ...d })).toEqual({ kind: "prepare_failed", message: "the remainder was already returned (tx abc)" });
+    expect(d.sign).not.toHaveBeenCalled();
+  });
+
+  it("after a fresh prepare, the sign and submit outcomes are the same as before", async () => {
+    const outcome = await prepareSignAndSubmit(SHOWN, { prepare: async () => FRESH, ...deps({ sign: () => Promise.reject({ code: -4, message: "User declined access" }) }) });
+    expect(outcome).toEqual({ kind: "cancelled" });
+  });
+});
+
 describe("remainderCall", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -95,11 +133,19 @@ describe("remainderCall", () => {
 });
 
 describe("afterOutcome", () => {
-  it("keeps the prepared return for a cancel or a refusal, rebuilds after an expired or unknown one", () => {
+  it("keeps the confirm panel for anything that sent nothing, an expired signature included; starts over only after an unknown answer", () => {
     expect(afterOutcome({ kind: "cancelled" })).toEqual({ phase: "confirm", keepPrepared: true });
     expect(afterOutcome({ kind: "not_sent", message: "wallet locked" })).toEqual({ phase: "confirm", keepPrepared: true });
-    expect(afterOutcome({ kind: "not_sent", message: EXPIRED_MESSAGE, expired: true })).toEqual({ phase: "idle", keepPrepared: false });
+    expect(afterOutcome({ kind: "not_sent", message: EXPIRED_MESSAGE, expired: true })).toEqual({ phase: "confirm", keepPrepared: true });
+    expect(afterOutcome({ kind: "changed", prepared: { ...OP, amount: "10", funder: "G_FUNDER" } })).toEqual({ phase: "confirm", keepPrepared: true });
+    expect(afterOutcome({ kind: "prepare_failed", message: "withdraw_remaining changed concurrently; retry" })).toEqual({ phase: "confirm", keepPrepared: true });
     expect(afterOutcome({ kind: "unknown", message: "fetch failed" })).toEqual({ phase: "idle", keepPrepared: false });
+  });
+
+  it("a changed escrow or a refused fresh prepare says nothing was signed or built, never that it may be on chain", () => {
+    expect(describeOutcome({ kind: "changed", prepared: { ...OP, amount: "10", funder: "G_FUNDER" } })).toEqual({ tone: "fail", text: CHANGED_NOTICE });
+    expect(CHANGED_NOTICE).toContain("Nothing was signed.");
+    expect(describeOutcome({ kind: "prepare_failed", message: "the escrow is empty." })).toEqual({ tone: "fail", text: "Return not prepared: the escrow is empty." });
   });
 });
 
