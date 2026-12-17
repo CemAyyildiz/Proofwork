@@ -13,6 +13,8 @@ vi.mock("@/db/client", () => ({
     return h.db;
   },
 }));
+// The export is rate limited per wallet (route-limits.test.ts); this file is about what it returns.
+vi.mock("@/lib/ratelimit", () => ({ enforce: async () => undefined, limiters: {} }));
 vi.mock("@/lib/current-user", async () => {
   const { AppError: E } = await import("@/lib/errors");
   return {

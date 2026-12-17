@@ -1,6 +1,7 @@
 import "server-only";
 import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
+import { PLAIN, PLAIN_LINES, PLAIN_TEXT } from "@/domain/plain-text";
 import { db, type Db } from "@/db/client";
 import { campaigns, payouts, profiles, submissions, xAccounts } from "@/db/schema";
 import { isCountryCode, PROFILE_LIMITS, TELEGRAM_PATTERN } from "@/domain/profile";
@@ -15,15 +16,6 @@ import { countSubmissionsByCampaign } from "./submission-counts";
  * the session wallet. `profileView` selects the public columns by name, so
  * a contact field cannot reach a public page by accident.
  */
-/**
- * No control characters and no format characters (`\p{Cf}`: bidi overrides
- * and isolates, zero-width spaces and joiners, BOM), which can reorder a name
- * or make it look blank in a headline or a page title.
- */
-const PLAIN_TEXT = /^[^\p{Cc}\p{Cf}]*$/u;
-/** The same, except that a bio may break lines. */
-const PLAIN_LINES = /^[^\p{Cf}\u0000-\u0009\u000b-\u001f\u007f-\u009f]*$/u;
-const PLAIN = "no control or invisible formatting characters";
 
 /** An optional field: missing, null or blank all mean "not given". */
 function optional<T extends z.ZodType>(inner: T) {

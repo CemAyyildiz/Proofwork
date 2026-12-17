@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { isAllowedOrigin } from "@/config/env";
 import { AppError, httpStatus, isAppError, type ErrorCode } from "./errors";
-import { log } from "./logger";
+import { describeError, log } from "./logger";
 import { enforce, limiters } from "./ratelimit";
 
 /** `application/json`, with a charset parameter or without. */
@@ -129,7 +129,7 @@ export function errorResponse(e: unknown): Response {
   if (isAppError(e)) {
     return NextResponse.json({ error: e.code, message: e.message, details: clientDetails(e) }, { status: httpStatus(e.code) });
   }
-  log.error("unhandled route error", { err: e instanceof Error ? e.message : String(e) });
+  log.error("unhandled route error", { err: describeError(e) });
   return NextResponse.json({ error: "INTERNAL", message: "internal error" }, { status: 500 });
 }
 

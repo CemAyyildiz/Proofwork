@@ -31,5 +31,6 @@ export const POST = jsonRoute(createCampaignSchema, async (input) => {
 
 export const GET = jsonRoute(z.object({}), async () => {
   const user = await requireUserRole("funder");
+  await enforce(limiters.admin, `campaign-list:${user.pubkey}`);
   return { campaigns: await listCampaignsForFunder(user.pubkey) };
 });

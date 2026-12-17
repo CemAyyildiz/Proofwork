@@ -1,10 +1,10 @@
 import "server-only";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, countDistinct, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, countDistinct, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { env } from "@/config/env";
 import { db, type Db } from "@/db/client";
-import { campaigns, decisions, submissions, xAccountLinks, xAccounts } from "@/db/schema";
+import { accounts, campaigns, decisions, submissions, xAccountLinks, xAccounts } from "@/db/schema";
 import { pubkeySchema } from "@/domain/wallet-auth";
 import { returnSlugSchema, xUserIdSchema, type XOutcome } from "@/domain/x-connect";
 import { AppError, isAppError, isUniqueViolation } from "@/lib/errors";
@@ -43,6 +43,16 @@ export async function bindXAccount(pubkey: string, xUserId: string, conn: Db = d
     // The history row opens with the binding or not at all.
     await conn.transaction(async (tx) => {
       await assertNotBlocked(pk, tx);
+      // A block follows the X account: one a blocked wallet held, now or before, cannot move to a fresh wallet.
+      const tainted = (
+        await tx
+          .select({ pubkey: xAccountLinks.pubkey })
+          .from(xAccountLinks)
+          .innerJoin(accounts, eq(accounts.pubkey, xAccountLinks.pubkey))
+          .where(and(eq(xAccountLinks.xUserId, id), ne(xAccountLinks.pubkey, pk), isNotNull(accounts.blockedAt)))
+          .limit(1)
+      )[0];
+      if (tainted) throw conflict("x_taken");
       const [bound] = await tx.insert(xAccounts).values({ pubkey: pk, xUserId: id }).returning({ connectedAt: xAccounts.connectedAt });
       await tx.insert(xAccountLinks).values({ id: newId("xln"), pubkey: pk, xUserId: id, linkedAt: bound?.connectedAt ?? new Date() });
     });
@@ -81,6 +91,8 @@ export async function xAccountFor(pubkey: string, conn: Db = db, lock = false): 
 export async function unbindXAccount(actor: { pubkey: string }, conn: Db = db): Promise<void> {
   const pk = pubkeySchema.parse(actor.pubkey);
   await conn.transaction(async (tx) => {
+    // A blocked wallet keeps its X account, so the account stays taken and the block cannot be left behind with the wallet.
+    await assertNotBlocked(pk, tx);
     const bound = (await tx.select().from(xAccounts).where(eq(xAccounts.pubkey, pk)).limit(1).for("update"))[0];
     if (!bound) throw AppError.conflict("no X account connected");
 

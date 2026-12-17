@@ -1,5 +1,5 @@
 import type { Instrumentation } from "next";
-import { log } from "@/lib/logger";
+import { describeError, log } from "@/lib/logger";
 
 /**
  * Every server error Next.js captures (render, route handler, server action,
@@ -18,6 +18,6 @@ export const onRequestError: Instrumentation.onRequestError = (err, request, con
     method: request.method,
     digest,
     name: error?.name ?? typeof err,
-    message: (error?.message ?? String(err)).slice(0, 500),
+    message: describeError(err).slice(0, 500),
   });
 };

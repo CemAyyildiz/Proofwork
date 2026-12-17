@@ -71,7 +71,7 @@ const ROWS: Row[] = [
   {
     what: "Funder access requests (team and note), roles and their change log",
     why: "To decide who can fund or review campaigns.",
-    who: "You and the operator.",
+    who: "The team name: anyone, on the campaigns you fund. The note, your roles and the change log: you and the operator.",
     erase: "Not erasable.",
   },
   {

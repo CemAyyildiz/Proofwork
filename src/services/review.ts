@@ -170,7 +170,7 @@ export async function reviewQueue(conn: Db = db, publicSources: ReadonlySet<stri
 }
 
 export const decideSchema = z.object({
-  submissionId: z.string().min(1),
+  submissionId: z.string().min(1).max(64),
   signals: signalsSchema,
   reasonCode: reasonCodeSchema,
   note: z.string().trim().min(3).max(1000),
@@ -274,6 +274,15 @@ export async function decide(
     if (actor.pubkey === row.c.funderPubkey || actor.pubkey === row.c.disputeResolverPubkey) {
       throw AppError.forbidden("campaign roles cannot review their own campaign");
     }
+    // A reviewer cannot enter a campaign, but a wallet that entered can be made a reviewer later: it must not judge its rivals.
+    const entered = (
+      await conn
+        .select({ id: submissions.id })
+        .from(submissions)
+        .where(and(eq(submissions.campaignId, row.c.id), eq(submissions.contributorPubkey, actor.pubkey), isNull(submissions.withdrawnAt)))
+        .limit(1)
+    )[0];
+    if (entered) throw AppError.forbidden("you entered this campaign, so you cannot review its submissions");
   }
 
   if (row.c.closedAt) throw AppError.conflict("campaign is closed");
@@ -610,7 +619,7 @@ export async function requestAppeal(submissionId: string, actor: { pubkey: strin
   await assertNotBlocked(actor.pubkey, conn);
   const row = (
     await conn
-      .select({ s: submissions, closedAt: campaigns.closedAt })
+      .select({ s: submissions, closedAt: campaigns.closedAt, sealed: campaigns.founderSealedReview })
       .from(submissions)
       .innerJoin(campaigns, eq(campaigns.id, submissions.campaignId))
       .where(eq(submissions.id, submissionId))
@@ -620,6 +629,8 @@ export async function requestAppeal(submissionId: string, actor: { pubkey: strin
   const { s } = row;
   if (s.contributorPubkey !== actor.pubkey) throw AppError.forbidden("not your submission");
   if (row.closedAt) throw AppError.conflict("campaign is closed");
+  // A sealed round is final and one per submission: an appeal here could never be decided, and the campaign could never close.
+  if (row.sealed) throw AppError.conflict("a founder-sealed decision is final; this campaign has no re-review");
   // The close's confirm would re-reject the appeal without a re-review.
   if (await closeInFlight(s.campaignId, conn)) throw AppError.conflict("campaign is closing");
   if (s.postRemovedAt) throw AppError.conflict("post was removed from X");

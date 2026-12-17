@@ -292,7 +292,8 @@ export class TrustlessWorkAdapter implements EscrowPort {
     // The body's status is never proof of success (callers verify on chain),
     // but an explicit FAILED is the provider rejecting the tx: surface it.
     if (r.status === "FAILED") {
-      throw new AppError("ESCROW", `transaction failed: ${r.message ?? "no reason given"}`, { txHash });
+      // The provider's own words stay in the details, which are logged and never sent to the browser.
+      throw new AppError("ESCROW", "the network rejected the transaction; nothing was changed", { txHash, reason: r.message ?? "no reason given" });
     }
     return r.contractId ? { txHash, contractId: r.contractId } : { txHash };
   }

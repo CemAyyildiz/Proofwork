@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Keypair } from "@stellar/stellar-sdk";
 import { eq } from "drizzle-orm";
 import { createElement, type ReactElement, type ReactNode } from "react";
@@ -119,6 +120,8 @@ async function addCampaign(n: number, fields: { prizes?: string[]; closedAt?: Da
 }
 
 let seq = 0;
+/** A transaction hash of its own for each recorded row: the database holds one decision and one release per hash. */
+const hashOf = (key: string) => createHash("sha256").update(key).digest("hex");
 async function addSubmission(pubkey: string, campaignId: string, fields: Partial<typeof submissions.$inferInsert> = {}): Promise<string> {
   const id = `sub_${++seq}`;
   await conn.insert(submissions).values({
@@ -148,7 +151,7 @@ async function decide(submissionId: string, outcome: "PASS" | "FAIL"): Promise<s
     canonicalJson: "{}",
     decisionHash: "h".repeat(64),
     ledgerKey: `pw:${id}`,
-    txHash: "t".repeat(64),
+    txHash: hashOf(`dec:${id}`),
   });
   await conn
     .update(submissions)
@@ -157,7 +160,7 @@ async function decide(submissionId: string, outcome: "PASS" | "FAIL"): Promise<s
   return id;
 }
 
-async function pay(submissionId: string, txHash = "f".repeat(64)): Promise<void> {
+async function pay(submissionId: string, txHash = hashOf(`pay:${submissionId}`)): Promise<void> {
   await conn.insert(payouts).values({ id: `pay_${++seq}`, submissionId, amount: "5", status: "released", releaseTxHash: txHash, releasedAt: new Date() });
   await conn.update(submissions).set({ status: "paid" }).where(eq(submissions.id, submissionId));
 }
@@ -191,7 +194,7 @@ async function fillWallet(pubkey: string, campaignId: string): Promise<string> {
     canonicalJson: "{}",
     decisionHash: "h".repeat(64),
     ledgerKey: `pw:rev_${seq}`,
-    txHash: "r".repeat(64),
+    txHash: hashOf(`rev:${seq}`),
   });
   const round = `sr_${++seq}`;
   await conn.insert(sealedReviews).values({
@@ -237,7 +240,7 @@ describe("mySubmissions", () => {
     const rows = await mySubmissions(A, conn);
     expect(rows.map((r) => r.campaign.slug)).toEqual(["camp-3", "camp-2", "camp-1"]);
     expect(rows.map((r) => r.state.kind)).toEqual(["in-review", "not-passed", "paid"]);
-    expect(rows[2]?.state).toMatchObject({ kind: "paid", releaseTxHash: "f".repeat(64) });
+    expect(rows[2]?.state).toMatchObject({ kind: "paid", releaseTxHash: hashOf(`pay:${paid}`) });
   });
 
   it("gives a winner pass without a place 'not selected' once every place is given after the deadline", async () => {
@@ -291,7 +294,7 @@ describe("/profile?tab=submissions", () => {
     expect(html).toContain('href="/c/camp-2"');
     expect(text(html)).toContain("In review");
     expect(text(html)).toContain("Paid");
-    expect(html).toContain("f".repeat(64));
+    expect(html).toContain(hashOf(`pay:${paid}`));
   });
 });
 

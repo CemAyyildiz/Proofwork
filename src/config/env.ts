@@ -240,6 +240,10 @@ function load(): Env {
     if (sameHost(env.HORIZON_URL, NETWORKS.testnet.horizonUrl)) throw new Error("Invalid environment: HORIZON_URL is the testnet Horizon on mainnet");
     if (sameHost(env.SOROBAN_RPC_URL, NETWORKS.testnet.sorobanRpcUrl)) throw new Error("Invalid environment: SOROBAN_RPC_URL is the testnet RPC on mainnet");
     if (sameHost(env.TW_BASE_URL, NETWORKS.testnet.twBaseUrl)) throw new Error("Invalid environment: TW_BASE_URL is the Trustless Work testnet host on mainnet");
+    // Every money check reads these hosts, and one carries the Trustless Work key: never in cleartext.
+    for (const [name, url] of [["HORIZON_URL", env.HORIZON_URL], ["SOROBAN_RPC_URL", env.SOROBAN_RPC_URL], ["TW_BASE_URL", env.TW_BASE_URL]] as const) {
+      if (new URL(url).protocol !== "https:") throw new Error(`Invalid environment: ${name} must be an https:// URL on mainnet`);
+    }
     // Custody (AD-3): the remainder goes back through Proofwork's own resolver key, so mainnet pins it.
     if (!env.DEFAULT_DISPUTE_RESOLVER_PUBKEY) throw new Error("Invalid environment: DEFAULT_DISPUTE_RESOLVER_PUBKEY is required on mainnet");
     // Founder-sealed review makes the founder wallet the release signer; on mainnet only the funder releases.

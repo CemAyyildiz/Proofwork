@@ -7,6 +7,7 @@ import { funderCapsLock, withAdvisoryLock } from "@/db/advisory-lock";
 import { db, type Db } from "@/db/client";
 import { campaigns, escrowOps, type Campaign, type EscrowOp } from "@/db/schema";
 import type { SubmissionCounts } from "@/domain/campaign-status";
+import { PLAIN, PLAIN_LINES, PLAIN_TEXT, plainLines } from "@/domain/plain-text";
 import { largestPrize, prizeSum, prizesSchema } from "@/domain/prizes";
 import { assessFunding, describeMissing, type FundingReadiness, type FundingStep } from "@/domain/funding-readiness";
 import { assertPositiveAmount, fromStroops, isTwAmount, toStroops } from "@/escrow/amount";
@@ -42,8 +43,8 @@ const amount = z.string().trim().refine((v) => {
  */
 export const createCampaignSchema = z
   .object({
-    title: z.string().trim().min(3).max(100),
-    brief: z.string().trim().min(20).max(4000),
+    title: z.string().trim().min(3).max(100).regex(PLAIN_TEXT, PLAIN),
+    brief: plainLines(z.string().trim().min(20).max(4000).regex(PLAIN_LINES, PLAIN)),
     prizes: prizesSchema,
     // Rejected, not dropped: a client still sending a per-post reward is told the mode is gone.
     rewardAmount: z.never({ error: "per-post campaigns can no longer be created; set prizes by place instead" }).optional(),
@@ -273,10 +274,19 @@ async function assertEscrowMatches(escrow: EscrowPort, contractId: string, c: Ca
     throw new AppError("ESCROW", `the deployed escrow does not match this campaign (${wrong.join(", ")}); nothing was built`, { contractId, fields: wrong });
   }
   // The app funds an escrow once. Money already there came from a transaction it did not prepare.
-  if (toStroops(e.balance) !== 0n) {
+  // Dust is not that: anyone can send a contract a fraction of a cent, and it must not lock the funder out.
+  if (!isDust(toStroops(e.balance), toStroops(c.budget))) {
     throw AppError.conflict(`the escrow already holds ${fromStroops(toStroops(e.balance))} USDC from a transaction this app did not record; contact the operator`);
   }
 }
+
+/**
+ * Under one cent of USDC, and under the campaign's budget: an amount no fund
+ * of this app's can be (a fund is the whole budget), so an escrow holding it
+ * is treated as unfunded. Anything from a cent up still stops a second fund.
+ */
+export const ESCROW_DUST_STROOPS = 100_000n;
+const isDust = (balance: bigint, budget: bigint) => balance < ESCROW_DUST_STROOPS && balance < budget;
 
 /** Record the deployed contract id; the op carries it from prepare or the submit body. */
 function deployConfirmed(campaignId: string, conn: Db): OnConfirmed {
@@ -508,7 +518,8 @@ export async function abandonCampaign(campaignId: string, actor: { pubkey: strin
     log.warn("escrow read failed before abandon", { campaignId, err: e instanceof Error ? e.message : String(e) });
     throw new AppError("ESCROW", "couldn't read the escrow, try again");
   }
-  if (toStroops(balance) !== 0n) {
+  // Dust a stranger sent stays in the contract: it was never the funder's, and no fund of this app's is in it (checked below).
+  if (!isDust(toStroops(balance), toStroops(c.budget))) {
     throw AppError.conflict(`the escrow holds ${fromStroops(toStroops(balance))} USDC, so this campaign cannot be abandoned`);
   }
   // One statement decides: a fund sent or confirmed since the checks above leaves the row as it is.

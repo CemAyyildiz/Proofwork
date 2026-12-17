@@ -327,4 +327,20 @@ describe("a budget Trustless Work funded a stroop short", () => {
     state.balance = "0.4099998";
     await expect(award([w(1, 1)])).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/cannot cover/) });
   });
+
+  it("no new place while a submission is still in review; a place already on chain is still finished", async () => {
+    await contest(2);
+    await conn.insert(submissions).values({ id: "sub_wait", shortId: "wait", campaignId: CAMPAIGN, contributorPubkey: "G_WAIT", workUrl: "https://x.com/a/status/99", status: "appealed" });
+    await expect(award([w(1, 1)])).rejects.toMatchObject({ code: "CONFLICT", message: "1 submission(s) still in review; give places once they are decided" });
+    expect(await appends()).toEqual([]);
+    expect(await conn.select().from(payouts)).toEqual([]);
+
+    await conn.update(submissions).set({ status: "rejected" }).where(eq(submissions.id, "sub_wait"));
+    await expect(award([w(1, 1)])).resolves.toMatchObject({ appended: 1 });
+
+    // Another one goes back to review: the place already given is resumed, a new one waits.
+    await conn.update(submissions).set({ status: "appealed" }).where(eq(submissions.id, "sub_wait"));
+    await expect(award([w(1, 1)])).resolves.toMatchObject({ appended: 0 });
+    await expect(award([w(2, 2)])).rejects.toMatchObject({ code: "CONFLICT" });
+  });
 });

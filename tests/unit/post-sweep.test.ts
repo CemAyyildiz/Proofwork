@@ -389,6 +389,36 @@ describe("sweepPosts: answers", () => {
   });
 });
 
+describe("sweepPosts: X answering not found for most of a lookup", () => {
+  it("holds those rows back unchanged, records the posts X still finds, and logs an error", async () => {
+    // Six in-flight rows already missing for 15 minutes: one more not-found answer would remove and withdraw each.
+    for (let n = 1; n <= 6; n++) await sub(n, { missing: at(-15 * MIN), checked: at(-15 * MIN), onX: false });
+    await sub(7);
+    await sub(8);
+    const logs = captureLogs();
+    const counts = await sweepPosts(reader, conn, T0);
+    expect(counts).toEqual({ checked: 2, live: 2, missing: 0, hidden: 0, removed: 0, failed: 6 });
+    for (let n = 1; n <= 6; n++) {
+      expect(await row(`sub_${n}`)).toMatchObject({ status: "pending", postRemovedAt: null, withdrawnAt: null, postMissingAt: at(-15 * MIN), postCheckedAt: at(-15 * MIN) });
+    }
+    expect((await row("sub_7"))?.postCheckedAt).toEqual(T0);
+    expect(logs()).toContain('"msg":"post sweep held back removals: X reported most of a lookup not found","batch":0,"gone":6,"answered":8');
+  });
+
+  it("a few deletions among many live posts are still removed", async () => {
+    for (let n = 1; n <= 4; n++) await sub(n, { missing: at(-15 * MIN), checked: at(-15 * MIN), onX: false });
+    for (let n = 5; n <= 12; n++) await sub(n);
+    const counts = await sweepPosts(reader, conn, T0);
+    expect(counts).toMatchObject({ removed: 4, live: 8, failed: 0 });
+    expect(await row("sub_1")).toMatchObject({ status: "rejected", withdrawnAt: T0 });
+  });
+
+  it("fewer than five not-found rows are never held, even when they are the whole lookup", async () => {
+    for (let n = 1; n <= 4; n++) await sub(n, { missing: at(-15 * MIN), checked: at(-15 * MIN), onX: false });
+    expect(await sweepPosts(reader, conn, T0)).toMatchObject({ removed: 4, failed: 0 });
+  });
+});
+
 describe("sweepPosts: acceptance", () => {
   it("250 due posts: X is called 3 times and every answered row is checked now", async () => {
     for (let n = 1; n <= 250; n++) await sub(n);

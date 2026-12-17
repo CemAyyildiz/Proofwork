@@ -15,7 +15,15 @@ function makeLimiter(name: LimiterName, requests: number, windowSeconds: number)
     const redis = new Redis({ url: env.UPSTASH_REDIS_REST_URL, token: env.UPSTASH_REDIS_REST_TOKEN });
     // The testnet and mainnet deployments share one Redis; the network keeps their counters apart.
     const upstash = new Ratelimit({ redis, limiter: Ratelimit.slidingWindow(requests, `${windowSeconds} s`), prefix: `pw:${env.STELLAR_NETWORK}` });
-    return { name, limit: (key) => upstash.limit(key) };
+    return {
+      name,
+      async limit(key) {
+        const answer = await upstash.limit(key);
+        // The library gives up on a slow Redis after 5 s and answers `success: true`. That request was not counted: it is a failed backend, not a pass.
+        if (answer.reason === "timeout") throw new Error("Upstash did not answer in time");
+        return answer;
+      },
+    };
   }
   if (env.NODE_ENV === "production") {
     throw new Error("Upstash rate limiting is required in production (UPSTASH_REDIS_REST_URL / _TOKEN)");

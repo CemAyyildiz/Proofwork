@@ -323,6 +323,11 @@ async function planApproval(
   // A refused new pick, or a blocked funder with new picks, leaves the new picks out; the resumed ones finish first.
   const isNew = (r: FunderSubmissionRow) => !r.payout && !milestoneOf(state.milestones, r.submission);
   let refusal: AppError | null = chosen.some(isNew) && (await blockState(actor.pubkey, conn)) ? walletBlocked() : null;
+  // A place given now is gone for a submission still waiting for its review or re-review, so new places wait for those.
+  if (!refusal && winners && chosen.some(isNew)) {
+    const inReview = await countInReview(campaignId, conn);
+    if (inReview > 0) refusal = AppError.conflict(`${inReview} submission(s) still in review; give places once they are decided`);
+  }
   for (const r of chosen) {
     if (refusal) break;
     if (!isNew(r)) continue;
@@ -766,15 +771,20 @@ export async function confirmReleaseOp(
  * yet; its lease covers that gap. Unselected PASS submissions (`decided`, no
  * payout) do not block: the remainder comes back to the funder.
  */
-async function closeBlocker(c: Campaign, conn: Db): Promise<string | null> {
-  if (leaseLive(c)) return "payout run in progress";
-  const inReview =
+async function countInReview(campaignId: string, conn: Db): Promise<number> {
+  return (
     (
       await conn
         .select({ n: sql<number>`count(*)::int` })
         .from(submissions)
-        .where(and(eq(submissions.campaignId, c.id), inArray(submissions.status, ["pending", "appealed"])))
-    )[0]?.n ?? 0;
+        .where(and(eq(submissions.campaignId, campaignId), inArray(submissions.status, ["pending", "appealed"])))
+    )[0]?.n ?? 0
+  );
+}
+
+async function closeBlocker(c: Campaign, conn: Db): Promise<string | null> {
+  if (leaseLive(c)) return "payout run in progress";
+  const inReview = await countInReview(c.id, conn);
   return inReview > 0 ? `${inReview} submission(s) still in review; decide them first` : null;
 }
 

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
  * key prefix carries the network so testnet and mainnet, which share one
  * Redis, never share a count. The Upstash clients are swapped for recorders.
  */
-const made = vi.hoisted(() => ({ limiters: [] as Array<{ prefix: unknown }>, redis: [] as Array<{ url: unknown }> }));
+const made = vi.hoisted(() => ({ limiters: [] as Array<{ prefix: unknown }>, redis: [] as Array<{ url: unknown }>, answer: { success: true } as { success: boolean; reason?: string } }));
 
 vi.mock("@upstash/redis", () => ({
   Redis: class {
@@ -22,7 +22,7 @@ vi.mock("@upstash/ratelimit", () => ({
         made.limiters.push(opts);
       }
       async limit() {
-        return { success: true };
+        return made.answer;
       }
     },
     { slidingWindow: () => "window" },
@@ -34,6 +34,7 @@ async function limitersFor(over: Record<string, string>) {
   vi.unstubAllEnvs();
   made.limiters = [];
   made.redis = [];
+  made.answer = { success: true };
   vi.stubEnv("DATABASE_URL", "postgres://u:p@localhost/db");
   vi.stubEnv("TW_API_KEY", "k".repeat(16));
   vi.stubEnv("PLATFORM_ADMIN_SECRET", Keypair.random().secret());
@@ -82,5 +83,17 @@ describe("rate limiter in production", () => {
     void limiters.auth;
     expect(made.redis).toEqual([expect.objectContaining({ url: "https://kv.example" })]);
     expect(made.limiters).toEqual([expect.objectContaining({ prefix: "pw:testnet" })]);
+  });
+
+  it("a Redis that did not answer in time is a failed backend, not a pass", async () => {
+    const limiters = await limitersFor({ STELLAR_NETWORK: "testnet", NEXT_PUBLIC_STELLAR_NETWORK: "testnet", UPSTASH_REDIS_REST_URL: "https://redis.example", UPSTASH_REDIS_REST_TOKEN: "t" });
+    const { enforce } = await import("@/lib/ratelimit");
+    // What @upstash/ratelimit resolves with after its own 5 s timeout: the request was never counted.
+    made.answer = { success: true, reason: "timeout" };
+    await expect(enforce(limiters.submit, "k")).rejects.toMatchObject({ code: "UNAVAILABLE" });
+    made.answer = { success: false };
+    await expect(enforce(limiters.submit, "k")).rejects.toMatchObject({ code: "RATE_LIMITED" });
+    made.answer = { success: true };
+    await expect(enforce(limiters.submit, "k")).resolves.toBeUndefined();
   });
 });
