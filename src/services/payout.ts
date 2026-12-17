@@ -328,7 +328,8 @@ async function planApproval(
     if (!isNew(r)) continue;
     refusal = (await blockState(r.submission.contributorPubkey, conn))
       ? blockedContributor(r.submission.shortId)
-      : postRefusal(await checkSubmissionPost(r.submission.id, postAuthor, conn), r.submission.shortId);
+      : (postRefusal(await checkSubmissionPost(r.submission.id, postAuthor, conn), r.submission.shortId) ??
+        (await receiverRefusal(escrow, r.submission)));
   }
   const run = refusal ? chosen.filter((r) => !isNew(r)) : chosen;
   const missing = run.filter((r) => !milestoneOf(state.milestones, r.submission));
@@ -641,6 +642,24 @@ function closeConfirmed(campaignId: string, conn: Db): OnConfirmed {
 }
 
 /**
+ * Why `s`'s contributor cannot be paid now, or null. The trustline was checked
+ * when the post was submitted, but a wallet can drop it or be merged away
+ * since: its release would fail on chain, and a milestone that cannot be
+ * released keeps the campaign from closing. A read that fails refuses too,
+ * with nothing changed.
+ */
+async function receiverRefusal(escrow: EscrowPort, s: Submission): Promise<AppError | null> {
+  let ready: boolean;
+  try {
+    ready = await escrow.canReceive(s.contributorPubkey);
+  } catch (e) {
+    log.warn("receiver check failed", { shortId: s.shortId, err: e instanceof Error ? e.message : String(e) });
+    return new AppError("LEDGER", `${s.shortId}: couldn't check the contributor's wallet on Stellar, try again`, undefined, { cause: e });
+  }
+  return ready ? null : AppError.conflict(`${s.shortId}: the contributor's wallet has no USDC trustline now, so it cannot be paid`);
+}
+
+/**
  * A release goes by milestone index, so before one is built the escrow is
  * read on chain and the milestone at that index must be this submission's:
  * its description starts `<shortId> `, it pays the submission's contributor
@@ -706,6 +725,9 @@ export async function prepareReleaseOp(
           keyParts: [kind, campaignId, idx],
           build: async () => {
             await assertReleaseTarget(escrow, contractId, idx, s, p.amount);
+            // A release to a wallet that lost its trustline fails on chain: refuse before the funder signs it.
+            const cannotPay = await receiverRefusal(escrow, s);
+            if (cannotPay) throw cannotPay;
             const built = await escrow.buildRelease(contractId, c.releaseSignerPubkey ?? c.funderPubkey, [idx]);
             const u = built[0];
             if (!u) throw new AppError("ESCROW", "provider returned no transaction");

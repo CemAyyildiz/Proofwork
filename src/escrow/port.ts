@@ -142,4 +142,11 @@ export interface EscrowPort {
    * transaction may have caused it.
    */
   txSucceeded(txHash: string): Promise<boolean>;
+  /**
+   * True when `address` can be paid from an escrow now: the account exists and
+   * holds an authorized trustline for the escrow's asset. A release to any
+   * other account fails on chain, and a milestone that cannot be released
+   * keeps its campaign from closing. Throws when the network gives no answer.
+   */
+  canReceive(address: string): Promise<boolean>;
 }

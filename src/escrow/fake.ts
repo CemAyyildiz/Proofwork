@@ -227,6 +227,14 @@ export class FakeEscrow implements EscrowPort {
     return this.landed.has(txHash);
   }
 
+  /** Wallets that cannot be paid, as one that dropped its trustline; `"down"` makes the read fail. */
+  readonly cannotReceive = new Set<string>();
+  receiverRead: "normal" | "down" = "normal";
+  async canReceive(address: string): Promise<boolean> {
+    if (this.receiverRead === "down") throw new Error("account read failed");
+    return !this.cannotReceive.has(address);
+  }
+
   private milestone(s: EscrowState, i: number): EscrowMilestone {
     const m = s.milestones[i];
     if (!m) throw new Error(`milestone ${i} not found`);

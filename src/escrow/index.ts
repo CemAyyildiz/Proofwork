@@ -5,6 +5,7 @@ import { NETWORKS } from "@/config/network";
 import { db } from "@/db/client";
 import { advisoryLock, DECISION_LEDGER_LOCK } from "@/db/advisory-lock";
 import { HorizonDecisionLedger } from "@/ledger/decision-ledger";
+import { hasUsdcTrustline } from "@/wallet/onboarding";
 import { sorobanEscrowReader } from "./chain-read";
 import { horizonTxLanded } from "./horizon";
 import type { EscrowPort } from "./port";
@@ -47,6 +48,7 @@ function wire(): Wiring {
       deployer: env.TW_DEPLOYER,
       chain: sorobanEscrowReader(env.SOROBAN_RPC_URL, new Asset("USDC", env.USDC_ISSUER).contractId(networkPassphrase)),
       txLanded: horizonTxLanded(env.HORIZON_URL),
+      receiverReady: (address) => hasUsdcTrustline(address, { horizonUrl: env.HORIZON_URL, usdcIssuer: env.USDC_ISSUER }),
     }),
     ledger,
     platformKeys: { admin: platformAdmin.publicKey(), ops: platformOps.publicKey(), ledger: ledger.publicKey },

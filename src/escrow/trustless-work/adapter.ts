@@ -28,6 +28,8 @@ export interface TrustlessWorkAdapterOptions {
   networkPassphrase: string;
   /** Horizon's word on a transaction (`horizonTxLanded`). Without it `txSucceeded` refuses to answer. */
   txLanded?: TxLandedReader;
+  /** Whether an account can be paid the escrow's asset (`hasUsdcTrustline`). Without it `canReceive` refuses to answer. */
+  receiverReady?: (address: string) => Promise<boolean>;
   /** The factory a deploy must call and the escrow code it may install. Without it deploys are refused. */
   deployer?: DeployerPin | null;
   /** Reads an escrow from the ledger, not from TW (`sorobanEscrowReader`): the source of every check that guards money. */
@@ -48,6 +50,7 @@ export class TrustlessWorkAdapter implements EscrowPort {
   private readonly ops: Keypair;
   private readonly passphrase: string;
   private readonly txLanded: TxLandedReader | undefined;
+  private readonly receiverReady: ((address: string) => Promise<boolean>) | undefined;
   private readonly deployer: DeployerPin | null;
   /** USDC's Stellar Asset Contract on this network: the escrow's trustline and the token a fund moves. */
   private readonly usdcToken: string;
@@ -62,6 +65,7 @@ export class TrustlessWorkAdapter implements EscrowPort {
     this.ops = o.platformOps;
     this.passphrase = o.networkPassphrase;
     this.txLanded = o.txLanded;
+    this.receiverReady = o.receiverReady;
     this.deployer = o.deployer ?? null;
     this.usdcToken = new Asset("USDC", o.usdcIssuer).contractId(o.networkPassphrase);
     this.chain = o.chain;
@@ -307,6 +311,11 @@ export class TrustlessWorkAdapter implements EscrowPort {
   async txSucceeded(txHash: string): Promise<boolean> {
     if (!this.txLanded) throw new AppError("ESCROW", "no transaction reader configured; cannot confirm a transaction landed");
     return this.txLanded(txHash);
+  }
+
+  async canReceive(address: string): Promise<boolean> {
+    if (!this.receiverReady) throw new AppError("ESCROW", "no account reader configured; cannot check a receiver");
+    return this.receiverReady(address);
   }
 
   /**
