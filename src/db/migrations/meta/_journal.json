@@ -176,6 +176,13 @@
       "when": 1797502821915,
       "tag": "0024_app_role",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1797505270127,
+      "tag": "0025_indexes_and_checks",
+      "breakpoints": true
     }
   ]
 }
