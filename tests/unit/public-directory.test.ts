@@ -5,7 +5,7 @@ import { accounts, campaigns, decisions, escrowOps, funderRequests, payouts, sub
 import { campaignFacts, campaignPayouts, latestDecisionEvidence, latestDecisionId, publicDirectory, publicTotals, recentPayouts } from "@/services/public-directory";
 import { idempotencyKey } from "@/lib/ids";
 import { approveKeyParts, deliverKeyParts } from "@/services/op-keys";
-import { makeTestDb } from "./db";
+import { asOwner, makeTestDb } from "./db";
 
 vi.mock("server-only", () => ({}));
 
@@ -164,8 +164,8 @@ describe("an unlisted campaign", () => {
     await addDecision("d_test", test, HASH);
     await addPayout("p_live", live, "released", HASH, "10");
     await addPayout("p_test", test, "released", HASH, "0.6");
-    await conn.update(decisions).set({ decidedAt: new Date(1_000) }).where(eq(decisions.id, "d_live"));
-    await conn.update(decisions).set({ decidedAt: new Date(2_000) }).where(eq(decisions.id, "d_test"));
+    await asOwner(conn, async () => void (await conn.update(decisions).set({ decidedAt: new Date(1_000) }).where(eq(decisions.id, "d_live"))));
+    await asOwner(conn, async () => void (await conn.update(decisions).set({ decidedAt: new Date(2_000) }).where(eq(decisions.id, "d_test"))));
 
     expect((await publicDirectory(conn)).map((r) => r.id)).toEqual(["c_live"]);
     expect((await recentPayouts(10, conn)).map((p) => p.campaignSlug)).toEqual(["slug-c_live"]);
@@ -184,7 +184,7 @@ describe("latestDecisionId", () => {
     await addDecision("d_old", s1, HASH);
     await addDecision("d_new", s2, HASH);
     await addDecision("d_unsent", s3, null);
-    const at = (id: string, ms: number) => conn.update(decisions).set({ decidedAt: new Date(ms) }).where(eq(decisions.id, id));
+    const at = (id: string, ms: number) => asOwner(conn, async () => void (await conn.update(decisions).set({ decidedAt: new Date(ms) }).where(eq(decisions.id, id))));
     await at("d_old", 1_000);
     await at("d_new", 2_000);
     await at("d_unsent", 3_000);
@@ -206,8 +206,8 @@ describe("latestDecisionEvidence", () => {
     const s2 = await addSubmission("c_a", "paid");
     await addDecision("d_a", s1, "d".repeat(64));
     await addDecision("d_other", s2, "e".repeat(64));
-    await conn.update(decisions).set({ canonicalJson: '{"v":1}', decidedAt: new Date(1_000) }).where(eq(decisions.id, "d_a"));
-    await conn.update(decisions).set({ decidedAt: new Date(500) }).where(eq(decisions.id, "d_other"));
+    await asOwner(conn, async () => void (await conn.update(decisions).set({ canonicalJson: '{"v":1}', decidedAt: new Date(1_000) }).where(eq(decisions.id, "d_a"))));
+    await asOwner(conn, async () => void (await conn.update(decisions).set({ decidedAt: new Date(500) }).where(eq(decisions.id, "d_other"))));
     const op = (id: string, key: string, kind: typeof escrowOps.$inferInsert.kind, status: typeof escrowOps.$inferInsert.status, txHash: string | null, ms: number) =>
       conn.insert(escrowOps).values({ id, campaignId: "c_a", kind, idempotencyKey: key, payload: {}, status, txHash, updatedAt: new Date(ms) });
     const deliver = idempotencyKey(deliverKeyParts("c_a", s1));
@@ -239,7 +239,7 @@ describe("latestDecisionEvidence", () => {
     await addCampaign("c_a", FUNDER);
     await addDecision("d_1", await addSubmission("c_a", "decided"), "a".repeat(64));
     await addDecision("d_2", await addSubmission("c_a", "decided"), "b".repeat(64));
-    await conn.update(decisions).set({ decidedAt: new Date(1_000) });
+    await asOwner(conn, async () => void (await conn.update(decisions).set({ decidedAt: new Date(1_000) })));
     expect((await latestDecisionEvidence(conn))?.id).toBe("d_2");
   });
 

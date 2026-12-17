@@ -9,7 +9,7 @@ import { log } from "@/lib/logger";
 import { createSubmission, type FundingSourceReader, type PostAuthorReader, type TrustlineReader } from "@/services/submission";
 import { XApi } from "@/x/api";
 import { FakeX } from "@/x/fake";
-import { makeTestDb } from "./db";
+import { asOwner, makeTestDb } from "./db";
 import { fakeFetch, type FakeReply } from "./fake-fetch";
 
 const CONTRIBUTOR = { pubkey: "GCDSL5MRXQ44BWITRLP23BUUKH3OA4ITCLYAMNDDASH4BGONXKWY2NX5" };
@@ -258,7 +258,7 @@ describe("createSubmission refusals", () => {
     await addCampaign(2);
     await conn.insert(roleGrants).values({ pubkey: CONTRIBUTOR.pubkey, role: "reviewer", campaignId: "cmp_2" });
     await expect(submitAs(CONTRIBUTOR.pubkey)).resolves.toMatchObject({ status: "pending" });
-    await conn.delete(submissions);
+    await asOwner(conn, async () => void (await conn.delete(submissions)));
     await conn.insert(roleGrants).values({ pubkey: CONTRIBUTOR.pubkey, role: "reviewer", campaignId: "cmp_1" });
     await expect(submitAs(CONTRIBUTOR.pubkey)).rejects.toMatchObject({ code: "FORBIDDEN" });
   });

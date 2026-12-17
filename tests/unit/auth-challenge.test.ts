@@ -4,7 +4,7 @@ import { sql } from "drizzle-orm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
 import { accounts, authNonces } from "@/db/schema";
-import { makeTestDb } from "./db";
+import { asOwner, makeTestDb } from "./db";
 
 /**
  * Wallet login end to end: the nonce services on a real (in-process)
@@ -183,7 +183,7 @@ describe("account registration", () => {
   });
 
   it("fails the sign-in without a session cookie when the account cannot be written", async () => {
-    await conn.execute(sql`drop table "account"`);
+    await asOwner(conn, async () => void (await conn.execute(sql`drop table "account"`)));
     const res = await signInVia(Keypair.random());
     expect(res.status).toBeGreaterThanOrEqual(500);
     expect(world.jar.has(COOKIE)).toBe(false);

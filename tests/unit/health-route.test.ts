@@ -3,7 +3,7 @@ import { sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
 import { jobRuns } from "@/db/schema";
-import { makeTestDb } from "./db";
+import { asOwner, makeTestDb } from "./db";
 
 /**
  * GET /api/health through the real handler: the in-process database with
@@ -155,7 +155,7 @@ describe("GET /api/health", () => {
     ["Trustless Work refuses the key", async () => void (world.twStatus = 401), "trustless-work"],
     ["a server account is under 10 XLM", async () => void (world.xlmBalance = "10.5000000"), "balance:platform-admin"],
     ["the sweep finished two hours ago", async () => void (await conn.update(jobRuns).set({ finishedAt: new Date(Date.now() - 2 * 3_600_000) })), "post-sweep"],
-    ["the sweep never finished", async () => void (await conn.delete(jobRuns)), "post-sweep"],
+    ["the sweep never finished", async () => asOwner(conn, async () => void (await conn.delete(jobRuns))), "post-sweep"],
   ];
 
   it.each(fullOnly)("answers 503 to the bearer when %s; the public check stays 200", async (_label, breakIt, name) => {
@@ -174,7 +174,7 @@ describe("GET /api/health", () => {
   const both: Array<[string, () => Promise<void>, string]> = [
     [
       "the database misses the newest migration",
-      async () => void (await conn.execute(sql`delete from drizzle.__drizzle_migrations where created_at = (select max(created_at) from drizzle.__drizzle_migrations)`)),
+      async () => asOwner(conn, async () => void (await conn.execute(sql`delete from drizzle.__drizzle_migrations where created_at = (select max(created_at) from drizzle.__drizzle_migrations)`))),
       "schema",
     ],
     [
@@ -203,7 +203,7 @@ describe("GET /api/health", () => {
   });
 
   it("is ok when the database is a migration ahead of the build", async () => {
-    await conn.execute(sql`insert into drizzle.__drizzle_migrations (hash, created_at) values ('next', 9999999999999)`);
+    await asOwner(conn, async () => void (await conn.execute(sql`insert into drizzle.__drizzle_migrations (hash, created_at) values ('next', 9999999999999)`)));
     const r = await route();
     expect((await call(r)).status).toBe(200);
     const body = (await (await call(r, `Bearer ${SECRET}`)).json()) as Report;

@@ -7,7 +7,7 @@ import { confirmDeploy, confirmFund, prepareDeploy, prepareFund, submissionCount
 import { approveForPayout, approveWinners, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp, type Winner } from "@/services/payout";
 import { POST_RECHECK_MS } from "@/domain/post-state";
 import { FakeX } from "@/x/fake";
-import { makeTestDb } from "./db";
+import { asOwner, makeTestDb } from "./db";
 import { LIMITS, openGate } from "./funder-wallet";
 import type { PostAuthorReader } from "@/services/submission";
 
@@ -219,7 +219,7 @@ describe("approveWinners", () => {
     });
     expect((await escrow.getEscrow(contractId)).milestones[0]?.disputed).toBe(false);
 
-    await conn.delete(submissions).where(eq(submissions.id, "sub_late"));
+    await asOwner(conn, async () => void (await conn.delete(submissions).where(eq(submissions.id, "sub_late"))));
     await expect(confirmClose({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).resolves.toMatchObject({ txHash: expect.any(String) });
     expect((await escrow.getEscrow(contractId)).milestones[0]?.disputed).toBe(true);
     const row = (await conn.select().from(campaigns).where(eq(campaigns.id, CAMPAIGN)))[0];

@@ -11,7 +11,7 @@ import { AppError } from "@/lib/errors";
 import { sweepPosts, type PostsStatusReader } from "@/services/post-check";
 import { reviewQueue } from "@/services/review";
 import { FakeX } from "@/x/fake";
-import { makeTestDb } from "./db";
+import { asOwner, makeTestDb } from "./db";
 
 vi.mock("server-only", () => ({}));
 
@@ -347,7 +347,7 @@ describe("sweepPosts: answers", () => {
     await sub(2);
     const vanishing: PostsStatusReader = async (ids) => {
       // The row disappears while X answers: its guarded write finds nothing.
-      await conn.delete(submissions).where(eq(submissions.id, "sub_1"));
+      await asOwner(conn, async () => void (await conn.delete(submissions).where(eq(submissions.id, "sub_1"))));
       return x.postsStatus(ids);
     };
     const logs = captureLogs();
