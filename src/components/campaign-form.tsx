@@ -235,7 +235,7 @@ export function CampaignForm({
           )}
           <span className="mt-2 block text-[13px] leading-relaxed text-white/60">
             Proofwork&apos;s resolver key, kept in a wallet and never on the server. After you close the campaign, it signs the return of what is left in
-            the escrow, and that transaction can only pay your wallet.{" "}
+            the escrow. Proofwork builds that transaction to pay your wallet only; the escrow contract itself lets the resolver name the destination.{" "}
             <a href="/custody" target="_blank" rel="noreferrer" className="text-white/75 underline decoration-white/30 underline-offset-4 hover:text-text">
               Custody and fees{"\u00a0"}↗
             </a>

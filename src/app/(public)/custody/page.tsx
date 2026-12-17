@@ -108,11 +108,11 @@ export default function CustodyPage() {
                   ],
                   [
                     "Cannot",
-                    "Release a payout, withdraw the budget, or move any amount out of the escrow. A payout line pays nobody until you release it, and the release you sign names the wallet it pays.",
+                    "Release a payout, withdraw the budget, or move any amount out of the escrow. A payout line pays nobody until you release it. The release you sign names the escrow and the line's number, not the wallet. Before it hands you a release to sign, Proofwork's server reads the line from the chain and refuses unless it holds the reviewed contributor's wallet and the campaign's amount; anyone can read the same line from the contract.",
                   ],
                   [
                     "Return of the remainder",
-                    "After you close, the dispute resolver key signs the return of the unspent budget. The transaction is built with your wallet as its only destination. Proofwork keeps that key in a wallet, never on a server, so the return is signed by a person and is not instant.",
+                    "After you close, the dispute resolver key signs the return of the unspent budget. Proofwork builds the transaction with your wallet as its only destination and refuses to sign any other; the escrow contract itself would let the resolver name another one, so this step rests on Proofwork. Proofwork keeps that key in a wallet, never on a server, so the return is signed by a person and is not instant.",
                   ],
                 ]}
               />
