@@ -162,6 +162,27 @@
       "when": 1796923899826,
       "tag": "0022_job_run",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1797369009369,
+      "tag": "0023_db_timeouts",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1797502821915,
+      "tag": "0024_app_role",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1797505270127,
+      "tag": "0025_indexes_and_checks",
+      "breakpoints": true
     }
   ]
 }

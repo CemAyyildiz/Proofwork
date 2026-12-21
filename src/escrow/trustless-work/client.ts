@@ -310,6 +310,8 @@ export class TrustlessWorkClient {
         method,
         headers: { "content-type": "application/json", "x-api-key": this.apiKey },
         body: body === undefined ? null : JSON.stringify(body),
+        // fetch re-sends custom headers to wherever a redirect points: the API key must not leave this host.
+        redirect: "error",
         signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
       });
       // The body read can abort too (timeout, dropped connection): same failure as connect.

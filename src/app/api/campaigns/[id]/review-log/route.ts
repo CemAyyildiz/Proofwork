@@ -3,6 +3,7 @@ import { toCsv } from "@/lib/csv";
 import { AppError } from "@/lib/errors";
 import { requireUser } from "@/lib/current-user";
 import { errorResponse } from "@/lib/http";
+import { enforce, limiters } from "@/lib/ratelimit";
 import { REVIEW_LOG_COLUMNS, reviewLog } from "@/services/review";
 
 export const runtime = "nodejs";
@@ -22,6 +23,8 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
       throw AppError.validation("invalid request", { issues: parsed.error.issues.map((i) => ({ path: i.path, message: i.message })) });
     }
     const user = await requireUser(parsed.data.id);
+    // The export joins every decision of the campaign: counted per wallet, like the operator's reads.
+    await enforce(limiters.admin, `review-log:${user.pubkey}`);
     const { campaign, rows } = await reviewLog(parsed.data.id, user);
     const headers = { "Cache-Control": "no-store" };
     if (parsed.data.format === "json") {

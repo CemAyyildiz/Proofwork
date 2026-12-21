@@ -323,12 +323,18 @@ async function planApproval(
   // A refused new pick, or a blocked funder with new picks, leaves the new picks out; the resumed ones finish first.
   const isNew = (r: FunderSubmissionRow) => !r.payout && !milestoneOf(state.milestones, r.submission);
   let refusal: AppError | null = chosen.some(isNew) && (await blockState(actor.pubkey, conn)) ? walletBlocked() : null;
+  // A place given now is gone for a submission still waiting for its review or re-review, so new places wait for those.
+  if (!refusal && winners && chosen.some(isNew)) {
+    const inReview = await countInReview(campaignId, conn);
+    if (inReview > 0) refusal = AppError.conflict(`${inReview} submission(s) still in review; give places once they are decided`);
+  }
   for (const r of chosen) {
     if (refusal) break;
     if (!isNew(r)) continue;
     refusal = (await blockState(r.submission.contributorPubkey, conn))
       ? blockedContributor(r.submission.shortId)
-      : postRefusal(await checkSubmissionPost(r.submission.id, postAuthor, conn), r.submission.shortId);
+      : (postRefusal(await checkSubmissionPost(r.submission.id, postAuthor, conn), r.submission.shortId) ??
+        (await receiverRefusal(escrow, r.submission)));
   }
   const run = refusal ? chosen.filter((r) => !isNew(r)) : chosen;
   const missing = run.filter((r) => !milestoneOf(state.milestones, r.submission));
@@ -641,6 +647,24 @@ function closeConfirmed(campaignId: string, conn: Db): OnConfirmed {
 }
 
 /**
+ * Why `s`'s contributor cannot be paid now, or null. The trustline was checked
+ * when the post was submitted, but a wallet can drop it or be merged away
+ * since: its release would fail on chain, and a milestone that cannot be
+ * released keeps the campaign from closing. A read that fails refuses too,
+ * with nothing changed.
+ */
+async function receiverRefusal(escrow: EscrowPort, s: Submission): Promise<AppError | null> {
+  let ready: boolean;
+  try {
+    ready = await escrow.canReceive(s.contributorPubkey);
+  } catch (e) {
+    log.warn("receiver check failed", { shortId: s.shortId, err: e instanceof Error ? e.message : String(e) });
+    return new AppError("LEDGER", `${s.shortId}: couldn't check the contributor's wallet on Stellar, try again`, undefined, { cause: e });
+  }
+  return ready ? null : AppError.conflict(`${s.shortId}: the contributor's wallet has no USDC trustline now, so it cannot be paid`);
+}
+
+/**
  * A release goes by milestone index, so before one is built the escrow is
  * read on chain and the milestone at that index must be this submission's:
  * its description starts `<shortId> `, it pays the submission's contributor
@@ -706,6 +730,9 @@ export async function prepareReleaseOp(
           keyParts: [kind, campaignId, idx],
           build: async () => {
             await assertReleaseTarget(escrow, contractId, idx, s, p.amount);
+            // A release to a wallet that lost its trustline fails on chain: refuse before the funder signs it.
+            const cannotPay = await receiverRefusal(escrow, s);
+            if (cannotPay) throw cannotPay;
             const built = await escrow.buildRelease(contractId, c.releaseSignerPubkey ?? c.funderPubkey, [idx]);
             const u = built[0];
             if (!u) throw new AppError("ESCROW", "provider returned no transaction");
@@ -744,15 +771,20 @@ export async function confirmReleaseOp(
  * yet; its lease covers that gap. Unselected PASS submissions (`decided`, no
  * payout) do not block: the remainder comes back to the funder.
  */
-async function closeBlocker(c: Campaign, conn: Db): Promise<string | null> {
-  if (leaseLive(c)) return "payout run in progress";
-  const inReview =
+async function countInReview(campaignId: string, conn: Db): Promise<number> {
+  return (
     (
       await conn
         .select({ n: sql<number>`count(*)::int` })
         .from(submissions)
-        .where(and(eq(submissions.campaignId, c.id), inArray(submissions.status, ["pending", "appealed"])))
-    )[0]?.n ?? 0;
+        .where(and(eq(submissions.campaignId, campaignId), inArray(submissions.status, ["pending", "appealed"])))
+    )[0]?.n ?? 0
+  );
+}
+
+async function closeBlocker(c: Campaign, conn: Db): Promise<string | null> {
+  if (leaseLive(c)) return "payout run in progress";
+  const inReview = await countInReview(c.id, conn);
   return inReview > 0 ? `${inReview} submission(s) still in review; decide them first` : null;
 }
 

@@ -8,7 +8,15 @@ import { env } from "@/config/env";
  * HMAC-signed session cookie. Payload is public-key + expiry only; roles are
  * always re-read from the database so a revoked grant takes effect at once.
  */
-const COOKIE = "pw_session";
+/**
+ * `__Host-` in production: the browser then accepts the cookie only from this
+ * exact host over HTTPS, with no Domain. Without it a page on another
+ * proofwork.online subdomain (the testnet site) could set a cookie of the same
+ * name for the parent domain and have it sent here. The prefix needs HTTPS, so
+ * local development keeps the plain name.
+ */
+// Read from process.env, not `env`: importing this module must not validate the environment (build safety).
+const COOKIE = process.env.NODE_ENV === "production" ? "__Host-pw_session" : "pw_session";
 const TTL_SECONDS = 60 * 60 * 24;
 
 /**
@@ -22,6 +30,8 @@ const payloadSchema = z.object({
   exp: z.number().int(),
   iat: z.number().int(),
   iatMs: z.number().int().optional(),
+  /** The network the token was issued for: a testnet session is not a mainnet one, whatever secret signed it. */
+  net: z.enum(["testnet", "mainnet"]),
 });
 export type Session = z.infer<typeof payloadSchema>;
 
@@ -36,7 +46,7 @@ function sign(data: string): string {
 
 export function encodeSession(pk: string, now = Date.now()): string {
   // `iatMs`: a sign-in in the same second as a logout must not count as revoked by it.
-  const payload: Session = { pk, iat: Math.floor(now / 1000), iatMs: Math.floor(now), exp: Math.floor(now / 1000) + TTL_SECONDS };
+  const payload: Session = { pk, iat: Math.floor(now / 1000), iatMs: Math.floor(now), exp: Math.floor(now / 1000) + TTL_SECONDS, net: env.STELLAR_NETWORK };
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
   return `${body}.${sign(body)}`;
 }
@@ -52,6 +62,7 @@ export function decodeSession(token: string | undefined, now = Date.now()): Sess
   const parsed = payloadSchema.safeParse(JSON.parse(Buffer.from(body, "base64url").toString("utf8")));
   if (!parsed.success) return null;
   if (parsed.data.exp * 1000 < now) return null;
+  if (parsed.data.net !== env.STELLAR_NETWORK) return null;
   return parsed.data;
 }
 

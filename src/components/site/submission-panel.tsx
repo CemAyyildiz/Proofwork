@@ -215,7 +215,7 @@ export function Timeline({
   blocked?: boolean;
 }) {
   const s = mine.submission;
-  const view = timelineView(mine, c.open);
+  const view = timelineView(mine, c.closedAt === null);
   const { recorded, unrecorded, reReviewPending, canAppeal, paid } = view;
   const latest = recorded.at(-1) ?? null;
   const shownUrl = s.workUrl.replace(/^https:\/\//, "");

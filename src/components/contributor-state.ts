@@ -25,7 +25,12 @@ export interface TimelineView {
   paid: (Payout & { releaseTxHash: string }) | null;
 }
 
-export function timelineView(mine: MySubmission, campaignOpen: boolean): TimelineView {
+/**
+ * `appealsOpen` is the server's rule (`requestAppeal`): a re-review can be
+ * asked until the campaign is closed, not only until its deadline, since most
+ * rejections on a winner campaign are recorded after the deadline.
+ */
+export function timelineView(mine: MySubmission, appealsOpen: boolean): TimelineView {
   const { submission: s, decisions, payout } = mine;
   const recorded = decisions.filter((d) => d.txHash !== null);
   const unrecorded = recorded.length < decisions.length;
@@ -35,7 +40,7 @@ export function timelineView(mine: MySubmission, campaignOpen: boolean): Timelin
     recorded,
     unrecorded,
     reReviewPending: s.status === "appealed" && !unrecorded,
-    canAppeal: s.status === "rejected" && !unrecorded && latest?.outcome === "FAIL" && decisions.length < 2 && campaignOpen,
+    canAppeal: s.status === "rejected" && !unrecorded && latest?.outcome === "FAIL" && decisions.length < 2 && appealsOpen,
     paid: payout && releaseTxHash ? { ...payout, releaseTxHash } : null,
   };
 }

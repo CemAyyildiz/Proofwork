@@ -117,6 +117,11 @@ describe("server environment per network", () => {
     expect((await load("mainnet", "mainnet")).env.SOROBAN_RPC_URL).toBe("https://mainnet.sorobanrpc.com");
     expect((await load("mainnet", "mainnet", { SOROBAN_RPC_URL: "https://rpc.example.org" })).env.SOROBAN_RPC_URL).toBe("https://rpc.example.org");
     await expect(load("mainnet", "mainnet", { SOROBAN_RPC_URL: "https://soroban-testnet.stellar.org/" })).rejects.toThrow(/SOROBAN_RPC_URL is the testnet RPC on mainnet/);
+    // Cleartext is refused on mainnet for every host a money check reads; testnet may still point at a local one.
+    await expect(load("mainnet", "mainnet", { SOROBAN_RPC_URL: "http://rpc.example.org" })).rejects.toThrow(/SOROBAN_RPC_URL must be an https:\/\/ URL on mainnet/);
+    await expect(load("mainnet", "mainnet", { HORIZON_URL: "http://horizon.example.org" })).rejects.toThrow(/HORIZON_URL must be an https:\/\/ URL on mainnet/);
+    await expect(load("mainnet", "mainnet", { TW_BASE_URL: "http://tw.example.org" })).rejects.toThrow(/TW_BASE_URL must be an https:\/\/ URL on mainnet/);
+    expect((await load("testnet", undefined, { SOROBAN_RPC_URL: "http://localhost:8000" })).env.SOROBAN_RPC_URL).toBe("http://localhost:8000");
   });
 
   it("refuses a server network that differs from the one the bundle was built for", async () => {

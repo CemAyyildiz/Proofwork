@@ -14,7 +14,7 @@ export default function WorkspaceError({ error, retry }: { error: Error & { dige
           This page didn&apos;t load.
         </p>
         <p className="mt-4 text-[15px] leading-relaxed text-white/60">
-          Usually a slow network or a Stellar hiccup. Nothing was signed or sent. Try again in a moment.
+          Usually a slow network or a Stellar hiccup. If you just signed something in your wallet, it may still have reached the chain: check the campaign before you sign again.
         </p>
         {error.digest ? <p className="mt-3 font-mono text-[12px] text-white/60">ref {error.digest}</p> : null}
         <div className="mt-7 flex flex-wrap gap-3">

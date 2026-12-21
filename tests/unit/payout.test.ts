@@ -9,7 +9,7 @@ import { STALE_SUBMITTED_MS } from "@/services/escrow-ops";
 import { POST_RECHECK_MS } from "@/domain/post-state";
 import { FakeX } from "@/x/fake";
 import { AppError } from "@/lib/errors";
-import { makeTestDb } from "./db";
+import { asOwner, makeTestDb } from "./db";
 import { LIMITS, openGate } from "./funder-wallet";
 import type { PostAuthorReader } from "@/services/submission";
 
@@ -709,12 +709,56 @@ describe("approval re-checks each chosen post before any chain call", () => {
     const { ids } = await setup(1);
     await approveChecked(ids);
     // As after a run that appended, then lost its payout write.
-    await conn.delete(payouts);
+    await asOwner(conn, async () => void (await conn.delete(payouts)));
     x.failPosts();
     const asked = x.lookedUp.length;
     await expect(approveChecked(ids)).resolves.toMatchObject({ appended: 0 });
     expect(x.lookedUp).toHaveLength(asked);
     expect((await payoutOf("sub_1"))?.status).toBe("approved");
+  });
+});
+
+describe("a contributor who can no longer be paid", () => {
+  const approveLive = (ids: string[]) => approveForPayout(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn, livePost);
+  const prepare = (ids: string[]) => prepareReleaseOp(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn);
+
+  it("approval refuses a new pick whose wallet dropped its trustline, naming it, with no chain write", async () => {
+    const { ids } = await passed(2);
+    escrow.cannotReceive.add("G_C2");
+    const write = vi.spyOn(escrow, "appendMilestones");
+    await expect(approveLive(ids)).rejects.toMatchObject({ code: "CONFLICT", message: "s2: the contributor's wallet has no USDC trustline now, so it cannot be paid" });
+    expect(write).not.toHaveBeenCalled();
+    expect(await conn.select().from(payouts)).toEqual([]);
+    expect(await lease()).toEqual({ token: null, until: null });
+  });
+
+  it("approval refuses with nothing changed when the wallet cannot be read", async () => {
+    const { ids } = await passed(1);
+    escrow.receiverRead = "down";
+    const write = vi.spyOn(escrow, "appendMilestones");
+    await expect(approveLive(ids)).rejects.toMatchObject({ code: "LEDGER" });
+    expect(write).not.toHaveBeenCalled();
+    expect(await conn.select().from(payouts)).toEqual([]);
+  });
+
+  it("a pick already approved is resumed even after its wallet dropped the trustline", async () => {
+    const { ids } = await passed(1);
+    await approveLive(ids);
+    escrow.cannotReceive.add("G_C1");
+    await expect(approveLive(ids)).resolves.toMatchObject({ appended: 0 });
+  });
+
+  it("no release is built for a wallet that dropped its trustline after approval, and it builds again once the trustline is back", async () => {
+    const { ids } = await passed(1);
+    await approveLive(ids);
+    escrow.cannotReceive.add("G_C1");
+    const build = vi.spyOn(escrow, "buildRelease");
+    await expect(prepare(ids)).rejects.toMatchObject({ code: "CONFLICT", message: "s1: the contributor's wallet has no USDC trustline now, so it cannot be paid" });
+    expect(build).not.toHaveBeenCalled();
+    expect(await payoutOf("sub_1")).toMatchObject({ status: "approved" });
+
+    escrow.cannotReceive.delete("G_C1");
+    await expect(prepare(ids)).resolves.toHaveLength(1);
   });
 });
 

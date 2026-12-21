@@ -519,6 +519,22 @@ describe("abandoning a deployed campaign that was never funded", () => {
     expect((await campaignRow(c.id)).closedAt).toBeNull();
   });
 
+  it("dust a stranger sent to the escrow locks nothing: under a cent it can still be funded or abandoned, from a cent up it cannot", async () => {
+    const c = await deployed("50");
+    const state = escrow.escrows.get((await campaignRow(c.id)).escrowContractId ?? "");
+    if (!state) throw new Error("escrow missing");
+
+    state.balance = "0.01";
+    await expect(prepareFund(c.id, actor, escrow, openGate().account, conn)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("already holds 0.01 USDC") });
+    await expect(abandonCampaign(c.id, actor, escrow, conn)).rejects.toMatchObject({ code: "CONFLICT", message: "the escrow holds 0.01 USDC, so this campaign cannot be abandoned" });
+
+    state.balance = "0.0099999";
+    await expect(prepareFund(c.id, actor, escrow, openGate().account, conn)).resolves.toMatchObject({ opId: expect.any(String) });
+    // That prepared fund was never sent, so the campaign can still be walked away from.
+    await abandonCampaign(c.id, actor, escrow, conn);
+    expect((await campaignRow(c.id)).closedAt).not.toBeNull();
+  });
+
   it("is refused when the escrow holds money the app has no record of: a fund signed and sent outside the app", async () => {
     const c = await deployed("50");
     const f = await prepareFund(c.id, actor, escrow, openGate().account, conn);
@@ -1481,6 +1497,8 @@ describe("caps and readiness through the routes and pages", () => {
     const DAY = 86_400_000;
     const RESOLVER = Keypair.random().publicKey();
     const TX = (c: string) => c.repeat(64);
+    /** The release hash seeded for a submission: one per payout, as the database requires. */
+    const RELEASE_TX = (sid: string) => Buffer.from(sid).toString("hex").padEnd(64, "0").slice(0, 64);
 
     async function campaignsPage(): Promise<string> {
       const { default: Page } = await import("@/app/(workspace)/campaigns/page");
@@ -1543,7 +1561,7 @@ describe("caps and readiness through the routes and pages", () => {
             milestoneIndex: i + 1,
             amount: "5",
             status: sub.payout,
-            releaseTxHash: sub.payout === "released" ? TX(String(i + 1)) : null,
+            releaseTxHash: sub.payout === "released" ? RELEASE_TX(sid) : null,
           });
         }
       }
@@ -1701,7 +1719,7 @@ describe("caps and readiness through the routes and pages", () => {
       expect(page).toContain("Funded 50 USDC");
       expect(page).toContain("Paid 5 USDC in 1 payout");
       expect(page).toContain("Returned Remainder to the funder");
-      for (const tx of [TX("e"), TX("1"), TX("f"), TX("d")]) expect(html).toContain(`aria-label="${tx}"`);
+      for (const tx of [TX("e"), RELEASE_TX(`${c.id}_s0`), TX("f"), TX("d")]) expect(html).toContain(`aria-label="${tx}"`);
     });
 
     it("an expired draft or unfunded campaign says the deadline passed and is not nudged to deploy or fund; abandon stays", async () => {

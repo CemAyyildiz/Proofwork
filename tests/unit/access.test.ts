@@ -24,7 +24,7 @@ import {
   requestFunderAccess,
   revokeFunder,
 } from "@/services/access";
-import { makeTestDb } from "./db";
+import { asOwner, makeTestDb } from "./db";
 import { fakeFetch } from "./fake-fetch";
 import { horizonAccount, horizonAccountsOnly } from "./funder-wallet";
 
@@ -143,8 +143,10 @@ async function grantsOf(pubkey: string) {
 
 /** From here on every insert into the access log is refused by the database, as a failed write would be. */
 async function breakLog(): Promise<void> {
-  await conn.execute(sql.raw(`CREATE FUNCTION refuse_log() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'log write refused'; END $$`));
-  await conn.execute(sql.raw(`CREATE TRIGGER refuse_log BEFORE INSERT ON "access_log" FOR EACH ROW EXECUTE FUNCTION refuse_log()`));
+  await asOwner(conn, async () => {
+    await conn.execute(sql.raw(`CREATE FUNCTION refuse_log() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'log write refused'; END $$`));
+    await conn.execute(sql.raw(`CREATE TRIGGER refuse_log BEFORE INSERT ON "access_log" FOR EACH ROW EXECUTE FUNCTION refuse_log()`));
+  });
 }
 
 /** TEAM requested and was approved by OPS. */
@@ -160,7 +162,7 @@ async function approved(): Promise<string> {
  * after granting move the earlier entries back a second first.
  */
 async function backdateLog(pubkey: string): Promise<void> {
-  await conn.update(accessLog).set({ at: new Date(Date.now() - 1_000) }).where(eq(accessLog.pubkey, pubkey));
+  await asOwner(conn, async () => void (await conn.update(accessLog).set({ at: new Date(Date.now() - 1_000) }).where(eq(accessLog.pubkey, pubkey))));
 }
 
 describe("requestFunderAccess", () => {
@@ -1400,7 +1402,7 @@ describe("campaignsOverview and awaitingReturn", () => {
     await seedCampaign("c_part", { escrowContractId: "C_PART", fundedAt: new Date(Date.now() - 3 * day), closedAt: new Date(Date.now() - 2 * day), budget: "20" });
     const release = async (campaignId: string, n: number) => {
       await conn.insert(submissions).values({ id: `s_${campaignId}_${n}`, shortId: `sh${campaignId}${n}`, campaignId, contributorPubkey: `G_C${n}`, workUrl: `https://x.com/u/status/${campaignId.length}${n}`, status: "paid" });
-      await conn.insert(payouts).values({ id: `p_${campaignId}_${n}`, submissionId: `s_${campaignId}_${n}`, amount: "10", status: "released", releaseTxHash: "c".repeat(64), releasedAt: new Date() });
+      await conn.insert(payouts).values({ id: `p_${campaignId}_${n}`, submissionId: `s_${campaignId}_${n}`, amount: "10", status: "released", releaseTxHash: Buffer.from(`${campaignId}:${n}`).toString("hex").padEnd(64, "0"), releasedAt: new Date() });
     };
     await release("c_paid", 1);
     await release("c_paid", 2);

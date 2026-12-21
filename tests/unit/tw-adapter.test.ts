@@ -161,9 +161,13 @@ const deployCall: EscrowCall = {
 const refused = { code: "ESCROW", message: REFUSED_MESSAGE };
 
 describe("TrustlessWorkAdapter (v1)", () => {
-  it("throws ESCROW with the provider message when send-transaction reports FAILED", async () => {
+  it("throws ESCROW when send-transaction reports FAILED; the provider's message stays in the details, which never reach the browser", async () => {
     const a = adapter(() => ({ status: 200, body: { status: "FAILED", message: "tx_bad_seq" } }));
-    await expect(a.submit(unsignedXdr())).rejects.toMatchObject({ code: "ESCROW", message: expect.stringMatching(/tx_bad_seq/) });
+    await expect(a.submit(unsignedXdr())).rejects.toMatchObject({
+      code: "ESCROW",
+      message: "the network rejected the transaction; nothing was changed",
+      details: { reason: "tx_bad_seq" },
+    });
   });
 
   it("returns the locally derived hash, not anything from the body", async () => {

@@ -2,7 +2,7 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { asc } from "drizzle-orm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
-import { campaigns, decisions, submissions, xAccountLinks, xAccounts, type Submission } from "@/db/schema";
+import { accounts, campaigns, decisions, submissions, xAccountLinks, xAccounts, type Submission } from "@/db/schema";
 import type { PostAuthorReader } from "@/services/submission";
 import { makeTestDb } from "./db";
 
@@ -279,5 +279,29 @@ describe("a disconnect racing a submission", () => {
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
     const rows = await conn.select().from(submissions);
     for (const row of rows) expect(row.xUserId).toBe(X1);
+  });
+});
+
+describe("a block follows the X account", () => {
+  const block = (pubkey: string) => conn.insert(accounts).values({ pubkey, blockedAt: new Date(), blockedReason: "fraud", blockedBy: "G_OPS" });
+
+  it("a blocked wallet cannot disconnect, so its X account stays taken", async () => {
+    await bindXAccount(WALLET_A, X1, conn);
+    await block(WALLET_A);
+    await expect(unbindXAccount({ pubkey: WALLET_A }, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(await xAccountFor(WALLET_A, conn)).toMatchObject({ xUserId: X1 });
+    await expect(bindXAccount(WALLET_B, X1, conn)).rejects.toMatchObject({ code: "CONFLICT", details: { reason: "x_taken" } });
+  });
+
+  it("an X account a wallet held before it was blocked cannot be bound to another wallet", async () => {
+    await bindXAccount(WALLET_A, X1, conn);
+    await unbindXAccount({ pubkey: WALLET_A }, conn);
+    await block(WALLET_A);
+    await expect(bindXAccount(WALLET_B, X1, conn)).rejects.toMatchObject({ code: "CONFLICT", details: { reason: "x_taken" } });
+    expect(await conn.select().from(xAccounts)).toEqual([]);
+
+    // Another X account is unaffected.
+    await bindXAccount(WALLET_B, "222", conn);
+    expect(await xAccountFor(WALLET_B, conn)).toMatchObject({ xUserId: "222" });
   });
 });

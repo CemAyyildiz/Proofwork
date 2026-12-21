@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
   boolean,
+  check,
   index,
   integer,
   jsonb,
@@ -81,41 +82,51 @@ export const sealedReviewStatus = pgEnum("sealed_review_status", [
 const id = () => text("id").primaryKey();
 const createdAt = () => timestamp("created_at", { withTimezone: true }).notNull().defaultNow();
 
-export const campaigns = pgTable("campaign", {
-  id: id(),
-  slug: text("slug").notNull().unique(),
-  title: text("title").notNull(),
-  brief: text("brief").notNull(),
-  /** Per-post reward on a legacy campaign; on a winner campaign the largest prize, so reads that expect one amount stay valid. */
-  rewardAmount: numeric("reward_amount", { precision: 18, scale: 7 }).notNull(),
-  /**
-   * Winner campaign: one prize per place, place 1 first, as USDC decimal
-   * strings (domain/prizes.ts). Fixed at creation. Null = legacy per-post
-   * campaign, where every approved pass is paid `reward_amount`.
-   */
-  prizes: jsonb("prizes").$type<string[]>(),
-  budget: numeric("budget", { precision: 18, scale: 7 }).notNull(),
-  deadlineAt: timestamp("deadline_at", { withTimezone: true }).notNull(),
-  funderPubkey: text("funder_pubkey").notNull(),
-  /** New founder-sealed campaigns pin an external wallet as the on-chain release signer. Null keeps the legacy funder signer. */
-  releaseSignerPubkey: text("release_signer_pubkey"),
-  founderSealedReview: boolean("founder_sealed_review").notNull().default(false),
-  disputeResolverPubkey: text("dispute_resolver_pubkey").notNull(),
-  escrowContractId: text("escrow_contract_id").unique(),
-  fundedAt: timestamp("funded_at", { withTimezone: true }),
-  closedAt: timestamp("closed_at", { withTimezone: true }),
-  remainderTxHash: text("remainder_tx_hash"),
-  /** Payout pipeline lease: the holder's token and when it lapses. Null when free. */
-  payoutLockToken: text("payout_lock_token"),
-  payoutLockUntil: timestamp("payout_lock_until", { withTimezone: true }),
-  /**
-   * Set by the operator to take a campaign (a test run) off the public lists, the landing
-   * figures and the funder's list. Its own page, decisions and transactions stay reachable
-   * by link: the record is not deleted. Null = listed.
-   */
-  unlistedAt: timestamp("unlisted_at", { withTimezone: true }),
-  createdAt: createdAt(),
-});
+export const campaigns = pgTable(
+  "campaign",
+  {
+    id: id(),
+    slug: text("slug").notNull().unique(),
+    title: text("title").notNull(),
+    brief: text("brief").notNull(),
+    /** Per-post reward on a legacy campaign; on a winner campaign the largest prize, so reads that expect one amount stay valid. */
+    rewardAmount: numeric("reward_amount", { precision: 18, scale: 7 }).notNull(),
+    /**
+     * Winner campaign: one prize per place, place 1 first, as USDC decimal
+     * strings (domain/prizes.ts). Fixed at creation. Null = legacy per-post
+     * campaign, where every approved pass is paid `reward_amount`.
+     */
+    prizes: jsonb("prizes").$type<string[]>(),
+    budget: numeric("budget", { precision: 18, scale: 7 }).notNull(),
+    deadlineAt: timestamp("deadline_at", { withTimezone: true }).notNull(),
+    funderPubkey: text("funder_pubkey").notNull(),
+    /** New founder-sealed campaigns pin an external wallet as the on-chain release signer. Null keeps the legacy funder signer. */
+    releaseSignerPubkey: text("release_signer_pubkey"),
+    founderSealedReview: boolean("founder_sealed_review").notNull().default(false),
+    disputeResolverPubkey: text("dispute_resolver_pubkey").notNull(),
+    escrowContractId: text("escrow_contract_id").unique(),
+    fundedAt: timestamp("funded_at", { withTimezone: true }),
+    closedAt: timestamp("closed_at", { withTimezone: true }),
+    remainderTxHash: text("remainder_tx_hash"),
+    /** Payout pipeline lease: the holder's token and when it lapses. Null when free. */
+    payoutLockToken: text("payout_lock_token"),
+    payoutLockUntil: timestamp("payout_lock_until", { withTimezone: true }),
+    /**
+     * Set by the operator to take a campaign (a test run) off the public lists, the landing
+     * figures and the funder's list. Its own page, decisions and transactions stay reachable
+     * by link: the record is not deleted. Null = listed.
+     */
+    unlistedAt: timestamp("unlisted_at", { withTimezone: true }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    // A funder's own list, its open-campaign caps and its public profile all read by funder.
+    index("campaign_funder_idx").on(t.funderPubkey),
+    // The services never store another amount; the database refuses one from a script or a manual fix too.
+    check("campaign_budget_positive", sql`${t.budget} > 0`),
+    check("campaign_reward_positive", sql`${t.rewardAmount} > 0`),
+  ],
+);
 
 export const submissions = pgTable(
   "submission",
@@ -179,6 +190,8 @@ export const submissions = pgTable(
   },
   (t) => [
     index("submission_campaign_idx").on(t.campaignId),
+    // A wallet's own submissions: its profile, its data export and the X disconnect check.
+    index("submission_contributor_idx").on(t.contributorPubkey),
     // A withdrawn row frees its contributor's place; a paid or failed one never does.
     uniqueIndex("submission_campaign_contributor_idx").on(t.campaignId, t.contributorPubkey).where(sql`${t.withdrawnAt} is null`),
     // The same place rule per X account, whichever wallet it is bound to when it submits.
@@ -210,6 +223,7 @@ export const decisions = pgTable(
   },
   (t) => [
     index("decision_submission_idx").on(t.submissionId),
+    index("decision_reviewer_idx").on(t.reviewerPubkey),
     // One first-pass decision and one re-review per submission, whatever races the service guards miss.
     uniqueIndex("decision_first_pass_idx").on(t.submissionId).where(sql`${t.appealOf} is null`),
     uniqueIndex("decision_appeal_idx").on(t.submissionId).where(sql`${t.appealOf} is not null`),
@@ -264,7 +278,12 @@ export const payouts = pgTable(
     releasedAt: timestamp("released_at", { withTimezone: true }),
     createdAt: createdAt(),
   },
-  (t) => [index("payout_status_idx").on(t.status)],
+  (t) => [
+    index("payout_status_idx").on(t.status),
+    check("payout_amount_positive", sql`${t.amount} > 0`),
+    check("payout_place_positive", sql`${t.place} is null or ${t.place} >= 1`),
+    check("payout_milestone_index_valid", sql`${t.milestoneIndex} is null or ${t.milestoneIndex} >= 0`),
+  ],
 );
 
 export const escrowOps = pgTable(
@@ -393,7 +412,7 @@ export const accessLog = pgTable(
     requestId: text("request_id").references(() => funderRequests.id),
     at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("access_log_at_idx").on(t.at)],
+  (t) => [index("access_log_at_idx").on(t.at), index("access_log_pubkey_idx").on(t.pubkey)],
 );
 
 export const reviewTimes = pgTable("review_time", {

@@ -5,7 +5,7 @@ import { accounts, campaigns, decisions, escrowOps, funderRequests, payouts, sub
 import { campaignFacts, campaignPayouts, latestDecisionEvidence, latestDecisionId, publicDirectory, publicTotals, recentPayouts } from "@/services/public-directory";
 import { idempotencyKey } from "@/lib/ids";
 import { approveKeyParts, deliverKeyParts } from "@/services/op-keys";
-import { makeTestDb } from "./db";
+import { asOwner, makeTestDb } from "./db";
 
 vi.mock("server-only", () => ({}));
 
@@ -52,6 +52,9 @@ async function addRequest(id: string, pubkey: string, team: string, status: "pen
     decidedBy: decidedDaysAgo === null ? null : "G_OPS",
   });
 }
+
+/** Another transaction hash: each decision and each release is its own transaction, and the database holds one row per hash. */
+const H = (n: number) => n.toString(16).padStart(64, "0");
 
 async function addDecision(id: string, submissionId: string, txHash: string | null, outcome: "PASS" | "FAIL" = "PASS"): Promise<void> {
   await conn.insert(decisions).values({
@@ -118,7 +121,7 @@ describe("publicTotals", () => {
     const s3 = await addSubmission("c_a", "decided");
     await addDecision("d1", s1, HASH);
     await addDecision("d2", s2, null);
-    await addDecision("d3", s3, HASH);
+    await addDecision("d3", s3, H(3));
     await addPayout("p1", s1, "released", HASH, "7.5");
     await addPayout("p2", s2, "approved", null, "100");
     await addPayout("p3", s3, "failed", null, "100");
@@ -143,8 +146,8 @@ describe("publicTotals", () => {
       { id: "s_approved", shortId: "sp", campaignId: "c_a", contributorPubkey: "G_APPROVED", workUrl: "https://x.com/u/status/105", status: "decided" },
     ]);
     await addPayout("p_a", "s_a", "released", HASH);
-    await addPayout("p_b", "s_b", "released", HASH);
-    await addPayout("p_test", "s_test", "released", HASH);
+    await addPayout("p_b", "s_b", "released", H(2));
+    await addPayout("p_test", "s_test", "released", H(3));
     await addPayout("p_nohash", "s_nohash", "released", null);
     await addPayout("p_approved", "s_approved", "approved", null);
 
@@ -161,11 +164,11 @@ describe("an unlisted campaign", () => {
     const live = await addSubmission("c_live", "paid");
     const test = await addSubmission("c_test", "paid");
     await addDecision("d_live", live, HASH);
-    await addDecision("d_test", test, HASH);
+    await addDecision("d_test", test, H(2));
     await addPayout("p_live", live, "released", HASH, "10");
-    await addPayout("p_test", test, "released", HASH, "0.6");
-    await conn.update(decisions).set({ decidedAt: new Date(1_000) }).where(eq(decisions.id, "d_live"));
-    await conn.update(decisions).set({ decidedAt: new Date(2_000) }).where(eq(decisions.id, "d_test"));
+    await addPayout("p_test", test, "released", H(2), "0.6");
+    await asOwner(conn, async () => void (await conn.update(decisions).set({ decidedAt: new Date(1_000) }).where(eq(decisions.id, "d_live"))));
+    await asOwner(conn, async () => void (await conn.update(decisions).set({ decidedAt: new Date(2_000) }).where(eq(decisions.id, "d_test"))));
 
     expect((await publicDirectory(conn)).map((r) => r.id)).toEqual(["c_live"]);
     expect((await recentPayouts(10, conn)).map((p) => p.campaignSlug)).toEqual(["slug-c_live"]);
@@ -182,9 +185,9 @@ describe("latestDecisionId", () => {
     const s2 = await addSubmission("c_a", "decided");
     const s3 = await addSubmission("c_a", "decided");
     await addDecision("d_old", s1, HASH);
-    await addDecision("d_new", s2, HASH);
+    await addDecision("d_new", s2, H(2));
     await addDecision("d_unsent", s3, null);
-    const at = (id: string, ms: number) => conn.update(decisions).set({ decidedAt: new Date(ms) }).where(eq(decisions.id, id));
+    const at = (id: string, ms: number) => asOwner(conn, async () => void (await conn.update(decisions).set({ decidedAt: new Date(ms) }).where(eq(decisions.id, id))));
     await at("d_old", 1_000);
     await at("d_new", 2_000);
     await at("d_unsent", 3_000);
@@ -206,8 +209,8 @@ describe("latestDecisionEvidence", () => {
     const s2 = await addSubmission("c_a", "paid");
     await addDecision("d_a", s1, "d".repeat(64));
     await addDecision("d_other", s2, "e".repeat(64));
-    await conn.update(decisions).set({ canonicalJson: '{"v":1}', decidedAt: new Date(1_000) }).where(eq(decisions.id, "d_a"));
-    await conn.update(decisions).set({ decidedAt: new Date(500) }).where(eq(decisions.id, "d_other"));
+    await asOwner(conn, async () => void (await conn.update(decisions).set({ canonicalJson: '{"v":1}', decidedAt: new Date(1_000) }).where(eq(decisions.id, "d_a"))));
+    await asOwner(conn, async () => void (await conn.update(decisions).set({ decidedAt: new Date(500) }).where(eq(decisions.id, "d_other"))));
     const op = (id: string, key: string, kind: typeof escrowOps.$inferInsert.kind, status: typeof escrowOps.$inferInsert.status, txHash: string | null, ms: number) =>
       conn.insert(escrowOps).values({ id, campaignId: "c_a", kind, idempotencyKey: key, payload: {}, status, txHash, updatedAt: new Date(ms) });
     const deliver = idempotencyKey(deliverKeyParts("c_a", s1));
@@ -239,7 +242,7 @@ describe("latestDecisionEvidence", () => {
     await addCampaign("c_a", FUNDER);
     await addDecision("d_1", await addSubmission("c_a", "decided"), "a".repeat(64));
     await addDecision("d_2", await addSubmission("c_a", "decided"), "b".repeat(64));
-    await conn.update(decisions).set({ decidedAt: new Date(1_000) });
+    await asOwner(conn, async () => void (await conn.update(decisions).set({ decidedAt: new Date(1_000) })));
     expect((await latestDecisionEvidence(conn))?.id).toBe("d_2");
   });
 
@@ -282,7 +285,7 @@ describe("campaignPayouts", () => {
     await addPayout("p_paid", paid, "released", HASH);
     await addPayout("p_nohash", noHash, "released", null);
     await addPayout("p_approved", approved, "approved", null);
-    await addPayout("p_elsewhere", elsewhere, "released", HASH);
+    await addPayout("p_elsewhere", elsewhere, "released", H(2));
 
     const rows = await campaignPayouts("c_a", conn);
     expect(rows).toHaveLength(1);

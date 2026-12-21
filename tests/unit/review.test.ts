@@ -123,4 +123,11 @@ describe("requestAppeal", () => {
     await fail(1);
     await expect(requestAppeal(SUB, { pubkey: "G_OTHER" }, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
   });
+
+  it("refused on a founder-sealed campaign, whose one round is final", async () => {
+    await fail(1);
+    await conn.update(campaigns).set({ founderSealedReview: true }).where(eq(campaigns.id, CAMPAIGN));
+    await expect(appeal()).rejects.toMatchObject({ code: "CONFLICT", message: "a founder-sealed decision is final; this campaign has no re-review" });
+    expect(await status()).toBe("rejected");
+  });
 });

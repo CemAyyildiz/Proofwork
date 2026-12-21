@@ -185,7 +185,7 @@ export class HorizonDecisionLedger implements DecisionLedger {
       if (cause instanceof NotFoundError) {
         throw new AppError("LEDGER", "decision ledger account not found on network", { account: this.publicKey }, { cause });
       }
-      throw new AppError("LEDGER", `could not load the decision ledger account: ${horizonDetail(cause)}`, { account: this.publicKey }, { cause });
+      throw new AppError("LEDGER", "could not load the decision ledger account", { account: this.publicKey, reason: horizonDetail(cause) }, { cause });
     }
     const free = freeXlmStroops(account);
     if (free === null) throw new AppError("LEDGER", "could not read the decision ledger account's XLM balance", { account: this.publicKey });

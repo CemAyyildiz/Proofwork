@@ -2,6 +2,7 @@ import { and, asc, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@/db/client";
 import { accessLog, campaigns, funderRequests, roleGrants, type AccessLogEntry, type Campaign, type FunderRequest } from "@/db/schema";
+import { PLAIN, PLAIN_LINES, PLAIN_TEXT, plainLines } from "@/domain/plain-text";
 import { campaignStage, fullyPaidOut, NO_SUBMISSIONS, nextStep, type CampaignStage, type NextStep, type SubmissionCounts } from "@/domain/campaign-status";
 import { AppError, isUniqueViolation } from "@/lib/errors";
 import { newId } from "@/lib/ids";
@@ -91,8 +92,8 @@ export async function changeRole(change: RoleChange, actor: RoleChangeActor, con
 
 /** The request form: a team name and a short note. No contact field of any kind. */
 export const funderRequestSchema = z.object({
-  team: z.string().trim().min(2).max(80),
-  note: z.string().trim().min(1).max(500),
+  team: z.string().trim().min(2).max(80).regex(PLAIN_TEXT, PLAIN),
+  note: plainLines(z.string().trim().min(1).max(500).regex(PLAIN_LINES, PLAIN)),
 });
 
 export type FunderRequestInput = z.infer<typeof funderRequestSchema>;

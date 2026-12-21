@@ -4,7 +4,7 @@ import { sql } from "drizzle-orm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
 import { accounts, authNonces } from "@/db/schema";
-import { makeTestDb } from "./db";
+import { asOwner, makeTestDb } from "./db";
 
 /**
  * Wallet login end to end: the nonce services on a real (in-process)
@@ -183,7 +183,7 @@ describe("account registration", () => {
   });
 
   it("fails the sign-in without a session cookie when the account cannot be written", async () => {
-    await conn.execute(sql`drop table "account"`);
+    await asOwner(conn, async () => void (await conn.execute(sql`drop table "account"`)));
     const res = await signInVia(Keypair.random());
     expect(res.status).toBeGreaterThanOrEqual(500);
     expect(world.jar.has(COOKIE)).toBe(false);
@@ -293,7 +293,8 @@ describe("session cookie", () => {
       const { nonce, message } = (await res.json()) as { nonce: string; message: string };
       const ok = await verify.POST(post(`https://${HOST}/api/auth/verify`, { pubkey: kp.publicKey(), nonce, signature: sign(kp, message) }));
       expect(ok.status).toBe(200);
-      expect(world.cookieOptions.get(COOKIE)).toEqual({ httpOnly: true, secure: true, sameSite: "lax", path: "/", maxAge: 86_400 });
+      // In production the name carries __Host-, which a browser honours only with Secure, Path=/ and no Domain.
+      expect(world.cookieOptions.get("__Host-pw_session")).toEqual({ httpOnly: true, secure: true, sameSite: "lax", path: "/", maxAge: 86_400 });
     } finally {
       vi.doUnmock("@/lib/ratelimit");
       vi.stubEnv("NODE_ENV", "test");
@@ -307,7 +308,7 @@ describe("logout and the next sign-in", () => {
 
   /** A token in the form written before issue times were kept in milliseconds: `iat` in whole seconds. */
   function legacyToken(pk: string, issuedMs: number): string {
-    const body = Buffer.from(JSON.stringify({ pk, iat: Math.floor(issuedMs / 1000), exp: Math.floor(issuedMs / 1000) + 86_400 })).toString("base64url");
+    const body = Buffer.from(JSON.stringify({ pk, iat: Math.floor(issuedMs / 1000), exp: Math.floor(issuedMs / 1000) + 86_400, net: "testnet" })).toString("base64url");
     return `${body}.${createHmac("sha256", "s".repeat(43)).update(body).digest("base64url")}`;
   }
 

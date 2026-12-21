@@ -27,6 +27,7 @@ function enabled(): void {
 export const GET = jsonRoute(z.object({}), async () => {
   enabled();
   const user = await requireUser();
+  await enforce(limiters.admin, `sealed-review-list:${user.pubkey}`);
   return sealedReviewList(user);
 });
 

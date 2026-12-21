@@ -7,7 +7,7 @@ import { confirmDeploy, confirmFund, prepareDeploy, prepareFund, submissionCount
 import { approveForPayout, approveWinners, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp, type Winner } from "@/services/payout";
 import { POST_RECHECK_MS } from "@/domain/post-state";
 import { FakeX } from "@/x/fake";
-import { makeTestDb } from "./db";
+import { asOwner, makeTestDb } from "./db";
 import { LIMITS, openGate } from "./funder-wallet";
 import type { PostAuthorReader } from "@/services/submission";
 
@@ -219,7 +219,7 @@ describe("approveWinners", () => {
     });
     expect((await escrow.getEscrow(contractId)).milestones[0]?.disputed).toBe(false);
 
-    await conn.delete(submissions).where(eq(submissions.id, "sub_late"));
+    await asOwner(conn, async () => void (await conn.delete(submissions).where(eq(submissions.id, "sub_late"))));
     await expect(confirmClose({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).resolves.toMatchObject({ txHash: expect.any(String) });
     expect((await escrow.getEscrow(contractId)).milestones[0]?.disputed).toBe(true);
     const row = (await conn.select().from(campaigns).where(eq(campaigns.id, CAMPAIGN)))[0];
@@ -326,5 +326,21 @@ describe("a budget Trustless Work funded a stroop short", () => {
     if (!state) throw new Error("no escrow");
     state.balance = "0.4099998";
     await expect(award([w(1, 1)])).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/cannot cover/) });
+  });
+
+  it("no new place while a submission is still in review; a place already on chain is still finished", async () => {
+    await contest(2);
+    await conn.insert(submissions).values({ id: "sub_wait", shortId: "wait", campaignId: CAMPAIGN, contributorPubkey: "G_WAIT", workUrl: "https://x.com/a/status/99", status: "appealed" });
+    await expect(award([w(1, 1)])).rejects.toMatchObject({ code: "CONFLICT", message: "1 submission(s) still in review; give places once they are decided" });
+    expect(await appends()).toEqual([]);
+    expect(await conn.select().from(payouts)).toEqual([]);
+
+    await conn.update(submissions).set({ status: "rejected" }).where(eq(submissions.id, "sub_wait"));
+    await expect(award([w(1, 1)])).resolves.toMatchObject({ appended: 1 });
+
+    // Another one goes back to review: the place already given is resumed, a new one waits.
+    await conn.update(submissions).set({ status: "appealed" }).where(eq(submissions.id, "sub_wait"));
+    await expect(award([w(1, 1)])).resolves.toMatchObject({ appended: 0 });
+    await expect(award([w(2, 2)])).rejects.toMatchObject({ code: "CONFLICT" });
   });
 });

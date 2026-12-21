@@ -170,6 +170,16 @@ export const xPostsStatusReader: PostsStatusReader = async (ids) => {
 
 /** The most batch lookups one sweep makes, so at most 1000 posts a run. */
 export const SWEEP_MAX_BATCHES = 10;
+/**
+ * The sweep's circuit breaker. A removal rejects and withdraws an in-flight
+ * row for good, so it must not follow from X answering wrongly: when at least
+ * this many rows of one lookup would be removed by this answer (not found for
+ * the second time) and they are more than half of the rows X answered for, the answer is taken as X's fault and those
+ * rows are left exactly as they were, counted failed and logged as an error.
+ * Posts X still finds are recorded as usual. A decision point (review,
+ * approval) still asks X about its own post, so nothing is paid on a held row.
+ */
+export const SWEEP_BREAKER_MIN_GONE = 5;
 /** No batch starts once this long has passed since the run began, so the run ends well inside the route's 60 s. */
 export const SWEEP_BUDGET_MS = 45_000;
 
@@ -301,6 +311,7 @@ export async function sweepPosts(
   let failedBatches = 0;
   let stopped = false;
   let deferred = 0;
+  let held = 0;
   for (const [i, batch] of batches.entries()) {
     if (clock() - began >= budgetMs) {
       deferred = batches.slice(i).reduce((n, rest) => n + rowsOf(rest), 0);
@@ -319,11 +330,22 @@ export async function sweepPosts(
       }
       continue;
     }
+    // Only a second not-found answer removes; a first one just marks the row missing and is recorded as usual.
+    const gone = (answer: PostAuthor | undefined, row: DueRow) => answer !== undefined && !answer.found && !answer.hidden && row.postMissingAt !== null;
+    const answeredRows = batch.reduce((n, id) => n + (answers.has(id) ? (byPost.get(id)?.length ?? 0) : 0), 0);
+    const goneRows = batch.reduce((n, id) => n + (byPost.get(id) ?? []).filter((row) => gone(answers.get(id), row)).length, 0);
+    const tripped = goneRows >= SWEEP_BREAKER_MIN_GONE && goneRows * 2 > answeredRows;
+    if (tripped) log.error("post sweep held back removals: X reported most of a lookup not found", { batch: i, gone: goneRows, answered: answeredRows });
     for (const id of batch) {
       const answer = answers.get(id);
       for (const row of byPost.get(id) ?? []) {
         if (!answer) {
           counts.failed += 1;
+          continue;
+        }
+        if (tripped && gone(answer, row)) {
+          counts.failed += 1;
+          held += 1;
           continue;
         }
         let state: PostState;
@@ -346,7 +368,7 @@ export async function sweepPosts(
     }
   }
 
-  const summary = { ...counts, batches: batches.length, failedBatches, deferred };
+  const summary = { ...counts, batches: batches.length, failedBatches, deferred, held };
   if (stopped) log.warn("post sweep stopped on an X rate limit", summary);
   else log.info("post sweep", summary);
   return counts;

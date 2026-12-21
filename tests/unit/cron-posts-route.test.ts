@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
 import { campaigns, jobRuns, submissions } from "@/db/schema";
 import { FakeX } from "@/x/fake";
-import { makeTestDb } from "./db";
+import { asOwner, makeTestDb } from "./db";
 
 /**
  * POST /api/cron/posts through the real handler. The database is the
@@ -132,7 +132,7 @@ describe("POST /api/cron/posts", () => {
   });
 
   it("still answers 200 with the counts when the heartbeat cannot be written", async () => {
-    await conn.execute(sql`drop table job_run`);
+    await asOwner(conn, async () => void (await conn.execute(sql`drop table job_run`)));
     const r = await route(SECRET);
     const res = await call(r, `Bearer ${SECRET}`);
     expect(res.status).toBe(200);

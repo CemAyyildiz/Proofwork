@@ -17,6 +17,7 @@ import { isAppError } from "@/lib/errors";
 import { formatDateShort, formatTimestamp } from "@/lib/format";
 import { accessOverview, awaitingReturn, campaignsOverview, LOG_LIMIT, PENDING_LIMIT, type CampaignOverviewRow } from "@/services/access";
 import { BLOCKED_LIMIT, blockedWallets } from "@/services/moderation";
+import { xConnected, xProfileUrl, type XConnectedRow } from "@/services/x-connected";
 
 export const dynamic = "force-dynamic";
 
@@ -41,6 +42,7 @@ export default async function AdminPage() {
   const access = await opsOnly(accessOverview(user, db));
   const overview = await opsOnly(campaignsOverview(user, db, now));
   const blocked = await opsOnly(blockedWallets(user, db));
+  const xLinked = await opsOnly(xConnected(user, db));
   const awaiting = await awaitingReturn(user, db);
   const ops = access !== null && overview !== null;
   if (!ops && awaiting.length === 0) notFound();
@@ -126,6 +128,29 @@ export default async function AdminPage() {
         </Section>
       ) : null}
 
+      {xLinked ? (
+        <Section
+          id="x-accounts"
+          title="X accounts"
+          count={xLinked.total}
+          description="Wallets with a connected X account, newest first. X gives this app the account's numeric ID, not its handle: each link opens the profile. Nothing is sent from here."
+        >
+          {xLinked.rows.length === 0 ? (
+            <p className="rounded-[22px] border border-dashed border-white/12 px-5 py-8 text-sm text-white/60">No wallet has connected an X account yet.</p>
+          ) : (
+            <div className="space-y-3">
+              <XAccountsTable rows={xLinked.rows} />
+              <p className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-white/60">
+                {xLinked.cut ? <span>Showing the newest {xLinked.rows.length} of {xLinked.total}.</span> : null}
+                <a href="/api/admin/x-accounts" className="text-white/75 underline decoration-white/30 underline-offset-4 hover:text-text">
+                  Download all as CSV
+                </a>
+              </p>
+            </div>
+          )}
+        </Section>
+      ) : null}
+
       {blocked ? (
         <Section
           id="blocked"
@@ -145,6 +170,44 @@ export default async function AdminPage() {
 
 function Wallet({ pubkey }: { pubkey: string }) {
   return <HashChip value={pubkey} head={4} tail={4} href={publicEnv.explorerAccountUrl(pubkey)} />;
+}
+
+/** Connected X accounts: who to reach on X, and the wallet and Telegram name behind each. */
+function XAccountsTable({ rows }: { rows: XConnectedRow[] }) {
+  const cell = "px-4 py-3 align-middle first:pl-6 last:pr-6";
+  return (
+    <div className="relative overflow-x-auto rounded-[24px] border border-white/[0.07] bg-[#0d0d0d] [&_tbody_tr]:transition-colors [&_tbody_tr:hover]:bg-white/[0.02]">
+      <table className="w-full min-w-[640px] text-sm">
+        <thead>
+          <tr>
+            <th scope="col" className={th}>X account</th>
+            <th scope="col" className={th}>Name</th>
+            <th scope="col" className={th}>Telegram</th>
+            <th scope="col" className={th}>Wallet</th>
+            <th scope="col" className={th}>Connected</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.pubkey} className="border-t border-line">
+              <td className={cell}>
+                <a href={xProfileUrl(r.xUserId)} target="_blank" rel="noopener noreferrer" className="font-mono text-[12.5px] underline decoration-white/30 underline-offset-4 hover:text-text">
+                  x.com/i/user/{r.xUserId}
+                </a>
+                {r.blocked ? <span className="ml-2 rounded-full bg-white/10 px-2 py-0.5 font-mono text-[10.5px] uppercase tracking-[0.12em] text-white/70">blocked</span> : null}
+              </td>
+              <td className={`${cell} [overflow-wrap:anywhere]`}>{r.displayName ?? <span className="text-white/25">—</span>}</td>
+              <td className={`${cell} font-mono text-[12.5px]`}>{r.telegram ? `@${r.telegram}` : <span className="text-white/25">—</span>}</td>
+              <td className={cell}>
+                <Wallet pubkey={r.pubkey} />
+              </td>
+              <td className={`${cell} whitespace-nowrap font-mono text-[12px] text-white/60`}>{formatDateShort(r.connectedAt)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
 }
 
 /** One closed campaign whose remainder waits on this wallet. */

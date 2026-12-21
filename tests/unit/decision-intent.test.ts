@@ -549,3 +549,14 @@ describe("who may decide", () => {
     expect(ledger.signed).toEqual([]);
   });
 });
+
+describe("a reviewer who entered the campaign", () => {
+  it("cannot decide another wallet's submission there, and still can once its own entry is withdrawn", async () => {
+    await conn.insert(submissions).values({ id: "sub_bob", shortId: "bob456", campaignId: "cmp_1", contributorPubkey: BOB.pubkey, workUrl: "https://x.com/u/status/2", status: "pending" });
+    await expect(pass(BOB)).rejects.toMatchObject({ code: "FORBIDDEN", message: "you entered this campaign, so you cannot review its submissions" });
+    expect(ledger.signed).toEqual([]);
+
+    await conn.update(submissions).set({ status: "rejected", withdrawnAt: new Date() }).where(eq(submissions.id, "sub_bob"));
+    await expect(pass(BOB)).resolves.toMatchObject({ outcome: "PASS" });
+  });
+});

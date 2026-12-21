@@ -133,7 +133,7 @@ export function EscrowCard({
           <rect x="4" y="10" width="16" height="11" rx="2.5" />
           <path d="M8 10V7a4 4 0 0 1 8 0v3" />
         </svg>
-        Proofwork can&apos;t move this money. Only the funder releases payouts; only a neutral resolver can return what&apos;s left.
+        Proofwork&apos;s server can&apos;t move this money. Only the funder releases payouts. After a close, Proofwork&apos;s resolver key, kept off the server, signs the return of what&apos;s left.
       </p>
       {contractId ? (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
