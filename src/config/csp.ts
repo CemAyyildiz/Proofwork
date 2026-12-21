@@ -8,8 +8,9 @@ import { NETWORKS, type StellarNetwork } from "./network";
  * Scripts: only those carrying the nonce run, and whatever they load
  * ('strict-dynamic'). That covers the wallet kit, Reown AppKit and Vercel
  * Analytics, which all arrive as chunks or script elements added by trusted
- * code. Varial (Freighter) is a browser extension: its scripts are not under
- * the page's CSP, it talks to the page by postMessage. No 'unsafe-inline' for
+ * code. Varial (Freighter), LOBSTR and Hana are browser extensions and xBull
+ * opens its own window: none of their scripts are under the page's CSP, they
+ * talk to the page by postMessage. No 'unsafe-inline' for
  * scripts, so an injected <script> or on* handler does not run on the pages
  * that ask a wallet to sign. 'self' is ignored where 'strict-dynamic' is
  * understood and only matters to browsers that predate it.
@@ -57,6 +58,13 @@ function stellarHosts(network: StellarNetwork): string[] {
     : [facts.horizonUrl, "https://soroban-testnet.stellar.org", "https://friendbot.stellar.org"];
 }
 
+/**
+ * HOT Wallet, on mainnet only (the app offers it nowhere else): its sign-in runs in a
+ * widget framed from hot-labs.org, which answers through HOT's relay, and its icon
+ * comes from its own storage host.
+ */
+const HOT = { frame: "https://hot-labs.org", connect: "https://h4n.app", img: "https://storage.herewallet.app" };
+
 export interface CspOptions {
   /** Base64, fresh for every request. */
   nonce: string;
@@ -65,16 +73,17 @@ export interface CspOptions {
 }
 
 export function contentSecurityPolicy({ nonce, network, dev }: CspOptions): string {
+  const hot = network === "mainnet";
   return [
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${dev ? " 'unsafe-eval'" : ""}`,
     "style-src 'self' 'unsafe-inline'",
-    `img-src 'self' data: blob: ${IMAGE_HOSTS.join(" ")}`,
+    `img-src 'self' data: blob: ${IMAGE_HOSTS.join(" ")}${hot ? ` ${HOT.img}` : ""}`,
     // Reown AppKit (WalletConnect, for the Varial mobile app) loads its font from fonts.reown.com.
     "font-src 'self' https://fonts.reown.com",
     // WalletConnect: the relay (wss), the wallet list and Verify API (web3modal / reown), and both relay domains.
-    `connect-src 'self' ${stellarHosts(network).join(" ")} ${WALLETCONNECT_HOSTS.join(" ")}`,
-    "frame-src 'self' https://*.walletconnect.com https://*.walletconnect.org https://*.reown.com",
+    `connect-src 'self' ${stellarHosts(network).join(" ")} ${WALLETCONNECT_HOSTS.join(" ")}${hot ? ` ${HOT.connect}` : ""}`,
+    `frame-src 'self' https://*.walletconnect.com https://*.walletconnect.org https://*.reown.com${hot ? ` ${HOT.frame}` : ""}`,
     "frame-ancestors 'none'",
     "base-uri 'self'",
     "form-action 'self'",
