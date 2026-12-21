@@ -15,6 +15,12 @@ import { publicEnv } from "@/config/public-env";
  */
 let loaded: Promise<typeof Kit> | null = null;
 
+/** The WalletConnect module, when one was configured. */
+let bridge: ModuleInterface | null = null;
+
+/** How long the wallet list waits for WalletConnect before it opens without it. */
+export const BRIDGE_WAIT_MS = 6000;
+
 /** The kit's modal in Proofwork's dark tokens, so it doesn't flash a white sheet over the page. */
 const THEME: SwkAppTheme = {
   background: "#181818",
@@ -57,13 +63,12 @@ function kit(): Promise<typeof Kit> {
       // Loaded only when configured: it pulls in Reown AppKit.
       const { WalletConnectModule, WalletConnectTargetChain } = await import("@creit.tech/stellar-wallets-kit/modules/wallet-connect");
       const origin = window.location.origin;
-      modules.push(
-        new WalletConnectModule({
-          projectId,
-          metadata: { name: "Proofwork", description: "Human-verified bounties settled on Stellar", url: origin, icons: [`${origin}/icon.svg`] },
-          allowedChains: [publicEnv.isMainnet ? WalletConnectTargetChain.PUBLIC : WalletConnectTargetChain.TESTNET],
-        }),
-      );
+      bridge = new WalletConnectModule({
+        projectId,
+        metadata: { name: "Proofwork", description: "Human-verified bounties settled on Stellar", url: origin, icons: [`${origin}/icon.svg`] },
+        allowedChains: [publicEnv.isMainnet ? WalletConnectTargetChain.PUBLIC : WalletConnectTargetChain.TESTNET],
+      });
+      modules.push(bridge);
     }
     StellarWalletsKit.init({
       modules,
@@ -89,8 +94,26 @@ function kit(): Promise<typeof Kit> {
   return loaded;
 }
 
+/**
+ * WalletConnect starts its client in the background and reports itself unavailable until
+ * that is done. The kit's wallet list is drawn once, when it opens: opened too early it
+ * showed WalletConnect as "Install", a link to walletconnect.com, and on a phone, where
+ * the extension does not exist, that left no way to connect. So the list waits for it,
+ * for a bounded time: a phone that cannot reach the relay still gets the list.
+ */
+async function bridgeReady(): Promise<void> {
+  const wc = bridge;
+  if (!wc) return;
+  const until = Date.now() + BRIDGE_WAIT_MS;
+  while (Date.now() < until) {
+    if (await wc.isAvailable().catch(() => false)) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
 export async function connectWallet(): Promise<string> {
   const StellarWalletsKit = await kit();
+  await bridgeReady();
   try {
     const { address } = await StellarWalletsKit.authModal();
     return address;
