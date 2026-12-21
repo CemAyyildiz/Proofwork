@@ -14,6 +14,9 @@ const kit = vi.hoisted(() => ({
   /** Params each WalletConnectModule was built with. */
   wcParams: [] as unknown[],
   projectId: null as string | null,
+  /** What WalletConnect's isAvailable answers: false until its client has started. */
+  bridgeUp: true,
+  authModal: vi.fn(async () => ({ address: "G_A" })),
 }));
 
 vi.mock("@creit.tech/stellar-wallets-kit/sdk", () => {
@@ -23,6 +26,7 @@ vi.mock("@creit.tech/stellar-wallets-kit/sdk", () => {
       init: kit.init,
       setWallet: kit.setWallet,
       signTransaction: kit.signTransaction,
+      authModal: kit.authModal,
       get selectedModule() {
         if (!kit.selected) throw { code: -3, message: "Please set the wallet first" };
         return { productId: kit.selected };
@@ -36,6 +40,9 @@ vi.mock("@creit.tech/stellar-wallets-kit/modules/wallet-connect", () => ({
     productId = "wallet_connect";
     constructor(params: unknown) {
       kit.wcParams.push(params);
+    }
+    async isAvailable() {
+      return kit.bridgeUp;
     }
   },
   WalletConnectTargetChain: { PUBLIC: "stellar:pubnet", TESTNET: "stellar:testnet" },
@@ -55,6 +62,8 @@ beforeEach(() => {
   kit.selected = undefined;
   kit.projectId = null;
   kit.wcParams = [];
+  kit.bridgeUp = true;
+  kit.authModal.mockClear();
   kit.init.mockReset();
   kit.setWallet.mockClear();
   kit.signTransaction.mockClear();
@@ -126,6 +135,50 @@ describe("the wallet kit loader", () => {
     expect(kit.signTransaction).not.toHaveBeenCalled();
     expect(await signTransaction("G_A", "X2")).toBe("SIGNED");
     expect(kit.init).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("the wallet list", () => {
+  const withBridge = async <T>(run: (m: typeof import("@/wallet/kit")) => Promise<T>): Promise<T> => {
+    kit.projectId = "0123456789abcdef0123456789abcdef";
+    vi.stubGlobal("window", { location: { origin: "https://proofwork.online" } });
+    vi.useFakeTimers();
+    try {
+      return await run(await import("@/wallet/kit"));
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  };
+
+  it("opens at once without WalletConnect", async () => {
+    const { connectWallet } = await import("@/wallet/kit");
+    expect(await connectWallet()).toBe("G_A");
+    expect(kit.authModal).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for WalletConnect to start, so a phone is not shown it as \"Install\"", async () => {
+    kit.bridgeUp = false;
+    await withBridge(async ({ connectWallet }) => {
+      const connecting = connectWallet();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(kit.authModal).not.toHaveBeenCalled();
+      kit.bridgeUp = true;
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await connecting).toBe("G_A");
+      expect(kit.authModal).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("opens anyway when WalletConnect never starts", async () => {
+    kit.bridgeUp = false;
+    await withBridge(async ({ connectWallet, BRIDGE_WAIT_MS }) => {
+      const connecting = connectWallet();
+      await vi.advanceTimersByTimeAsync(BRIDGE_WAIT_MS - 500);
+      expect(kit.authModal).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await connecting).toBe("G_A");
+    });
   });
 });
 
