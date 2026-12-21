@@ -14,6 +14,8 @@ const kit = vi.hoisted(() => ({
   /** Params each WalletConnectModule was built with. */
   wcParams: [] as unknown[],
   projectId: null as string | null,
+  /** Overrides publicEnv.isMainnet when set. */
+  mainnet: undefined as boolean | undefined,
   /** What WalletConnect's isAvailable answers: false until its client has started. */
   bridgeUp: true,
   authModal: vi.fn(async () => ({ address: "G_A" })),
@@ -34,7 +36,11 @@ vi.mock("@creit.tech/stellar-wallets-kit/sdk", () => {
     },
   };
 });
-vi.mock("@creit.tech/stellar-wallets-kit/modules/varial", () => ({ VarialModule: class {}, VARIAL_ID: "varial" }));
+vi.mock("@creit.tech/stellar-wallets-kit/modules/varial", () => ({ VarialModule: class { productId = "varial"; }, VARIAL_ID: "varial" }));
+vi.mock("@creit.tech/stellar-wallets-kit/modules/xbull", () => ({ xBullModule: class { productId = "xbull"; } }));
+vi.mock("@creit.tech/stellar-wallets-kit/modules/lobstr", () => ({ LobstrModule: class { productId = "lobstr"; } }));
+vi.mock("@creit.tech/stellar-wallets-kit/modules/hana", () => ({ HanaModule: class { productId = "hana"; } }));
+vi.mock("@creit.tech/stellar-wallets-kit/modules/hotwallet", () => ({ HotWalletModule: class { productId = "hot-wallet"; } }));
 vi.mock("@creit.tech/stellar-wallets-kit/modules/wallet-connect", () => ({
   WalletConnectModule: class {
     productId = "wallet_connect";
@@ -51,7 +57,10 @@ vi.mock("@/config/public-env", async (orig) => {
   const real = await orig<typeof import("@/config/public-env")>();
   return {
     ...real,
-    publicEnv: new Proxy(real.publicEnv, { get: (t, k) => (k === "walletConnectProjectId" ? kit.projectId : t[k as keyof typeof t]) }),
+    publicEnv: new Proxy(real.publicEnv, {
+      get: (t, k) =>
+        k === "walletConnectProjectId" ? kit.projectId : k === "isMainnet" && kit.mainnet !== undefined ? kit.mainnet : t[k as keyof typeof t],
+    }),
   };
 });
 
@@ -61,6 +70,7 @@ beforeEach(() => {
   kit.loads = 0;
   kit.selected = undefined;
   kit.projectId = null;
+  kit.mainnet = undefined;
   kit.wcParams = [];
   kit.bridgeUp = true;
   kit.authModal.mockClear();
@@ -100,11 +110,19 @@ describe("the wallet kit loader", () => {
     expect(kit.setWallet).not.toHaveBeenCalled();
   });
 
-  it("offers only the Varial extension without a WalletConnect project ID", async () => {
+  it("offers only the extensions without a WalletConnect project ID, Varial first", async () => {
+    kit.mainnet = false;
     const { signTransaction } = await import("@/wallet/kit");
     await signTransaction("G_A", "X1");
-    expect(modulesOf()).toHaveLength(1);
+    expect(modulesOf().map((m) => m.productId)).toEqual(["varial", "xbull", "lobstr", "hana"]);
     expect(kit.wcParams).toEqual([]);
+  });
+
+  it("adds HOT Wallet on mainnet only, since it signs for mainnet whatever it is asked", async () => {
+    kit.mainnet = true;
+    const { signTransaction } = await import("@/wallet/kit");
+    await signTransaction("G_A", "X1");
+    expect(modulesOf().map((m) => m.productId)).toEqual(["varial", "xbull", "lobstr", "hana", "hot-wallet"]);
   });
 
   it("adds WalletConnect for the Varial mobile app when a project ID is set, on the build's network", async () => {
@@ -116,7 +134,7 @@ describe("the wallet kit loader", () => {
     } finally {
       vi.unstubAllGlobals();
     }
-    expect(modulesOf().map((m) => m.productId)).toEqual([undefined, "wallet_connect"]);
+    expect(modulesOf().map((m) => m.productId).at(-1)).toBe("wallet_connect");
     expect(kit.wcParams).toEqual([
       expect.objectContaining({
         projectId: "0123456789abcdef0123456789abcdef",
@@ -124,6 +142,31 @@ describe("the wallet kit loader", () => {
         allowedChains: [expect.stringMatching(/^stellar:(pubnet|testnet)$/)],
       }),
     ]);
+  });
+
+  it("lists only Stellar wallets on the phone, for the build's network", async () => {
+    const { WALLETCONNECT_WALLETS } = await import("@/wallet/kit");
+    for (const mainnet of [true, false]) {
+      vi.resetModules();
+      kit.init.mockReset();
+      kit.wcParams = [];
+      kit.mainnet = mainnet;
+      kit.projectId = "0123456789abcdef0123456789abcdef";
+      vi.stubGlobal("window", { location: { origin: "https://proofwork.online" } });
+      try {
+        const { signTransaction } = await import("@/wallet/kit");
+        await signTransaction("G_A", "X1");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+      const ids = [...WALLETCONNECT_WALLETS[mainnet ? "mainnet" : "testnet"]];
+      expect(kit.wcParams).toEqual([expect.objectContaining({ appKitOptions: { includeWalletIds: ids, featuredWalletIds: ids } })]);
+    }
+    // Varial leads both lists; every ID is a WalletConnect explorer ID.
+    for (const ids of Object.values(WALLETCONNECT_WALLETS)) {
+      expect(ids[0]).toBe("997a355c8f682468706a76cff1b004a7115f505fb962dac54b6e9b442dd1c380");
+      for (const id of ids) expect(id).toMatch(/^[0-9a-f]{64}$/);
+    }
   });
 
   it("a load that failed is tried again on the next action", async () => {

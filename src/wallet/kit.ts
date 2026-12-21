@@ -6,7 +6,8 @@ import { publicEnv } from "@/config/public-env";
 
 /**
  * Browser-only wallet layer. The kit is a static singleton; we initialise it
- * once, on the network the app was built for, with Varial (formerly Freighter), the wallet contributors will have.
+ * once, on the network the app was built for, with Varial (formerly Freighter) first and the other
+ * Stellar wallets that can sign a message after it.
  * Secret keys never exist in this process.
  *
  * The kit is loaded on the first wallet action, never with the page: on
@@ -42,6 +43,30 @@ const THEME: SwkAppTheme = {
   "font-family": "inherit",
 };
 
+/**
+ * WalletConnect explorer IDs of the Stellar wallets the phone list offers, for the
+ * build's network: wallets people hold, not custody platforms. Varial first, as the
+ * one Proofwork's own guides use.
+ */
+export const WALLETCONNECT_WALLETS = {
+  mainnet: [
+    "997a355c8f682468706a76cff1b004a7115f505fb962dac54b6e9b442dd1c380", // Varial
+    "76a3d548a08cf402f5c7d021f24fd2881d767084b387a5325df88bc3d4b6f21b", // LOBSTR
+    "aee5083aac025c4c3f1c9afc31ea89dbddca0b1c248195bef469fc4886ae3ab2", // HOT Wallet
+    "9c78aee7d8a771255942334d06d2cbab89e2178ee49fee4ea3b6c78032fcac76", // Scopuly
+    "0b415a746fb9ee99cce155c2ceca0c6f6061b1dbca2d722b3ba16381d0562150", // SafePal
+    "380efff687c7d2222d62378c588d45d2e0ff40a0fc4d8f778c4d6fbe58cec5ed", // Atomic Wallet
+  ],
+  testnet: [
+    "997a355c8f682468706a76cff1b004a7115f505fb962dac54b6e9b442dd1c380", // Varial
+    "9c78aee7d8a771255942334d06d2cbab89e2178ee49fee4ea3b6c78032fcac76", // Scopuly
+  ],
+} as const;
+
+function walletConnectWallets(): readonly string[] {
+  return WALLETCONNECT_WALLETS[publicEnv.isMainnet ? "mainnet" : "testnet"];
+}
+
 /** The visitor closed the wallet modal: not an error, the button just resets. */
 export class WalletCancelled extends Error {
   constructor() {
@@ -52,11 +77,21 @@ export class WalletCancelled extends Error {
 
 function kit(): Promise<typeof Kit> {
   loaded ??= (async () => {
-    const [{ StellarWalletsKit }, { VarialModule, VARIAL_ID }] = await Promise.all([
+    const [{ StellarWalletsKit }, { VarialModule, VARIAL_ID }, { xBullModule }, { LobstrModule }, { HanaModule }] = await Promise.all([
       import("@creit.tech/stellar-wallets-kit/sdk"),
       import("@creit.tech/stellar-wallets-kit/modules/varial"),
+      import("@creit.tech/stellar-wallets-kit/modules/xbull"),
+      import("@creit.tech/stellar-wallets-kit/modules/lobstr"),
+      import("@creit.tech/stellar-wallets-kit/modules/hana"),
     ]);
-    const modules: ModuleInterface[] = [new VarialModule()];
+    // Only wallets that sign a message: signing in is a signed message, and a wallet
+    // without it (Albedo, Ledger, Trezor) would stop every visitor at the first step.
+    const modules: ModuleInterface[] = [new VarialModule(), new xBullModule(), new LobstrModule(), new HanaModule()];
+    if (publicEnv.isMainnet) {
+      // HOT signs for mainnet whatever network it is asked for, so a testnet build leaves it out.
+      const { HotWalletModule } = await import("@creit.tech/stellar-wallets-kit/modules/hotwallet");
+      modules.push(new HotWalletModule());
+    }
     const projectId = publicEnv.walletConnectProjectId;
     if (projectId) {
       // The Varial mobile app connects only over WalletConnect, also from its own in-app browser.
@@ -67,6 +102,9 @@ function kit(): Promise<typeof Kit> {
         projectId,
         metadata: { name: "Proofwork", description: "Human-verified bounties settled on Stellar", url: origin, icons: [`${origin}/icon.svg`] },
         allowedChains: [publicEnv.isMainnet ? WalletConnectTargetChain.PUBLIC : WalletConnectTargetChain.TESTNET],
+        // The kit gives AppKit an Ethereum network, so its list held every wallet it knows,
+        // MetaMask and Trust among them, which cannot sign for Stellar. Only Stellar wallets.
+        appKitOptions: { includeWalletIds: [...walletConnectWallets()], featuredWalletIds: [...walletConnectWallets()] } as never,
       });
       modules.push(bridge);
     }

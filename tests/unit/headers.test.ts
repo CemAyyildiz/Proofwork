@@ -81,6 +81,17 @@ describe("content security policy", () => {
     expect(csp).toContain("font-src 'self' https://fonts.reown.com");
   });
 
+  it("lets HOT Wallet's widget and relay through on mainnet only, where the app offers it", () => {
+    const main = contentSecurityPolicy({ nonce: NONCE, network: "mainnet", dev: false });
+    expect(directive(main, "frame-src")).toContain("https://hot-labs.org");
+    expect(directive(main, "connect-src")).toContain("https://h4n.app");
+    expect(directive(main, "img-src")).toContain("https://storage.herewallet.app");
+    const test = contentSecurityPolicy({ nonce: NONCE, network: "testnet", dev: false });
+    for (const name of ["frame-src", "connect-src", "img-src"]) {
+      expect(directive(test, name).join(" ")).not.toMatch(/hot-labs|h4n\.app|herewallet/);
+    }
+  });
+
   it("on a mainnet build, lets the browser reach no testnet host", () => {
     const hosts = directive(contentSecurityPolicy({ nonce: NONCE, network: "mainnet", dev: false }), "connect-src");
     expect(hosts).toContain(NETWORKS.mainnet.horizonUrl);
