@@ -4,7 +4,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { env } from "@/config/env";
 import * as schema from "./schema";
-import { dbSocket } from "./socket";
+import { dbSocket, oneQueryPerConnection } from "./socket";
 
 /**
  * One connection pool per server process. Works unchanged against local
@@ -23,7 +23,7 @@ function create(): Client {
     prepare: false,
     socket: dbSocket,
   };
-  const client = postgres(env.DATABASE_URL, options);
+  const client = oneQueryPerConnection(postgres(env.DATABASE_URL, options));
   return drizzle({ client, schema });
 }
 
