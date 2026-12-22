@@ -1,7 +1,7 @@
 import "server-only";
 import { and, asc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, lte, notExists, notInArray, or, sql } from "drizzle-orm";
 import { db, type Db } from "@/db/client";
-import { campaigns, decisions, payouts, submissions, type Submission } from "@/db/schema";
+import { campaigns, decisionIntents, decisions, payouts, submissions, type Submission } from "@/db/schema";
 import { nextPostState, POST_HIDDEN, postStateOf, type PostState } from "@/domain/post-state";
 import { postIdSchema } from "@/domain/submission-url";
 import { AppError, isAppError } from "@/lib/errors";
@@ -103,6 +103,9 @@ export interface ApplyPostAnswerOptions {
  * rejected by a FAIL, only records the removal and keeps its place, so
  * removal never opens a second payout or a retry after a FAIL.
  *
+ * A row whose decision is being recorded on chain is not removed until that is
+ * finished; the next check removes it then.
+ *
  * The write is guarded on the post columns of `row`: when another check got
  * there first, or the lease guard holds, nothing is written and the row's
  * current state is returned.
@@ -125,6 +128,8 @@ export async function applyPostAnswer(row: PostAnswerRow, answer: PostAuthor, co
     row.postHiddenAt === null ? isNull(submissions.postHiddenAt) : eq(submissions.postHiddenAt, row.postHiddenAt),
     row.postCheckedAt === null ? isNull(submissions.postCheckedAt) : eq(submissions.postCheckedAt, row.postCheckedAt),
     noPayoutRun,
+    // A decision on its way to the chain is finished first: rejecting the row under it would leave a decision on chain the app cannot record.
+    state === "removed" ? notExists(conn.select({ id: decisionIntents.submissionId }).from(decisionIntents).where(eq(decisionIntents.submissionId, submissions.id))) : undefined,
   );
 
   const written = await conn.transaction(async (tx) => {

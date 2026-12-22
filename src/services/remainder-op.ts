@@ -21,11 +21,13 @@ import { db, type Db } from "@/db/client";
 import { campaigns, type Campaign } from "@/db/schema";
 import { horizonTxLanded, type TxLandedReader } from "@/escrow/horizon";
 import type { EscrowPort } from "@/escrow/port";
+import { toStroops } from "@/escrow/amount";
 import { AppError } from "@/lib/errors";
+import { ESCROW_DUST_STROOPS } from "./campaign";
 import { findOp, prepareOp, submitOp, type OnConfirmed, type Verify } from "./escrow-ops";
 import { assertNotBlocked } from "./moderation";
 import { recordRemainder } from "./payout";
-import { checkRemainder, isEmptyBalance, RemainderError, type RemainderCheck } from "./remainder";
+import { checkRemainder, RemainderError, type RemainderCheck } from "./remainder";
 
 export interface PreparedRemainder {
   opId: string;
@@ -81,11 +83,12 @@ export const horizonTxLandedReader: TxLandedReader = (txHash) => horizonTxLanded
 
 /**
  * The return is visible once this op's own transaction is successful on
- * chain and the escrow reads empty. An escrow emptied by another
+ * chain and the escrow reads empty, but for dust anyone may send it (under a
+ * cent). An escrow emptied by another
  * transaction (a sweep with `pnpm escrow:close`) never confirms this op.
  */
 function emptied(escrow: EscrowPort, contractId: string, landed: TxLandedReader): Verify {
-  return async (res) => (await landed(res.txHash)) && isEmptyBalance((await escrow.readOnChain(contractId)).balance);
+  return async (res) => (await landed(res.txHash)) && toStroops((await escrow.readOnChain(contractId)).balance) < ESCROW_DUST_STROOPS;
 }
 
 /** Record the confirmed return on the campaign; the same hash again changes nothing. */

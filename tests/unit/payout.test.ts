@@ -883,8 +883,11 @@ describe("prepareClose", () => {
   it("prepares the dispute op when every payout is released and the lease is free", async () => {
     const { ids } = await passed(2);
     await approve(ids);
-    await conn.update(payouts).set({ status: "released" });
-    await conn.update(submissions).set({ status: "paid" });
+    for (let n = 0; n < ids.length; n++) {
+      const [op] = await prepareReleaseOp(CAMPAIGN, ids, { pubkey: FUNDER }, escrow, conn);
+      if (!op) throw new Error("no release prepared");
+      await confirmReleaseOp({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn);
+    }
     const dispute = vi.spyOn(escrow, "buildDispute");
     await expect(closeIt()).resolves.toMatchObject({ unsignedXdr: expect.any(String) });
     expect(dispute).toHaveBeenCalledWith(expect.any(String), FUNDER, [0]);

@@ -1,6 +1,7 @@
 import "server-only";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, notExists, sql } from "drizzle-orm";
 import { z } from "zod";
+import { campaignIntakeLock, withAdvisoryLock } from "@/db/advisory-lock";
 import { db, type Db } from "@/db/client";
 import {
   campaigns,
@@ -638,20 +639,24 @@ export async function requestAppeal(submissionId: string, actor: { pubkey: strin
   const count = (await conn.select({ n: sql<number>`count(*)::int` }).from(decisions).where(eq(decisions.submissionId, s.id)))[0]?.n ?? 0;
   if (count === 0) throw AppError.conflict("no decision to appeal");
   if (count >= 2) throw AppError.conflict("the one re-review has already been used");
-  // Conditional so an appeal racing a close or another appeal cannot land.
-  const moved = await conn
-    .update(submissions)
-    .set({ status: "appealed" })
-    .where(
-      and(
-        eq(submissions.id, s.id),
-        eq(submissions.status, "rejected"),
-        isNull(submissions.postRemovedAt),
-        notExists(conn.select({ id: campaigns.id }).from(campaigns).where(and(eq(campaigns.id, submissions.campaignId), isNotNull(campaigns.closedAt)))),
-      ),
-    )
-    .returning({ id: submissions.id });
-  if (moved.length !== 1) throw AppError.conflict("submission changed concurrently; retry");
+  // Under the campaign's intake lock, which a close being sent holds too: either it sees this appeal or this sees the close.
+  await withAdvisoryLock(conn, campaignIntakeLock(s.campaignId), async (tx) => {
+    if (await closeInFlight(s.campaignId, tx)) throw AppError.conflict("campaign is closing");
+    // Conditional so an appeal racing a close or another appeal cannot land.
+    const moved = await tx
+      .update(submissions)
+      .set({ status: "appealed" })
+      .where(
+        and(
+          eq(submissions.id, s.id),
+          eq(submissions.status, "rejected"),
+          isNull(submissions.postRemovedAt),
+          notExists(tx.select({ id: campaigns.id }).from(campaigns).where(and(eq(campaigns.id, submissions.campaignId), isNotNull(campaigns.closedAt)))),
+        ),
+      )
+      .returning({ id: submissions.id });
+    if (moved.length !== 1) throw AppError.conflict("submission changed concurrently; retry");
+  });
 }
 
 export async function getDecision(id: string, conn: Db = db) {

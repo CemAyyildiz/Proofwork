@@ -24,7 +24,7 @@ import { describePrizes, prizeSum } from "@/domain/prizes";
 import { currentUser } from "@/lib/current-user";
 import { formatDateShort, formatRelative, formatUsdc } from "@/lib/format";
 import { canManageCampaign } from "@/services/access";
-import { fundingReadiness, fundSubmitted, getCampaignBySlug, horizonFunderAccountReader, limitRefusal } from "@/services/campaign";
+import { fundingReadiness, fundMayLand, fundSubmitted, getCampaignBySlug, horizonFunderAccountReader, limitRefusal } from "@/services/campaign";
 import { listOps } from "@/services/escrow-ops";
 import { submissionsForFunder } from "@/services/payout";
 
@@ -83,7 +83,8 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
   // A draft that does not fit under the funder's limits is refused at deploy; say so here, before the click.
   const refusal = walletStep === "deploy" ? await limitRefusal(user.pubkey, c.budget, funderLimits()) : null;
   const overLimit = refusal ? { message: refusal.message, caps: capsOf(refusal.details) } : null;
-  const canAbandon = escrowStage === "deployed" && !fundSent;
+  // A fund that failed and can no longer land does not hold the campaign open; the escrow is read before it is given up.
+  const canAbandon = escrowStage === "deployed" && !(fundSent && (await fundMayLand(c.id)));
   const open = stage === "open" || stage === "reviewing_and_paying" || stage === "ready_to_close";
 
   const meter = slotParts(c, counts, now);
