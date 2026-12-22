@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense, type ReactNode } from "react";
@@ -29,6 +30,7 @@ import { listOps } from "@/services/escrow-ops";
 import { submissionsForFunder } from "@/services/payout";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Campaign" };
 
 /** The page waits this long for Horizon before it shows the wallet as not checked. */
 const READINESS_TIMEOUT_MS = 4_000;

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
+import { sendJson } from "@/lib/send-json";
 import { PROFILE_LIMITS, profilePath, TELEGRAM_PATTERN } from "@/domain/profile";
 
 export const formField =
@@ -25,15 +26,7 @@ export interface ProfileFields {
   city: string;
 }
 
-type ErrorBody = { message?: string; details?: { issues?: Array<{ path: unknown[]; message: string }> } };
-
-async function send(method: "PUT", body: unknown): Promise<void> {
-  const res = await fetch("/api/profile", { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  if (res.ok) return;
-  const json = (await res.json().catch(() => null)) as ErrorBody | null;
-  const issue = json?.details?.issues?.[0];
-  throw new Error(issue ? `${issue.path.join(".")}: ${issue.message}` : (json?.message ?? `request failed (${res.status})`));
-}
+const FIELD_LABELS = { displayName: "Display name", bio: "Bio", email: "Email", telegram: "Telegram", country: "Country", city: "City" };
 
 /**
  * The profile form in Account settings. The limits mirror `profileSchema`;
@@ -86,7 +79,7 @@ export function ProfileForm({
       city: f.get("city"),
     };
     void act("save", async () => {
-      await send("PUT", body);
+      await sendJson("/api/profile", body, { method: "PUT", labels: FIELD_LABELS });
       setDone(true);
       router.refresh();
     });

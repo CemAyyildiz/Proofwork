@@ -4,9 +4,11 @@ import { z } from "zod";
 import { PLAIN, PLAIN_LINES, PLAIN_TEXT } from "@/domain/plain-text";
 import { db, type Db } from "@/db/client";
 import { campaigns, payouts, profiles, submissions, xAccounts } from "@/db/schema";
+import { submissionState, type SubmissionState } from "@/domain/submission-state";
 import { isCountryCode, PROFILE_LIMITS, TELEGRAM_PATTERN } from "@/domain/profile";
 import { pubkeySchema } from "@/domain/wallet-auth";
 import { AppError } from "@/lib/errors";
+import { placesGiven } from "./my-submissions";
 import { contributorPayouts, type RecentPayout } from "./public-directory";
 import { countSubmissionsByCampaign } from "./submission-counts";
 
@@ -128,6 +130,22 @@ export interface ApprovedSubmission {
   submittedAt: Date;
   /** Null until the payout is released on chain. */
   payout: WorkPayout | null;
+  /** What follows from the pass: paid, a payout on its way, a chance at a prize, or none of them. */
+  standing: "paid" | "waiting" | "eligible" | "no-prize" | "unpaid";
+}
+
+function standingOf(state: SubmissionState): ApprovedSubmission["standing"] {
+  switch (state.kind) {
+    case "paid":
+    case "eligible":
+      return state.kind;
+    case "not-selected":
+      return "no-prize";
+    case "closed-unpaid":
+      return "unpaid";
+    default:
+      return "waiting";
+  }
 }
 
 /** A listed campaign the wallet funded that reached funded or later. */
@@ -217,16 +235,25 @@ export async function profileView(pubkey: string, conn: Db = db): Promise<Profil
       campaignTitle: campaigns.title,
       campaignSlug: campaigns.slug,
       submittedAt: submissions.submittedAt,
+      campaignId: campaigns.id,
+      prizes: campaigns.prizes,
+      closedAt: campaigns.closedAt,
+      deadlineAt: campaigns.deadlineAt,
+      postRemovedAt: submissions.postRemovedAt,
+      status: submissions.status,
+      payoutStatus: payouts.status,
+      place: payouts.place,
       amount: payouts.amount,
       releaseTxHash: payouts.releaseTxHash,
       releasedAt: payouts.releasedAt,
     })
     .from(submissions)
     .innerJoin(campaigns, eq(campaigns.id, submissions.campaignId))
-    .leftJoin(payouts, and(eq(payouts.submissionId, submissions.id), released))
+    .leftJoin(payouts, eq(payouts.submissionId, submissions.id))
     .where(isApproved)
     .orderBy(desc(submissions.submittedAt))
     .limit(LIST_LIMIT);
+  const given = await placesGiven(approved.filter((s) => s.prizes !== null).map((s) => s.campaignId), conn);
   const [approvedTotal] = await conn
     .select({ n: sql<number>`count(*)::int` })
     .from(submissions)
@@ -269,9 +296,22 @@ export async function profileView(pubkey: string, conn: Db = db): Promise<Profil
     displayName: row?.displayName ?? null,
     bio: row?.bio ?? null,
     xUrl: x ? xProfileUrl(x.xUserId) : null,
-    submissions: approved.map(({ amount, releaseTxHash, releasedAt, ...s }) => ({
-      ...s,
-      payout: amount !== null && releaseTxHash !== null && releasedAt !== null ? { amount, releaseTxHash, releasedAt } : null,
+    submissions: approved.map(({ workUrl, campaignTitle, campaignSlug, submittedAt, amount, releaseTxHash, releasedAt, ...s }) => ({
+      workUrl,
+      campaignTitle,
+      campaignSlug,
+      submittedAt,
+      payout: s.payoutStatus === "released" && amount !== null && releaseTxHash !== null && releasedAt !== null ? { amount, releaseTxHash, releasedAt } : null,
+      standing: standingOf(
+        submissionState({
+          status: s.status,
+          postRemovedAt: s.postRemovedAt,
+          // Every row here is approved, so its latest decision is a pass.
+          decisions: [{ outcome: "PASS", txHash: "recorded" }],
+          payout: s.payoutStatus !== null && amount !== null ? { status: s.payoutStatus, place: s.place, amount, releaseTxHash } : null,
+          campaign: { winners: s.prizes !== null, closedAt: s.closedAt, deadlineAt: s.deadlineAt, placesLeft: s.prizes ? s.prizes.length - (given.get(s.campaignId) ?? 0) : 0 },
+        }),
+      ),
     })),
     payouts: await contributorPayouts(pubkey, LIST_LIMIT, conn),
     funded: fundedRows.map(({ id, ...c }) => ({ ...c, paid: counts.get(id)?.paid ?? 0 })),

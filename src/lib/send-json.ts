@@ -1,0 +1,28 @@
+/** What a form says when its request got no answer at all: no signal, or the connection dropped. */
+export const NOT_REACHED = "The request did not reach Proofwork. Try again.";
+
+type ErrorBody = { message?: unknown; details?: { issues?: Array<{ path: unknown[]; message: string }> } };
+
+/**
+ * Sends a form's JSON to one of the app's own routes and returns the answer.
+ * Whatever goes wrong is thrown as a sentence for the page: the route's own
+ * message, the first field it refused, named by `labels` as the form names
+ * it, or a plain line when there was no answer or a host's error page.
+ */
+export async function sendJson<T>(path: string, body: unknown, { method = "POST", labels = {} }: { method?: "POST" | "PUT" | "DELETE"; labels?: Record<string, string> } = {}): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(path, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  } catch {
+    throw new Error(NOT_REACHED);
+  }
+  const json = (await res.json().catch(() => null)) as (T & ErrorBody) | null;
+  if (res.ok && json !== null) return json;
+  const issue = json?.details?.issues?.[0];
+  if (issue) {
+    const field = issue.path.join(".");
+    const name = labels[field] ?? labels[String(issue.path[0])] ?? field;
+    throw new Error(name ? `${name}: ${issue.message}` : issue.message);
+  }
+  throw new Error(typeof json?.message === "string" && json.message ? json.message : `Proofwork could not answer (${res.status}). Reload the page to see whether it went through, then try again.`);
+}

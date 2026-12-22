@@ -9,8 +9,9 @@ import { ordinal } from "./prizes";
  * - only a decision with a confirmed transaction counts as made (AD-9), and a
  *   re-review in progress is still in review;
  * - only a released payout with its transaction is paid;
- * - a pass on a winner campaign is "not selected" once the campaign closed,
- *   or once the deadline passed with every place given.
+ * - a pass on a winner campaign is eligible for a prize, not owed one, and is "not selected" once the campaign closed,
+ *   or once the deadline passed with every place given;
+ * - a pass on a per-post campaign that closed without paying it stays unpaid.
  *
  * A removed post ends the row ("Post removed from X") unless it already has a
  * payout row, which keeps its won or paid label as on the campaign page; the
@@ -40,6 +41,8 @@ export type SubmissionState =
   | { kind: "payment-failed" }
   | { kind: "removed" }
   | { kind: "passed" }
+  | { kind: "eligible" }
+  | { kind: "closed-unpaid" }
   | { kind: "not-passed" }
   | { kind: "not-selected" }
   | { kind: "closed-unreviewed" }
@@ -60,10 +63,10 @@ export function submissionState(s: SubmissionStateInput, now = Date.now()): Subm
   // Closing a campaign rejects every submission still without a decision.
   if (!latest) return s.status === "rejected" ? { kind: "closed-unreviewed" } : { kind: "in-review" };
   if (latest.outcome === "FAIL") return { kind: "not-passed" };
-  if (!s.campaign.winners) return { kind: "passed" };
+  if (!s.campaign.winners) return { kind: s.campaign.closedAt ? "closed-unpaid" : "passed" };
   if (s.campaign.closedAt) return { kind: "not-selected" };
-  if (s.campaign.deadlineAt.getTime() > now) return { kind: "passed" };
-  return s.campaign.placesLeft > 0 ? { kind: "passed" } : { kind: "not-selected" };
+  if (s.campaign.deadlineAt.getTime() > now) return { kind: "eligible" };
+  return s.campaign.placesLeft > 0 ? { kind: "eligible" } : { kind: "not-selected" };
 }
 
 const placeName = (place: number | null) => (place === null ? "a prize" : `${ordinal(place)} place`);
@@ -82,7 +85,10 @@ export function submissionStateLabel(state: SubmissionState): string {
     case "removed":
       return "Post removed from X";
     case "passed":
+    case "eligible":
       return "Passed";
+    case "closed-unpaid":
+      return "Closed unpaid";
     case "not-passed":
       return "Not passed";
     case "not-selected":

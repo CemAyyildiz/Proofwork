@@ -48,6 +48,8 @@ export async function generateMetadata({ params }: { params: Promise<{ slug: str
   return {
     title: c.title,
     description,
+    // Reached by its link only, like it is left out of every list and of the sitemap.
+    ...(c.listed ? {} : { robots: { index: false } }),
     openGraph: { title: c.title, description, type: "website" },
     twitter: { card: "summary_large_image", title: c.title, description },
   };
@@ -149,6 +151,7 @@ export default async function ContributorCampaignPage({
       </section>
 
       <Payouts
+        winners={c.prizes !== null}
         fee={{ gross: amount(sample), net: amount(netOfFee(sample)) }}
         payouts={payouts.map((p) => ({
           shortId: p.shortId,

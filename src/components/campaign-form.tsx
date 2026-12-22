@@ -8,6 +8,7 @@ import { ax, figure, figureAxes, stroopsOf } from "@/components/workspace/kit";
 import { LimitMeter } from "@/components/workspace/limit-meter";
 import { describePrizes, equalSplit, MAX_PRIZES, ordinal } from "@/domain/prizes";
 import { fromStroops, toStroops } from "@/escrow/amount";
+import { sendJson } from "@/lib/send-json";
 import { formatDateShort, formatUsdc } from "@/lib/format";
 
 const field =
@@ -32,9 +33,21 @@ interface Draft {
 /** How the prizes are set: the budget shared equally between the winners, or an amount per place. */
 type PrizeMode = "equal" | "custom";
 
+const USE_A_DOT = "Use a dot for decimals and nothing between thousands, for example 1000 or 0.5.";
+
+/**
+ * An amount as typed, with a decimal comma turned into a dot: many phone
+ * keypads have only the comma. "1,000" is left as it is, and refused: it is a
+ * thousand to one funder and one to another.
+ */
+export function dotDecimal(typed: string): string {
+  const v = typed.trim();
+  return /^\d+,\d{1,7}$/.test(v) && !/^[1-9]\d*,\d{3}$/.test(v) ? v.replace(",", ".") : v;
+}
+
 /** The prize list the form sends: the equal split of the budget, or the amounts typed per place. */
 function prizeList(mode: PrizeMode, budget: string, count: number, custom: readonly string[]): string[] {
-  return mode === "equal" ? equalSplit(budget, count) : custom.slice(0, count).map((p) => p.trim());
+  return mode === "equal" ? equalSplit(budget, count) : custom.slice(0, count).map(dotDecimal);
 }
 
 /** The winners field as typed, as a count in 1..MAX_PRIZES; anything not a number falls back to `fallback`. */
@@ -49,12 +62,19 @@ function clampWinners(text: string, fallback: number): number {
  */
 function prizeProblem(mode: PrizeMode, budget: string, count: number, prizes: readonly string[]): string | null {
   const budgetStroops = stroopsOf(budget);
-  if (budgetStroops === null) return "Set a budget.";
+  if (budgetStroops === null) {
+    if (budget === "") return "Set a budget.";
+    return budget.includes(",") ? USE_A_DOT : "Set a budget as a positive USDC amount, at most 7 decimals.";
+  }
   if (mode === "equal" && prizes.length === 0) return `The budget is too small to split between ${count} winners.`;
+  if (prizes.some((p) => p.includes(","))) return USE_A_DOT;
   if (prizes.length < count || prizes.some((p) => stroopsOf(p) === null)) return "Give every place a positive USDC amount, at most 7 decimals.";
   const sum = prizes.reduce((t, p) => t + (stroopsOf(p) ?? 0n), 0n);
   return sum > budgetStroops ? "The prizes add up to more than the budget." : null;
 }
+
+/** The server names a refused field by its key; the form shows it under these labels. */
+const FIELD_LABELS = { title: "Title", brief: "Brief", prizes: "Prizes", budget: "Budget", deadlineAt: "Deadline", disputeResolverPubkey: "Dispute resolver" };
 
 const DAYS = [3, 7, 14, 30] as const;
 
@@ -110,19 +130,14 @@ export function CampaignForm({
       title: f.get("title"),
       brief: f.get("brief"),
       prizes: prizeList(mode, draft.budget, count, custom),
-      budget: f.get("budget"),
+      budget: draft.budget,
       deadlineAt: new Date(Date.now() + days * 86_400_000).toISOString(),
       disputeResolverPubkey: f.get("disputeResolverPubkey"),
       founderSealedReview: f.get("founderSealedReview") === "on",
     };
     try {
-      const res = await fetch("/api/campaigns", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-      const json = (await res.json()) as { slug?: string; message?: string; details?: { issues?: Array<{ path: unknown[]; message: string }> } };
-      if (!res.ok) {
-        const issue = json.details?.issues?.[0];
-        throw new Error(issue ? `${issue.path.join(".")}: ${issue.message}` : (json.message ?? "failed"));
-      }
-      router.push(`/campaigns/${json.slug}`);
+      const { slug } = await sendJson<{ slug: string }>("/api/campaigns", body, { labels: FIELD_LABELS });
+      router.push(`/campaigns/${slug}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "failed");
       setBusy(false);
@@ -135,7 +150,7 @@ export function CampaignForm({
       const v = f.get(k);
       return typeof v === "string" ? v : "";
     };
-    setDraft({ title: text("title"), budget: text("budget") });
+    setDraft({ title: text("title"), budget: dotDecimal(text("budget")) });
   }
 
   return (

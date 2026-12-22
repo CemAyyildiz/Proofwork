@@ -34,9 +34,12 @@ export async function generateMetadata({ params }: Params): Promise<Metadata> {
   if (!p) return { title: "Profile not found" };
   const name = p.view.displayName;
   if (!name) return { title: "Your public page", robots: { index: false } };
+  const description = p.view.bio ?? `${name} on Proofwork: approved work and USDC payouts on ${publicEnv.networkName}.`;
   return {
     title: name,
-    description: p.view.bio ?? `${name} on Proofwork: approved work and USDC payouts on ${publicEnv.networkName}.`,
+    description,
+    openGraph: { title: `${name} on Proofwork`, description, type: "profile" },
+    twitter: { card: "summary_large_image", title: `${name} on Proofwork`, description },
   };
 }
 

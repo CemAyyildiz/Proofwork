@@ -103,10 +103,10 @@ export function SubmissionPanel({
         <StepList className="mt-6">
           <StepRow state="current" title="Connect a Stellar wallet">
             <StepNote>
-              The reward is paid to that wallet in USDC. If the wallet is new, this page{" "}
+              Any reward is paid to that wallet in USDC. If the wallet is new, this page{" "}
               {publicEnv.isMainnet ? "shows how to open it and adds the USDC trustline" : "activates it on testnet and adds USDC"} before you submit.
             </StepNote>
-            <WalletButton pubkey={null} className="mt-3.5 flex-wrap [&>button]:h-12 [&>button]:px-6 [&>button]:text-[15px]" />
+            <WalletButton pubkey={null} inlineError className="mt-3.5 flex-wrap [&>button]:h-12 [&>button]:px-6 [&>button]:text-[15px]" />
             {xNote ? (
               <p role="status" className="mt-3 text-[13px] text-white/60">
                 {xNote.text}
@@ -165,7 +165,7 @@ export function SubmissionPanel({
             <span className="font-mono" title={pubkey}>
               {shortKey(pubkey)}
             </span>{" "}
-            · the reward is paid here.
+            · any reward is paid here.
           </StepNote>
         </StepRow>
         <XConnectStep campaignSlug={c.slug} connected={xConnected} available={xAvailable} notice={xNote} />
@@ -284,6 +284,10 @@ export function Timeline({
         <StepRow state="current" title="Re-review requested">
           <StepNote>A person will look again. The new decision is also written to Stellar.</StepNote>
         </StepRow>
+      ) : recorded.length === 0 && s.status === "rejected" ? (
+        <StepRow state="pending" title="Closed unreviewed">
+          <StepNote>The campaign closed before this post was reviewed.</StepNote>
+        </StepRow>
       ) : recorded.length === 0 ? (
         <StepRow state="current" title="In review">
           <StepNote>Waiting for review. Every post is read by a person.</StepNote>
@@ -310,8 +314,12 @@ export function Timeline({
             {latest?.outcome === "FAIL" && !reReviewPending
               ? "Only after a pass."
               : latest?.outcome === "PASS"
-                ? "Released from escrow to your wallet once the funder signs."
-                : "Released from escrow to your wallet if it passes."}
+                ? c.closedAt && !mine.payout
+                  ? "The campaign closed without paying this post."
+                  : "Released from escrow to your wallet once the funder signs."
+                : s.status === "rejected"
+                  ? "The campaign closed without a payout for this post."
+                  : "Released from escrow to your wallet if it passes."}
           </StepNote>
         </StepRow>
       )}
@@ -347,7 +355,7 @@ function PrizeRow({ step }: { step: PrizeStep }) {
     case "not-selected":
       return (
         <StepRow state="pending" title="Not selected">
-          <StepNote>The campaign closed without a prize for this post. The funder picks the winners among the passes.</StepNote>
+          <StepNote>Every prize went to another post, or the campaign closed without one for this post.</StepNote>
         </StepRow>
       );
     case "picking":

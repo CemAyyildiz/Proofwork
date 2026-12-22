@@ -15,6 +15,19 @@ export interface MySubmissionRow {
   postLatestId: string | null;
 }
 
+/** How many places each winner campaign has given: its payout rows, whatever their step. A campaign with none is left out. */
+export async function placesGiven(campaignIds: readonly string[], conn: Db = db): Promise<Map<string, number>> {
+  const ids = [...new Set(campaignIds)];
+  if (ids.length === 0) return new Map();
+  const counts = await conn
+    .select({ campaignId: submissions.campaignId, n: count() })
+    .from(payouts)
+    .innerJoin(submissions, eq(submissions.id, payouts.submissionId))
+    .where(inArray(submissions.campaignId, ids))
+    .groupBy(submissions.campaignId);
+  return new Map(counts.map((c) => [c.campaignId, c.n]));
+}
+
 /**
  * Every submission of the wallet, across campaigns, newest first, with where
  * each one stands (`submissionState`). A removed post and the one submitted
@@ -61,17 +74,7 @@ export async function mySubmissions(pubkey: string, conn: Db = db, now = Date.no
   const bySubmission = new Map<string, Array<{ outcome: "PASS" | "FAIL"; txHash: string | null }>>();
   for (const d of ds) bySubmission.set(d.submissionId, [...(bySubmission.get(d.submissionId) ?? []), d]);
 
-  const winnerCampaigns = [...new Set(rows.filter((r) => r.prizes !== null).map((r) => r.campaignId))];
-  const given = new Map<string, number>();
-  if (winnerCampaigns.length > 0) {
-    const counts = await conn
-      .select({ campaignId: submissions.campaignId, n: count() })
-      .from(payouts)
-      .innerJoin(submissions, eq(submissions.id, payouts.submissionId))
-      .where(inArray(submissions.campaignId, winnerCampaigns))
-      .groupBy(submissions.campaignId);
-    for (const c of counts) given.set(c.campaignId, c.n);
-  }
+  const given = await placesGiven(rows.filter((r) => r.prizes !== null).map((r) => r.campaignId), conn);
 
   return rows.map((r) => ({
     id: r.id,

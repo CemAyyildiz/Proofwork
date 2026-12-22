@@ -1,32 +1,32 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useState, useTransition } from "react";
 import { Button } from "@/components/ui/button";
+import { sendJson } from "@/lib/send-json";
 
 export function AppealButton({ submissionId }: { submissionId: string }) {
   const router = useRouter();
-  const [busy, setBusy] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [refreshing, startRefresh] = useTransition();
   const [error, setError] = useState<string | null>(null);
 
   async function appeal() {
-    setBusy(true);
+    setSending(true);
     setError(null);
     try {
-      const res = await fetch(`/api/submissions/${submissionId}/appeal`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
-      const json = (await res.json()) as { message?: string };
-      if (!res.ok) throw new Error(json.message ?? "failed");
-      router.refresh();
+      await sendJson(`/api/submissions/${submissionId}/appeal`, {});
+      startRefresh(() => router.refresh());
     } catch (e) {
       setError(e instanceof Error ? e.message : "failed");
     } finally {
-      setBusy(false);
+      setSending(false);
     }
   }
 
   return (
     <div className="mt-3">
-      <Button variant="secondary" size="sm" busy={busy} busyLabel="Requesting…" onClick={appeal}>
+      <Button variant="secondary" size="sm" busy={sending || refreshing} busyLabel="Requesting…" onClick={appeal}>
         Request a re-review
       </Button>
       <p className="mt-2 text-[12.5px] text-muted">You can do this once while the campaign is open.</p>

@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { SignedOut } from "@/components/signed-out";
@@ -13,6 +14,7 @@ import { formatTimestamp } from "@/lib/format";
 import { campaignPath, countryName, metricsOverview, profileCompletion, SUMMARY_FIGURES, type MetricsOverview, type WeekRow } from "@/services/metrics";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Metrics" };
 
 /**
  * Operator metrics: how many wallets use Proofwork and what they did, counted

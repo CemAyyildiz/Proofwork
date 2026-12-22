@@ -16,9 +16,12 @@ import { getDecision } from "@/services/review";
 
 export const dynamic = "force-dynamic";
 
+const description = `A review decision on Proofwork, checkable against its hash on ${publicEnv.networkName}.`;
 export const metadata: Metadata = {
   title: "Decision record",
-  description: `A review decision on Proofwork, checkable against its hash on ${publicEnv.networkName}.`,
+  description,
+  openGraph: { title: "Decision record", description, type: "website" },
+  twitter: { card: "summary_large_image", title: "Decision record", description },
 };
 
 /** A dashed rule across the receipt, like the tear lines on a till slip. */

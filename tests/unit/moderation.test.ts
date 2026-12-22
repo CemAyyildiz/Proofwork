@@ -460,6 +460,7 @@ describe("a blocked wallet", () => {
       escrowContractId: null,
       open: true,
       funded: true,
+      listed: true,
       closedAt: null,
       remainderTxHash: null,
     };

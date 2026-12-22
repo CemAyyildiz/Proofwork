@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { SealedReviewWorkspace } from "@/components/sealed-review-workspace";
 import { SignedOut } from "@/components/signed-out";
@@ -8,6 +9,7 @@ import { sealedReviewView } from "@/services/sealed-review";
 import { publicEnv } from "@/config/public-env";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Sealed review" };
 
 export default async function SealedReviewDetailPage({ params }: { params: Promise<{ id: string }> }) {
   if (!sealedDualReviewEnabled()) notFound();

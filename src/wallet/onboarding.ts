@@ -264,6 +264,9 @@ export async function submitSignedXdr(signedXdr: string, cfg: { horizonUrl: stri
   }
   if (res.status === 400) {
     const codes = submitFail.safeParse(body).data?.extras?.result_codes;
+    if (codes?.operations?.includes("op_low_reserve") || codes?.transaction === "tx_insufficient_balance") {
+      throw new OnboardingError("rejected", "This wallet needs more XLM: the USDC trustline holds 0.5 XLM, plus the network fee. Send it at least 1 XLM and try again.");
+    }
     const detail = [codes?.transaction, ...(codes?.operations ?? [])].filter(Boolean).join(", ");
     throw new OnboardingError("rejected", `Stellar rejected the transaction${detail ? ` (${detail})` : ""}`);
   }

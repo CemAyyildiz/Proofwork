@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { CampaignForm } from "@/components/campaign-form";
@@ -8,6 +9,7 @@ import { currentUser } from "@/lib/current-user";
 import { funderUsage } from "@/services/campaign";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "New campaign" };
 
 export default async function NewCampaignPage() {
   const user = await currentUser();

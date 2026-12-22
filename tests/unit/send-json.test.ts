@@ -1,0 +1,45 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { dotDecimal } from "@/components/campaign-form";
+import { NOT_REACHED, sendJson } from "@/lib/send-json";
+
+const answer = (body: string, status = 200) => vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status })));
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("sendJson", () => {
+  it("returns the route's answer", async () => {
+    answer('{"slug":"a"}');
+    await expect(sendJson("/api/x", { a: 1 })).resolves.toEqual({ slug: "a" });
+    expect(fetch).toHaveBeenCalledWith("/api/x", { method: "POST", headers: { "content-type": "application/json" }, body: '{"a":1}' });
+  });
+
+  it("no answer at all says so, never the browser's own words", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("Load failed"))));
+    await expect(sendJson("/api/x", {})).rejects.toThrow(NOT_REACHED);
+  });
+
+  it("a host's HTML error page is a sentence, not a parse error", async () => {
+    answer("<html>Gateway Timeout</html>", 504);
+    await expect(sendJson("/api/x", {})).rejects.toThrow(/^Proofwork could not answer \(504\)\./);
+  });
+
+  it("the route's message, or the first refused field under its label", async () => {
+    answer('{"message":"campaign is closed"}', 409);
+    await expect(sendJson("/api/x", {})).rejects.toThrow("campaign is closed");
+    answer('{"message":"invalid","details":{"issues":[{"path":["prizes",1],"message":"must be positive"}]}}', 400);
+    await expect(sendJson("/api/x", {}, { labels: { prizes: "Prizes" } })).rejects.toThrow("Prizes: must be positive");
+  });
+});
+
+describe("dotDecimal", () => {
+  it.each([
+    ["0,5", "0.5"],
+    [" 12,25 ", "12.25"],
+    ["0,125", "0.125"],
+    ["1.5", "1.5"],
+    ["1,000", "1,000"],
+    ["1,000,000", "1,000,000"],
+    ["1.000,5", "1.000,5"],
+    ["", ""],
+  ])("%j reads as %j", (typed, read) => expect(dotDecimal(typed)).toBe(read));
+});

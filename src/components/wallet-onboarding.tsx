@@ -36,12 +36,14 @@ export function WalletOnboarding({ campaignSlug, address, x }: { campaignSlug: s
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
   const [cancelled, setCancelled] = useState(false);
+  const [rechecking, setRechecking] = useState(false);
+  const [same, setSame] = useState(false);
   const [trustTx, setTrustTx] = useState<string | null>(null);
   const seq = useRef(0);
   const busyRef = useRef<Busy>(null);
 
   /** Re-reads the account. Only the latest read wins, so a slow reply never overwrites a newer one. */
-  const recheck = useCallback(async () => {
+  const recheck = useCallback(async (): Promise<WalletCheck> => {
     const mine = ++seq.current;
     let next: WalletCheck;
     try {
@@ -50,7 +52,19 @@ export function WalletOnboarding({ campaignSlug, address, x }: { campaignSlug: s
       next = { status: "unreachable" };
     }
     if (mine === seq.current) setCheck(next);
+    return next;
   }, [address]);
+
+  /** Pressed by hand: says that it is looking, and when nothing changed, that too. */
+  async function checkAgain() {
+    const before = check.status === "read" ? check.account.kind : check.status;
+    setRechecking(true);
+    setSame(false);
+    setError(null);
+    const next = await recheck();
+    setRechecking(false);
+    setSame((next.status === "read" ? next.account.kind : next.status) === before);
+  }
 
   useEffect(() => {
     void recheck();
@@ -71,6 +85,7 @@ export function WalletOnboarding({ campaignSlug, address, x }: { campaignSlug: s
     busyRef.current = first;
     setError(null);
     setCancelled(false);
+    setSame(false);
     try {
       await action();
     } catch (e) {
@@ -112,6 +127,15 @@ export function WalletOnboarding({ campaignSlug, address, x }: { campaignSlug: s
   const notes = (
     <>
       {cancelled ? <p className="mt-3 text-[12.5px] text-white/55">Signature cancelled in your wallet. Nothing was sent.</p> : null}
+      {same && !rechecking && view.step !== "ready" ? (
+        <p role="status" className="mt-3 text-[12.5px] text-white/65">
+          {view.step === "unreachable"
+            ? "Still no answer from Stellar. Try again in a moment."
+            : view.activate === "current"
+              ? "Not active yet. A payment to a new wallet shows up within a few seconds of being sent."
+              : "No USDC trustline on this wallet yet."}
+        </p>
+      ) : null}
       {error ? (
         <p role="alert" className="mt-3 text-[12.5px] text-fail">
           {error}
@@ -131,7 +155,7 @@ export function WalletOnboarding({ campaignSlug, address, x }: { campaignSlug: s
               wallet: 1 XLM opens the account, 0.5 XLM is held by the USDC trustline, the rest pays network fees.
             </Sub>
             {view.activate === "current" ? (
-              <Button variant="secondary" size="sm" className="mt-2.5" disabled={busy !== null} onClick={() => void recheck()}>
+              <Button variant="secondary" size="sm" className="mt-2.5" busy={rechecking} busyLabel="Checking…" disabled={busy !== null} onClick={() => void checkAgain()}>
                 Sent it? Check again
               </Button>
             ) : null}
@@ -164,11 +188,11 @@ export function WalletOnboarding({ campaignSlug, address, x }: { campaignSlug: s
             </Button>
             <button
               type="button"
-              disabled={busy !== null}
-              onClick={() => void recheck()}
+              disabled={busy !== null || rechecking}
+              onClick={() => void checkAgain()}
               className="rounded-sm text-[12.5px] text-white/55 underline decoration-white/25 underline-offset-4 hover:text-white disabled:opacity-35"
             >
-              Added it in your wallet? Check again
+              {rechecking ? "Checking…" : "Added it in your wallet? Check again"}
             </button>
           </div>
         ) : null}
@@ -223,7 +247,7 @@ export function WalletOnboarding({ campaignSlug, address, x }: { campaignSlug: s
       ) : view.step === "unreachable" ? (
         <StepRow state="fail" title={<span className="text-fail">Can&apos;t check your wallet on {publicEnv.networkName} right now.</span>}>
           {live}
-          <Button variant="secondary" size="sm" className="mt-3" onClick={() => void recheck()}>
+          <Button variant="secondary" size="sm" className="mt-3" busy={rechecking} busyLabel="Checking…" onClick={() => void checkAgain()}>
             Retry
           </Button>
           {notes}

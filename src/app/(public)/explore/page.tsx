@@ -15,9 +15,12 @@ import { publicDirectory, publicTotals, recentPayouts, type DirectoryRow } from 
 
 export const dynamic = "force-dynamic";
 
+const description = `Escrow-funded bounties on ${publicEnv.networkName}. Do the task, get reviewed by a person, get paid in USDC.`;
 export const metadata: Metadata = {
   title: "Open bounties",
-  description: `Escrow-funded bounties on ${publicEnv.networkName}. Do the task, get reviewed by a person, get paid in USDC.`,
+  description,
+  openGraph: { title: "Open bounties", description, type: "website" },
+  twitter: { card: "summary_large_image", title: "Open bounties", description },
 };
 
 const STAGE_LABEL: Record<Stage, string> = {
@@ -133,7 +136,7 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-10 gap-y-4 border-y border-white/10 py-8">
           <p className="max-w-2xl text-[17px] leading-relaxed text-white/70">
             <span className="font-semibold text-white">New here?</span> Do the task and post it on X, then submit the link with a Stellar
-            {publicEnv.isMainnet ? "" : " testnet"} wallet. A person reviews it, and a pass is paid from escrow in{publicEnv.isMainnet ? "" : " testnet"} USDC.
+            {publicEnv.isMainnet ? "" : " testnet"} wallet. A person reviews it, and winners are paid from escrow in{publicEnv.isMainnet ? "" : " testnet"} USDC.
             No wallet needed to look around.
           </p>
           <Link href="/#how" className="inline-flex min-h-11 items-center gap-2 rounded-full border border-white/20 px-5 text-sm font-semibold transition-colors hover:bg-white hover:text-black">

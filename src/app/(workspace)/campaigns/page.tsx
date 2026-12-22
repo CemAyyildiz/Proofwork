@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { AccessRequestForm } from "@/components/access-request-form";
 import { SignedOut } from "@/components/signed-out";
@@ -18,6 +19,7 @@ import { canManageCampaign, funderAccessState, type FunderAccessState } from "@/
 import { listCampaignsForFunder, submissionCountsFor } from "@/services/campaign";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Campaigns" };
 
 export default async function CampaignsPage() {
   const user = await currentUser();

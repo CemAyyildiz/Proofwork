@@ -16,6 +16,8 @@ const TONES: Record<SubmissionState["kind"], Tone> = {
   paid: "accent",
   won: "accent",
   passed: "accent",
+  eligible: "accent",
+  "closed-unpaid": "wait",
   "payment-failed": "fail",
   "not-passed": "fail",
   removed: "fail",
@@ -29,7 +31,7 @@ const WORD: Record<Tone, string> = { accent: "text-accent", fail: "text-fail", w
 
 /**
  * The session wallet's submissions across campaigns, newest first, each as a
- * receipt: when it was submitted (or approved) and its campaign above the
+ * receipt: when it was submitted and its campaign above the
  * tear line, where it stands under it, with the payout and its transaction
  * once paid.
  */
@@ -39,12 +41,11 @@ export function SubmissionsList({ rows }: { rows: MySubmissionRow[] }) {
     <ul aria-label="Submissions" className="space-y-3">
       {rows.map((r) => {
         const tone = TONES[r.state.kind];
-        const approved = tone === "accent";
         return (
           <li key={r.id} className="grid overflow-hidden rounded-[24px] border border-white/[0.07] bg-[#0e0e0e] md:grid-cols-[minmax(0,1fr)_minmax(260px,320px)]">
             <div className="min-w-0 px-5 py-5 sm:px-6">
               <Label>
-                {approved ? "Approved" : "Submitted"} ·{" "}
+                Submitted ·{" "}
                 <time dateTime={r.submittedAt.toISOString()} title={formatDateShort(r.submittedAt)}>
                   {formatDay(r.submittedAt)}
                 </time>
@@ -78,6 +79,10 @@ export function SubmissionsList({ rows }: { rows: MySubmissionRow[] }) {
                 </div>
               ) : r.state.kind === "won" || r.state.kind === "passed" ? (
                 <p className="text-[13px] text-white/55">Payout not released yet</p>
+              ) : r.state.kind === "eligible" ? (
+                <p className="text-[13px] text-white/55">Eligible for a prize. The funder picks the winners after the deadline.</p>
+              ) : r.state.kind === "closed-unpaid" ? (
+                <p className="text-[13px] text-white/55">The campaign closed without paying this post.</p>
               ) : null}
             </div>
           </li>

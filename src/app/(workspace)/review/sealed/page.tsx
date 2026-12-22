@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { SealedReviewCreate } from "@/components/sealed-review-create";
@@ -9,6 +10,7 @@ import { currentUser } from "@/lib/current-user";
 import { sealedReviewCandidates, sealedReviewList } from "@/services/sealed-review";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Sealed review" };
 
 export default async function SealedReviewPage() {
   if (!sealedDualReviewEnabled()) notFound();

@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { sendJson } from "@/lib/send-json";
 import { publicEnv } from "@/config/public-env";
 import { Button } from "@/components/ui/button";
 import { HashChip } from "@/components/ui/hash-chip";
@@ -81,9 +82,7 @@ export function AdminAccess({
     setBusy(key);
     setError(null);
     try {
-      const res = await fetch("/api/admin/access", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-      const json = (await res.json()) as { message?: string };
-      if (!res.ok) throw new Error(json.message ?? `request failed (${res.status})`);
+      await sendJson("/api/admin/access", body);
       setConfirming(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "failed");

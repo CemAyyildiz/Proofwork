@@ -8,6 +8,7 @@ import { profileTabPath, promptTarget } from "@/domain/profile";
 import { Avatar } from "@/components/profile/avatar";
 import { shortKey } from "@/lib/format";
 import { login, logout, WalletCancelled } from "@/wallet/kit";
+import { isSignatureRejection, walletErrorMessage } from "@/wallet/onboarding";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 
@@ -21,6 +22,7 @@ export function WalletButton({
   className,
   menuPlacement = "down",
   variant = "primary",
+  inlineError = false,
 }: {
   pubkey: string | null;
   className?: string;
@@ -28,6 +30,8 @@ export function WalletButton({
   variant?: "primary" | "secondary";
   /** "up" opens the account menu above the button, for the sidebar foot. */
   menuPlacement?: "down" | "up";
+  /** Show an error in the flow, above the button, where the page has room; in a header it floats beside it. */
+  inlineError?: boolean;
 }) {
   const router = useRouter();
   const [busy, setBusy] = useState(false);
@@ -48,7 +52,7 @@ export function WalletButton({
       if (to) router.push(to);
       router.refresh();
     } catch (e) {
-      if (!(e instanceof WalletCancelled)) setError(e instanceof Error ? e.message : "wallet error");
+      if (!(e instanceof WalletCancelled)) setError(isSignatureRejection(e) ? "Signature cancelled in your wallet." : walletErrorMessage(e));
     } finally {
       setBusy(false);
     }
@@ -113,8 +117,22 @@ export function WalletButton({
   return (
     <div ref={rootRef} className={cx("relative flex items-center gap-3", className)}>
       {error ? (
-        <span role="alert" className="max-w-56 truncate text-[13px] text-fail/80" title={error}>
-          {error}
+        <span
+          role="alert"
+          className={cx(
+            "flex items-start gap-2 text-[13px] leading-snug text-fail [overflow-wrap:anywhere]",
+            inlineError
+              ? "w-full"
+              : cx(
+                  "absolute z-50 w-64 rounded-[16px] border border-white/10 bg-[#111] py-2 pl-3.5 pr-1 shadow-[0_30px_80px_-20px_rgba(0,0,0,0.9)]",
+                  menuPlacement === "up" ? "bottom-full left-0 mb-2" : "right-0 top-full mt-2",
+                ),
+          )}
+        >
+          <span className="min-w-0 flex-1 py-1">{error}</span>
+          <button type="button" aria-label="Dismiss" onClick={() => setError(null)} className="grid size-8 shrink-0 place-items-center rounded-full text-white/60 hover:bg-white/10 hover:text-white">
+            <span aria-hidden="true">×</span>
+          </button>
         </span>
       ) : null}
       {pubkey ? (
