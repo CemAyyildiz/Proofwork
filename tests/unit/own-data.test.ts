@@ -20,6 +20,7 @@ import {
   submissions,
   xAccountLinks,
   xAccounts,
+  reviewTimes,
 } from "@/db/schema";
 import { makeTestDb } from "./db";
 
@@ -331,6 +332,15 @@ describe("/profile?tab=submissions edited flag", () => {
 });
 
 describe("own data export", () => {
+  it("holds how long each of the wallet's reviews took, and never on the contributor's side", async () => {
+    await fillWallet(A, await addCampaign(1));
+    const [mine] = await conn.select({ id: decisions.id }).from(decisions).where(eq(decisions.reviewerPubkey, A));
+    await conn.insert(reviewTimes).values({ decisionId: mine!.id, secondsTotal: 42, secondsPerSignal: { R01: 7 } });
+    const data = await ownData({ pubkey: A }, "testnet", conn);
+    expect(data.reviewerDecisions[0]?.timing).toEqual({ secondsTotal: 42, secondsPerSignal: { R01: 7 } });
+    expect(JSON.stringify(data.submissions)).not.toContain("secondsTotal");
+  });
+
   it("holds wallet A's rows and none keyed to wallet B", async () => {
     const c = await addCampaign(1);
     const subA = await fillWallet(A, c);
@@ -351,7 +361,7 @@ describe("own data export", () => {
     expect(data.sessionsRevokedBefore).not.toBeNull();
     expect(data.roleLog).toEqual([expect.objectContaining({ role: "funder", action: "grant" })]);
     expect(data.fundedCampaigns).toHaveLength(1);
-    expect(data.reviewerDecisions).toEqual([expect.objectContaining({ reviewerPubkey: A, outcome: "FAIL" })]);
+    expect(data.reviewerDecisions).toEqual([expect.objectContaining({ reviewerPubkey: A, outcome: "FAIL", timing: null })]);
     expect(data.sealedReviewAssignments).toHaveLength(1);
 
     const json = JSON.stringify(data);

@@ -2,6 +2,7 @@ import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@/db/client";
 import { accessLog, accounts } from "@/db/schema";
+import { PLAIN, PLAIN_LINES, plainLines } from "@/domain/plain-text";
 import { pubkeySchema } from "@/domain/wallet-auth";
 import { AppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
@@ -34,7 +35,7 @@ import { revokeSessionsIn } from "./sessions";
 
 export const blockSchema = z.object({
   pubkey: pubkeySchema,
-  reason: z.string().trim().min(3).max(500),
+  reason: plainLines(z.string().trim().min(3).max(500).regex(PLAIN_LINES, PLAIN)),
 });
 export const unblockSchema = z.object({ pubkey: pubkeySchema });
 

@@ -116,7 +116,9 @@ export async function enforce(limiter: Limiter, key: string): Promise<void> {
   try {
     ({ success } = await limiter.limit(key));
   } catch (e) {
-    log.error("ratelimit unavailable", { limiter: limiter.name, err: e instanceof Error ? e.message : String(e) });
+    // Upstash repeats the failed command after its reason, and the command holds the key: an IP address and often a wallet.
+    const reason = (e instanceof Error ? e.message : String(e)).split(", command was:")[0];
+    log.error("ratelimit unavailable", { limiter: limiter.name, err: reason });
     throw new AppError("UNAVAILABLE", "this service is briefly unavailable; try again in a minute");
   }
   if (!success) throw new AppError("RATE_LIMITED", "too many requests");

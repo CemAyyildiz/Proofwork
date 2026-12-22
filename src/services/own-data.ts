@@ -9,6 +9,7 @@ import {
   funderRequests,
   payouts,
   profiles,
+  reviewTimes,
   roleGrants,
   sealedReviewAssignments,
   sessionRevocations,
@@ -74,7 +75,8 @@ export interface OwnData {
     createdAt: Date;
   }>;
   /** Decisions this wallet made as a reviewer: the record `/verify` shows. */
-  reviewerDecisions: Array<ExportedDecision & { submissionId: string }>;
+  /** `timing`: how long the review took, in seconds, as the review page measured it. Null when none was stored. */
+  reviewerDecisions: Array<ExportedDecision & { submissionId: string; timing: { secondsTotal: number; secondsPerSignal: Record<string, number> } | null }>;
   sealedReviewAssignments: Array<{
     id: string;
     sealedReviewId: string;
@@ -258,8 +260,9 @@ async function readOwnData(conn: Db, pubkey: string, network: string, now: Date)
     .where(eq(campaigns.funderPubkey, pubkey))
     .orderBy(asc(campaigns.createdAt), asc(campaigns.id));
   const reviewed = await conn
-    .select(decisionColumns)
+    .select({ ...decisionColumns, timing: { secondsTotal: reviewTimes.secondsTotal, secondsPerSignal: reviewTimes.secondsPerSignal } })
     .from(decisions)
+    .leftJoin(reviewTimes, eq(reviewTimes.decisionId, decisions.id))
     .where(eq(decisions.reviewerPubkey, pubkey))
     .orderBy(asc(decisions.decidedAt), asc(decisions.id));
   const sealed = await conn
