@@ -1,4 +1,5 @@
 import net from "node:net";
+import type { Sql } from "postgres";
 
 /**
  * How long a database connection may stay silent, no byte either way, before it is
@@ -31,4 +32,24 @@ export function dbSocket(options: { host: string[]; port: number[] }, silenceMs 
   Object.assign(socket, { host, port });
   socket.setTimeout(silenceMs, () => socket.destroy(new Error(`database connection silent for ${silenceMs} ms; closed`)));
   return socket;
+}
+
+/**
+ * Sends a query outside a transaction only on a connection that waits for no other
+ * answer. By default postgres-js sends more on a busy one once all are in use. A query
+ * with parameters goes out in two parts (Parse, then Bind once the server has described
+ * it), and a transaction-mode pooler may take the server connection back when the
+ * earlier query is answered: the second part can then reach another server connection,
+ * and the query never finishes. The home page reads more at once than the pool has
+ * connections.
+ *
+ * `onexecute` is postgres-js's own hook, outside its types: a falsy answer marks the
+ * connection full until the query is done. `begin` passes its own through here to
+ * reserve the connection, so it must win. `max_pipeline: 0` is no substitute: it skips
+ * that hook, and every transaction then fails with UNSAFE_TRANSACTION.
+ */
+export function oneQueryPerConnection<T extends Pick<Sql, "unsafe">>(client: T): T {
+  const send = client.unsafe as (query: string, args: unknown[], options: object) => unknown;
+  const unsafe = (query: string, args: unknown[] = [], options: object = {}) => send(query, args, { onexecute: () => false, ...options });
+  return Object.assign(client, { unsafe });
 }
