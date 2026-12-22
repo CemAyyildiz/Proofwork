@@ -4,6 +4,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { env } from "@/config/env";
 import * as schema from "./schema";
+import { dbSocket } from "./socket";
 
 /**
  * One connection pool per server process. Works unchanged against local
@@ -13,12 +14,16 @@ type Client = ReturnType<typeof drizzle<typeof schema>>;
 let instance: Client | undefined;
 
 function create(): Client {
-  const client = postgres(env.DATABASE_URL, {
+  // postgres-js takes a socket factory at run time (src/connection.js) but leaves it
+  // out of its types; a typed variable, not a literal, carries it past them.
+  const options: postgres.Options<Record<string, never>> & { socket: typeof dbSocket } = {
     max: env.NODE_ENV === "production" ? 5 : 10,
     idle_timeout: 20,
     connect_timeout: 10,
     prepare: false,
-  });
+    socket: dbSocket,
+  };
+  const client = postgres(env.DATABASE_URL, options);
   return drizzle({ client, schema });
 }
 

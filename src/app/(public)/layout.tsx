@@ -10,6 +10,14 @@ import { currentUser } from "@/lib/current-user";
 import { adminNav, campaignsNav } from "@/services/access";
 
 /**
+ * The longest a page here may run. A page reads the database and, at most, Horizon
+ * for a few seconds; when a database connection stalls (see DB_SILENCE_MS in
+ * src/db/client.ts), the visitor gets an error after this many seconds instead of
+ * a blank tab for five minutes. Route handlers that sign and submit set their own.
+ */
+export const maxDuration = 15;
+
+/**
  * Public shell: a solid black pill nav floating over full-bleed pages. Each
  * page sets its own top space, so the home hero can run under the nav. A
  * signed-in wallet gets its workspace items inline from sm up, and behind a
