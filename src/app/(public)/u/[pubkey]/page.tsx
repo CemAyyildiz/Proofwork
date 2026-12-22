@@ -5,6 +5,7 @@ import { cache } from "react";
 import { EmptyActivity, FundedGrid, PayoutLedger, ProfileSection, ReceiptGrid } from "@/components/profile/activity";
 import { IdentityCard } from "@/components/profile/identity-card";
 import { ShareButton } from "@/components/profile/share-button";
+import { shareMeta } from "@/lib/share-meta";
 import { publicEnv } from "@/config/public-env";
 import { profilePath, settingsPath } from "@/domain/profile";
 import { currentUser } from "@/lib/current-user";
@@ -34,9 +35,11 @@ export async function generateMetadata({ params }: Params): Promise<Metadata> {
   if (!p) return { title: "Profile not found" };
   const name = p.view.displayName;
   if (!name) return { title: "Your public page", robots: { index: false } };
+  const description = p.view.bio ?? `${name} on Proofwork: approved work and USDC payouts on ${publicEnv.networkName}.`;
   return {
     title: name,
-    description: p.view.bio ?? `${name} on Proofwork: approved work and USDC payouts on ${publicEnv.networkName}.`,
+    description,
+    ...shareMeta(`${name} on Proofwork`, description, "profile"),
   };
 }
 

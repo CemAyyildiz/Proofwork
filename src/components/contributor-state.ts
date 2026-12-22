@@ -75,6 +75,8 @@ export function prizeStep(
     if (c.deadlineAt.getTime() > now) return { kind: "after-deadline" };
     return c.placesLeft > 0 ? { kind: "picking" } : { kind: "not-selected" };
   }
+  // The close rejected it before a decision: it can no longer pass.
+  if (!latest && mine.submission.status === "rejected") return { kind: "not-selected" };
   return latest?.outcome === "FAIL" && !view.reReviewPending ? { kind: "needs-pass" } : { kind: "if-passes" };
 }
 

@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { Logo } from "@/components/ui/logo";
 import { NetworkBadge } from "@/components/ui/network-badge";
@@ -15,6 +16,9 @@ import { adminNav, campaignsNav } from "@/services/access";
  * a blank tab for five minutes. Route handlers that sign and submit set their own.
  */
 export const maxDuration = 15;
+
+/** Signed-in pages stay out of search results even when something links to one. */
+export const metadata: Metadata = { robots: { index: false } };
 
 /**
  * Signed-in workspace shell: a black rail from lg up with the nav, and the

@@ -401,8 +401,13 @@ describe("submitSignedXdr", () => {
   });
 
   it("surfaces Horizon result codes on a rejected transaction", async () => {
-    const f = fakeFetch(() => ({ status: 400, body: { extras: { result_codes: { transaction: "tx_failed", operations: ["op_low_reserve"] } } } }));
-    await expect(submitSignedXdr("AAAA", { horizonUrl: HORIZON, fetch: f })).rejects.toThrow("tx_failed, op_low_reserve");
+    const f = fakeFetch(() => ({ status: 400, body: { extras: { result_codes: { transaction: "tx_failed", operations: ["op_line_full"] } } } }));
+    await expect(submitSignedXdr("AAAA", { horizonUrl: HORIZON, fetch: f })).rejects.toThrow("tx_failed, op_line_full");
+  });
+
+  it.each([{ transaction: "tx_failed", operations: ["op_low_reserve"] }, { transaction: "tx_insufficient_balance" }])("says the wallet needs more XLM for %j", async (result_codes) => {
+    const f = fakeFetch(() => ({ status: 400, body: { extras: { result_codes } } }));
+    await expect(submitSignedXdr("AAAA", { horizonUrl: HORIZON, fetch: f })).rejects.toThrow(/^This wallet needs more XLM/);
   });
 });
 

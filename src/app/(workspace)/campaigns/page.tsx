@@ -1,10 +1,11 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { AccessRequestForm } from "@/components/access-request-form";
 import { SignedOut } from "@/components/signed-out";
 import { buttonClasses } from "@/components/ui/button";
 import { HashChip } from "@/components/ui/hash-chip";
 import { CampaignList, leftOf, mostUrgent, type CampaignListItem } from "@/components/workspace/campaign-list";
-import { ax, figure, figureAxes, isZero, Label, Panel } from "@/components/workspace/kit";
+import { ax, figure, figureAxes, figureSize, isZero, Label, Panel } from "@/components/workspace/kit";
 import { CountUp } from "@/components/workspace/motion-bits";
 import { PageHeader } from "@/components/workspace/page-header";
 import { publicEnv } from "@/config/public-env";
@@ -18,6 +19,7 @@ import { canManageCampaign, funderAccessState, type FunderAccessState } from "@/
 import { listCampaignsForFunder, submissionCountsFor } from "@/services/campaign";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Campaigns" };
 
 export default async function CampaignsPage() {
   const user = await currentUser();
@@ -149,7 +151,7 @@ function Totals({ items }: { items: readonly CampaignListItem[] }) {
           <div key={c.label} className="flex min-w-0 flex-col-reverse justify-end">
             <dt className="mt-2.5 font-mono text-[11px] uppercase leading-snug tracking-[0.12em] text-white/55">{c.label}</dt>
             <dd
-              className={`font-display text-[clamp(2.25rem,3.6vw,3rem)] leading-[0.85] ${isZero(c.value) ? "text-white/60" : "text-text"}`}
+              className={`font-display ${figureSize(c.value)} leading-[0.85] ${isZero(c.value) ? "text-white/60" : "text-text"}`}
               style={{ fontVariationSettings: figureAxes(c.value, 64, 900) }}
             >
               <CountUp value={c.value} />

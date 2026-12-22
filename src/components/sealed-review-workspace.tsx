@@ -3,6 +3,8 @@
 import { approveInChunks } from "@/components/approve-flow";
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
+import { sendJson } from "@/lib/send-json";
+import { isSignatureRejection, walletErrorMessage } from "@/wallet/onboarding";
 import {
   SubRosaClient,
   createSealedProposalRound,
@@ -79,10 +81,7 @@ function submittedHash(value: SubRosaClient): string {
 }
 
 async function post(body: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const res = await fetch("/api/sealed-reviews", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  const json = (await res.json()) as Record<string, unknown>;
-  if (!res.ok) throw new Error(typeof json["message"] === "string" ? json["message"] : "Sealed review action failed.");
-  return json;
+  return sendJson("/api/sealed-reviews", body);
 }
 
 export function SealedReviewWorkspace({ view, address }: { view: View; address: string }) {
@@ -107,7 +106,7 @@ export function SealedReviewWorkspace({ view, address }: { view: View; address: 
       setNotice(await action());
       router.refresh();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Sealed review action failed.");
+      setError(isSignatureRejection(cause) ? "Signature cancelled in your wallet." : walletErrorMessage(cause));
     } finally {
       setBusy(null);
     }
@@ -190,14 +189,7 @@ export function SealedReviewWorkspace({ view, address }: { view: View; address: 
   }
 
   async function payoutPost(body: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const res = await fetch(`/api/campaigns/${encodeURIComponent(view.campaign.id)}/payouts`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const json = (await res.json()) as Record<string, unknown>;
-    if (!res.ok) throw new Error(typeof json["message"] === "string" ? json["message"] : "Reward action failed.");
-    return json;
+    return sendJson(`/api/campaigns/${encodeURIComponent(view.campaign.id)}/payouts`, body);
   }
 
   async function approveReward(): Promise<string> {

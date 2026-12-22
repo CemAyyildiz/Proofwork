@@ -65,6 +65,14 @@ describe("submissionState", () => {
     expect(label(input(pass, { winners: true, deadlineAt: PAST, placesLeft: 3, closedAt: PAST }))).toBe("Not selected");
   });
 
+  it("a pass on a winner campaign is eligible, not owed money; one a per-post campaign closed on stays unpaid", () => {
+    const pass = { status: "decided", decisions: [PASS] } as const;
+    expect(submissionState(input(pass, { winners: true, placesLeft: 1 }), NOW).kind).toBe("eligible");
+    expect(submissionState(input(pass, { winners: true, placesLeft: 1, deadlineAt: PAST }), NOW).kind).toBe("eligible");
+    expect(submissionState(input(pass), NOW).kind).toBe("passed");
+    expect(label(input(pass, { closedAt: PAST }))).toBe("Closed unpaid");
+  });
+
   it("is closed unreviewed for a submission the campaign closed on before any recorded decision, on both campaign kinds", () => {
     expect(label(input({ status: "rejected" }, { closedAt: PAST }))).toBe("Closed unreviewed");
     expect(label(input({ status: "rejected" }, { closedAt: PAST, winners: true, deadlineAt: PAST }))).toBe("Closed unreviewed");

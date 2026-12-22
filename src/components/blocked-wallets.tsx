@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useId, useState } from "react";
+import { sendJson } from "@/lib/send-json";
 import { publicEnv } from "@/config/public-env";
 import { Button } from "@/components/ui/button";
 import { HashChip } from "@/components/ui/hash-chip";
@@ -24,7 +25,6 @@ function Wallet({ pubkey }: { pubkey: string }) {
   return <HashChip value={pubkey} head={4} tail={4} href={publicEnv.explorerAccountUrl(pubkey)} />;
 }
 
-type ApiError = { message?: string; details?: { issues?: Array<{ path: unknown[]; message: string }> } };
 
 /**
  * The operator's block form and the blocked wallets. Each change is one
@@ -50,13 +50,7 @@ export function BlockedWallets({
     setBusy(key);
     setError(null);
     try {
-      const res = await fetch("/api/admin/block", { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-      // A proxy error page is not JSON: fall back to the status.
-      const json = (await res.json().catch(() => ({}))) as ApiError;
-      if (!res.ok) {
-        const issue = json.details?.issues?.[0];
-        throw new Error(issue ? `${issue.path.join(".")}: ${issue.message}` : (json.message ?? `request failed (${res.status})`));
-      }
+      await sendJson("/api/admin/block", body, { method, labels: { pubkey: "Wallet", reason: "Reason" } });
       setConfirming(null);
       return true;
     } catch (e) {

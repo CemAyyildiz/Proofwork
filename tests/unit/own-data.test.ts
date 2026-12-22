@@ -248,7 +248,7 @@ describe("mySubmissions", () => {
     const c = await addCampaign(1, { prizes: ["10"], deadlineAt: new Date(Date.now() - 60_000) });
     const mine = await addSubmission(A, c);
     await decide(mine, "PASS");
-    expect((await mySubmissions(A, conn))[0]?.state.kind).toBe("passed");
+    expect((await mySubmissions(A, conn))[0]?.state.kind).toBe("eligible");
     const theirs = await addSubmission(B, c);
     await decide(theirs, "PASS");
     await conn.insert(payouts).values({ id: "pay_w", submissionId: theirs, amount: "10", place: 1, status: "approved" });

@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { sendJson } from "@/lib/send-json";
 import { Button } from "@/components/ui/button";
 import { ax } from "@/components/workspace/kit";
 
@@ -22,13 +23,8 @@ export function SealedReviewCreate({ candidates }: { candidates: Candidate[] }) 
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch("/api/sealed-reviews", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "prepare", submissionId, revealDelaySeconds: 600 }),
-      });
-      const json = (await res.json()) as { round?: { id?: string }; message?: string };
-      if (!res.ok || !json.round?.id) throw new Error(json.message ?? "Could not prepare sealed review.");
+      const json = await sendJson<{ round?: { id?: string } }>("/api/sealed-reviews", { action: "prepare", submissionId, revealDelaySeconds: 600 });
+      if (!json.round?.id) throw new Error("Could not prepare sealed review.");
       router.push(`/review/sealed/${encodeURIComponent(json.round.id)}`);
       router.refresh();
     } catch (cause) {

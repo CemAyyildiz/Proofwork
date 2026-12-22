@@ -1,8 +1,9 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useId, useState } from "react";
+import { useId, useState, useTransition } from "react";
 import { Button } from "@/components/ui/button";
+import { sendJson } from "@/lib/send-json";
 
 /** Set on paper: black ink, white wells. */
 const field =
@@ -15,32 +16,24 @@ const label = "block font-mono text-[11px] font-medium uppercase tracking-[0.16e
  */
 export function AccessRequestForm() {
   const router = useRouter();
-  const [busy, setBusy] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [refreshing, startRefresh] = useTransition();
   const [error, setError] = useState<string | null>(null);
   const teamId = useId();
   const noteId = useId();
 
   async function onSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    setBusy(true);
+    setSending(true);
     setError(null);
     const f = new FormData(e.currentTarget);
     try {
-      const res = await fetch("/api/access/requests", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ team: f.get("team"), note: f.get("note") }),
-      });
-      const json = (await res.json()) as { message?: string; details?: { issues?: Array<{ path: unknown[]; message: string }> } };
-      if (!res.ok) {
-        const issue = json.details?.issues?.[0];
-        throw new Error(issue ? `${issue.path.join(".")}: ${issue.message}` : (json.message ?? "failed"));
-      }
-      router.refresh();
+      await sendJson("/api/access/requests", { team: f.get("team"), note: f.get("note") }, { labels: { team: "Team or project name", note: "What you plan to run" } });
+      startRefresh(() => router.refresh());
     } catch (err) {
       setError(err instanceof Error ? err.message : "failed");
     } finally {
-      setBusy(false);
+      setSending(false);
     }
   }
 
@@ -68,7 +61,7 @@ export function AccessRequestForm() {
           {error}
         </p>
       ) : null}
-      <Button type="submit" busy={busy} busyLabel="Sending…" className="mt-5">
+      <Button type="submit" busy={sending || refreshing} busyLabel="Sending…" className="mt-5">
         Request funder access
       </Button>
     </form>

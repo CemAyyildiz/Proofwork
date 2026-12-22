@@ -48,6 +48,8 @@ export async function generateMetadata({ params }: { params: Promise<{ slug: str
   return {
     title: c.title,
     description,
+    // Reached by its link only, like it is left out of every list and of the sitemap.
+    ...(c.listed ? {} : { robots: { index: false } }),
     openGraph: { title: c.title, description, type: "website" },
     twitter: { card: "summary_large_image", title: c.title, description },
   };
@@ -149,6 +151,8 @@ export default async function ContributorCampaignPage({
       </section>
 
       <Payouts
+        winners={c.prizes !== null}
+        closed={stage === "closed"}
         fee={{ gross: amount(sample), net: amount(netOfFee(sample)) }}
         payouts={payouts.map((p) => ({
           shortId: p.shortId,
@@ -267,6 +271,8 @@ function Hero({
               <span className="inline-block animate-rise" style={{ animationDelay: `${80 + i * 55}ms` }}>
                 {w}
               </span>
+              {/* The gap is a margin; this space is what a screen reader or a search engine reads between words. */}
+              {" "}
             </span>
           ))}
         </h1>

@@ -139,7 +139,8 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
     const result = commitResult(res, item, state.reasonCode, uncertain.has(id));
     setUncertain((u) => {
       const next = new Set(u);
-      if (res.status === 0) next.add(id);
+      // No answer, or a server that gave up midway: the decision may have been recorded.
+      if (res.status === 0 || res.status >= 500) next.add(id);
       else next.delete(id);
       return next;
     });

@@ -8,6 +8,7 @@ import { axes, FONT } from "@/components/site/type";
 import { cx } from "@/components/ui/cx";
 import { HashChip } from "@/components/ui/hash-chip";
 import { testnetFallback } from "@/config/network";
+import { shareMeta } from "@/lib/share-meta";
 import { publicEnv } from "@/config/public-env";
 import { SIGNALS } from "@/domain/rubric";
 import { formatDateShort } from "@/lib/format";
@@ -16,9 +17,11 @@ import { getDecision } from "@/services/review";
 
 export const dynamic = "force-dynamic";
 
+const description = `A review decision on Proofwork, checkable against its hash on ${publicEnv.networkName}.`;
 export const metadata: Metadata = {
   title: "Decision record",
-  description: `A review decision on Proofwork, checkable against its hash on ${publicEnv.networkName}.`,
+  description,
+  ...shareMeta("Decision record", description),
 };
 
 /** A dashed rule across the receipt, like the tear lines on a till slip. */
@@ -56,6 +59,8 @@ export default async function VerifyPage({ params }: { params: Promise<{ id: str
               <span className="inline-block animate-rise" style={{ animationDelay: `${80 + i * 60}ms` }}>
                 {w}
               </span>
+              {/* The gap is a margin; this space is what a screen reader or a search engine reads between words. */}
+              {" "}
             </span>
           ))}
           <span className="inline-block overflow-y-clip -mt-[0.12em] pt-[0.12em] pb-[0.06em] align-top">

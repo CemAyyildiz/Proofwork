@@ -522,6 +522,24 @@ describe("profileView", () => {
     expect(await profileHeader(ME, conn)).toEqual({ pubkey: ME, displayName: null, xUrl: "https://x.com/i/user/42" });
   });
 
+  it("says where each approved post stands: only a payout under way is promised", async () => {
+    const past = new Date(Date.now() - 86_400_000);
+    const cases = [
+      ["waiting", await campaign({ prizes: ["5"], deadlineAt: past }), "decided"],
+      ["eligible", await campaign({ prizes: ["5"] }), "decided"],
+      ["no-prize", await campaign({ prizes: ["5"], closedAt: past }), "decided"],
+      ["unpaid", await campaign({ closedAt: past }), "decided"],
+      ["waiting", await campaign(), "decided"],
+    ] as const;
+    for (const [i, [, campaignId, status]] of cases.entries()) {
+      await conn.insert(submissions).values({ id: `st_${i}`, shortId: `st_${i}`, campaignId, contributorPubkey: ME, workUrl: `https://x.com/ada/status/3${i}`, status, submittedAt: new Date(Date.now() - i * 1000) });
+    }
+    await conn.insert(payouts).values({ id: "p_st", submissionId: "st_0", amount: "5", place: 1, status: "approved" });
+    const v = await profileView(ME, conn);
+    expect(v.submissions.map((s) => s.standing)).toEqual(cases.map(([standing]) => standing));
+    expect(v.submissions.every((s) => s.payout === null)).toBe(true);
+  });
+
   it("leaves unlisted campaigns out of the approved posts, the payouts and the earnings", async () => {
     const listed = await campaign();
     const unlisted = await campaign({ unlistedAt: new Date() });

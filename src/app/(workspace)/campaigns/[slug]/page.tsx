@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense, type ReactNode } from "react";
@@ -11,7 +12,7 @@ import { dateLine, describeStep, foundersStep, plural, StagePill, stepOwner } fr
 import { leftOf, slotParts } from "@/components/workspace/campaign-list";
 import { ClosePanel } from "@/components/workspace/close-panel";
 import { LimitMeter } from "@/components/workspace/limit-meter";
-import { ax, figure, figureAxes, freeSlots, isZero, Label, Pieces, RiseWords, SlotLegend, SlotMeter } from "@/components/workspace/kit";
+import { ax, figure, figureAxes, figureSize, freeSlots, isZero, Label, Pieces, RiseWords, SlotLegend, SlotMeter } from "@/components/workspace/kit";
 import { ActivityLog, confirmedTx, Lifecycle, lifecycleNodes } from "@/components/workspace/lifecycle";
 import { CountUp } from "@/components/workspace/motion-bits";
 import { BOARD_HEADING_ID, BoardSelection, SelectForStep, SubmissionsBoard, type BoardRow, type PayLock, type WinnerBoard } from "@/components/workspace/submissions-board";
@@ -29,6 +30,7 @@ import { listOps } from "@/services/escrow-ops";
 import { submissionsForFunder } from "@/services/payout";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Campaign" };
 
 /** The page waits this long for Horizon before it shows the wallet as not checked. */
 const READINESS_TIMEOUT_MS = 4_000;
@@ -442,7 +444,7 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 function MoneyHero({ campaign: c, counts, meter, toPay, children }: { campaign: Campaign; counts: SubmissionCounts; meter: ReturnType<typeof slotParts>; toPay: number; children: ReactNode }) {
   const funded = c.fundedAt !== null;
   const hero = figure(funded ? (c.closedAt ? counts.paidAmount : leftOf(c.budget, counts.paidAmount)) : c.budget);
-  const small = "block font-display text-[clamp(2.5rem,4.6vw,3.75rem)] leading-[0.82]";
+  const small = "block font-display leading-[0.82]";
   const reward = c.prizes ? prizeSum(c.prizes) : c.rewardAmount;
   return (
     <section aria-label="Money" className="rounded-[30px] border border-white/[0.07] bg-[#0d0d0d] p-5 md:p-8">
@@ -462,7 +464,7 @@ function MoneyHero({ campaign: c, counts, meter, toPay, children }: { campaign: 
           <div className="min-w-0">
             <Label>Ready to pay</Label>
             <p className="mt-3">
-              <span className={cx(small, toPay > 0 ? "text-text" : "text-white/60")} style={{ fontVariationSettings: figureAxes(String(toPay), 64, 900) }}>
+              <span className={cx(small, figureSize(String(toPay)), toPay > 0 ? "text-text" : "text-white/60")} style={{ fontVariationSettings: figureAxes(String(toPay), 64, 900) }}>
                 <CountUp value={String(toPay)} />
               </span>
               <span className="mt-2 block text-[13px] text-white/60">{`${counts.readyToPay} to approve · ${counts.awaitingSignature} to release`}</span>
@@ -471,7 +473,7 @@ function MoneyHero({ campaign: c, counts, meter, toPay, children }: { campaign: 
           <div className="min-w-0">
             <Label>{c.prizes ? "Prize pool" : "Reward"}</Label>
             <p className="mt-3">
-              <span className={small} style={{ fontVariationSettings: figureAxes(figure(reward), 64, 900) }}>
+              <span className={cx(small, figureSize(figure(reward)))} style={{ fontVariationSettings: figureAxes(figure(reward), 64, 900) }}>
                 {figure(reward)}
               </span>
               <span className="mt-2 block text-[13px] text-white/60">

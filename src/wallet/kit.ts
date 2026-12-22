@@ -2,6 +2,7 @@
 
 import type { StellarWalletsKit as Kit } from "@creit.tech/stellar-wallets-kit/sdk";
 import { Networks, type ModuleInterface, type SwkAppTheme } from "@creit.tech/stellar-wallets-kit/types";
+import { fetchOrSay } from "@/lib/send-json";
 import { publicEnv } from "@/config/public-env";
 
 /**
@@ -216,7 +217,7 @@ function walletMessage(e: unknown): string {
 }
 
 async function post<T>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetchOrSay(path, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),

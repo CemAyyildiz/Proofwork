@@ -44,10 +44,17 @@ export function NetAmount({ gross, className }: { gross: string; className?: str
   );
 }
 
+const STANDING: Record<Exclude<ApprovedSubmission["standing"], "paid">, string> = {
+  waiting: "Payout not released yet",
+  eligible: "Eligible for a prize",
+  "no-prize": "Passed review, no prize",
+  unpaid: "The campaign closed without paying this post",
+};
+
 /**
  * One approved post as a receipt: the PASS stamp, the campaign, when it was
  * submitted and a link to the post; under the tear line, what reached the
- * wallet with its transaction, or that the payout is still to come.
+ * wallet with its transaction, or where it stands without one.
  */
 export function ReceiptCard({ item, index = 0, className }: { item: ApprovedSubmission; index?: number; className?: string | undefined }) {
   const paid = item.payout;
@@ -56,7 +63,7 @@ export function ReceiptCard({ item, index = 0, className }: { item: ApprovedSubm
       <div className="flex-1 p-5 sm:p-6">
         <div className="flex items-start justify-between gap-3">
           <Label className="pt-1">
-            Approved ·{" "}
+            Submitted ·{" "}
             <time dateTime={item.submittedAt.toISOString()} title={formatDateShort(item.submittedAt)}>
               {formatDay(item.submittedAt)}
             </time>
@@ -71,7 +78,7 @@ export function ReceiptCard({ item, index = 0, className }: { item: ApprovedSubm
         </a>
       </div>
       <div className="border-t border-dashed border-white/15 px-5 py-4 sm:px-6">
-        {paid ? (
+        {item.standing === "paid" && paid ? (
           <div className="flex flex-col items-start gap-2.5">
             <p className="flex items-baseline gap-2">
               <NetAmount gross={paid.amount} />
@@ -87,7 +94,7 @@ export function ReceiptCard({ item, index = 0, className }: { item: ApprovedSubm
         ) : (
           <p className="flex min-h-8 items-center gap-2 text-[13px] text-white/55">
             <span aria-hidden="true" className="size-1.5 rounded-full bg-white/40" />
-            Payout not released yet
+            {STANDING[item.standing === "paid" ? "waiting" : item.standing]}
           </p>
         )}
       </div>

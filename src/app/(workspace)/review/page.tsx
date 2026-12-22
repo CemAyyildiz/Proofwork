@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { ReviewQueue } from "@/components/review-queue";
 import { SignedOut } from "@/components/signed-out";
@@ -10,6 +11,7 @@ import { reviewLogCampaigns, reviewQueue } from "@/services/review";
 import { sealedDualReviewEnabled } from "@/config/env";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Review" };
 
 export default async function ReviewPage() {
   const user = await currentUser();

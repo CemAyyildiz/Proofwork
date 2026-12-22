@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { AdminAccess } from "@/components/admin-access";
 import { BlockedWallets } from "@/components/blocked-wallets";
@@ -20,6 +21,7 @@ import { BLOCKED_LIMIT, blockedWallets } from "@/services/moderation";
 import { xConnected, xProfileUrl, type XConnectedRow } from "@/services/x-connected";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Admin" };
 
 /** A service read the session wallet may not make: null, so the page leaves that section out. */
 async function opsOnly<T>(read: Promise<T>): Promise<T | null> {

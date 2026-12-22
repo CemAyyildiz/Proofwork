@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { fetchOrSay } from "@/lib/send-json";
 import { SIGN_WITHIN, throwIfExpired, TxExpiredError } from "@/components/tx-window";
 import { Button } from "@/components/ui/button";
 import { HashChip } from "@/components/ui/hash-chip";
@@ -31,7 +32,7 @@ export class RemainderRequestError extends Error {
 }
 
 export async function remainderCall<T>(campaignId: string, body: unknown): Promise<T> {
-  const res = await fetch(`/api/campaigns/${encodeURIComponent(campaignId)}/remainder`, {
+  const res = await fetchOrSay(`/api/campaigns/${encodeURIComponent(campaignId)}/remainder`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),

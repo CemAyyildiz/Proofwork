@@ -21,6 +21,8 @@ export default function NotFound() {
                   w
                 )}
               </span>
+              {/* The gap is a margin; this space is what a screen reader or a search engine reads between words. */}
+              {" "}
             </span>
           ))}
         </h1>

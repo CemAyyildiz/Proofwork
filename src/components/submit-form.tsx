@@ -1,9 +1,10 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useId, useState } from "react";
+import { useId, useState, useTransition } from "react";
 import { publicEnv } from "@/config/public-env";
 import { submissionUrlSchema } from "@/domain/submission-url";
+import { sendJson } from "@/lib/send-json";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 import { HashChip } from "@/components/ui/hash-chip";
@@ -33,7 +34,10 @@ export function SubmitForm({
   locked?: boolean;
 }) {
   const router = useRouter();
-  const [busy, setBusy] = useState(false);
+  const [sending, setSending] = useState(false);
+  // Busy until the refreshed page is here, so a second press never meets "you already submitted".
+  const [refreshing, startRefresh] = useTransition();
+  const busy = sending || refreshing;
   const [error, setError] = useState<string | null>(null);
   const [value, setValue] = useState("");
   const hintId = useId();
@@ -44,22 +48,16 @@ export function SubmitForm({
   async function onSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (locked) return;
-    setBusy(true);
+    setSending(true);
     setError(null);
     const workUrl = String(new FormData(e.currentTarget).get("workUrl") ?? "");
     try {
-      const res = await fetch("/api/submissions", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ campaignSlug, workUrl }),
-      });
-      const json = (await res.json()) as { message?: string };
-      if (!res.ok) throw new Error(json.message ?? "failed");
-      router.refresh();
+      await sendJson("/api/submissions", { campaignSlug, workUrl }, { labels: { workUrl: "Link" } });
+      startRefresh(() => router.refresh());
     } catch (err) {
       setError(err instanceof Error ? err.message : "failed");
     } finally {
-      setBusy(false);
+      setSending(false);
     }
   }
 
