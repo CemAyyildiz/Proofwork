@@ -17,7 +17,7 @@ import { AppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
 import { readFunderAccount, type FunderAccount } from "@/wallet/onboarding";
-import { campaignOwnedBy, campaignRoles, findOp, opMayLand, OpUnresolved, prepareOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
+import { campaignOwnedBy, campaignRoles, findOp, opMayLand, OpUnresolved, opWasSent, prepareOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
 import { assertNotBlocked } from "./moderation";
 import { countSubmissionsByCampaign } from "./submission-counts";
 import { publicEnv } from "@/config/public-env";
@@ -261,7 +261,7 @@ function fundVisible(escrow: EscrowPort, contractId: string | null, budget: stri
  * resolver the campaign names, and only the close milestone, paying the
  * funder. The adapter checks the platform roles, asset and fee itself.
  */
-async function assertEscrowMatches(escrow: EscrowPort, contractId: string, c: Campaign): Promise<void> {
+async function assertEscrowMatches(escrow: EscrowPort, contractId: string, c: Campaign, earlierFundSent = false): Promise<void> {
   const e = await escrow.readOnChain(contractId);
   const wrong: string[] = [];
   if (e.engagementId !== c.slug) wrong.push("engagementId");
@@ -276,6 +276,7 @@ async function assertEscrowMatches(escrow: EscrowPort, contractId: string, c: Ca
   // The app funds an escrow once. Money already there came from a transaction it did not prepare.
   // Dust is not that: anyone can send a contract a fraction of a cent, and it must not lock the funder out.
   if (!isDust(toStroops(e.balance), toStroops(c.budget))) {
+    if (earlierFundSent) throw AppError.conflict("your earlier fund transaction reached the escrow, so this one was not sent. Reload the page and press Fund again to record it; nothing more leaves your wallet");
     throw AppError.conflict(`the escrow already holds ${fromStroops(toStroops(e.balance))} USDC from a transaction this app did not record; contact the operator`);
   }
 }
@@ -429,16 +430,12 @@ export async function confirmDeploy(
 
 /**
  * True when a fund transaction for this campaign has already gone to the
- * network: its op is past `intent`. The budget may be in the escrow while
+ * network, the op's current one or an earlier one. The budget may be in the escrow while
  * `funded_at` is still empty, and only another prepare reconciles that.
  */
 export async function fundSubmitted(campaignId: string, conn: Db = db): Promise<boolean> {
-  const rows = await conn
-    .select({ id: escrowOps.id })
-    .from(escrowOps)
-    .where(and(eq(escrowOps.campaignId, campaignId), eq(escrowOps.kind, "fund"), inArray(escrowOps.status, ["submitted", "failed", "confirmed"])))
-    .limit(1);
-  return rows.length > 0;
+  const rows = await conn.select().from(escrowOps).where(and(eq(escrowOps.campaignId, campaignId), eq(escrowOps.kind, "fund")));
+  return rows.some(opWasSent);
 }
 
 /**
@@ -503,7 +500,7 @@ export async function confirmFund(
   if ((await findOp(input.opId, input.campaignId, conn)).status === "intent") {
     assertBeforeDeadline(c);
     // An earlier fund may have landed since this one was built: the budget never goes in twice.
-    if (c.escrowContractId) await assertEscrowMatches(escrow, c.escrowContractId, c);
+    if (c.escrowContractId) await assertEscrowMatches(escrow, c.escrowContractId, c, await fundSubmitted(c.id, conn));
   }
   // Checked again with the claim, under the lock `abandonCampaign` closes under: a campaign given up meanwhile takes no money.
   const claimGuard = {

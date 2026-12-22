@@ -171,7 +171,7 @@ describe("workspace shell", () => {
   it("puts the sidebar behind lg and the top bar below it", async () => {
     session.user = { pubkey: WALLET, roles: new Set(["reviewer"]) };
     const html = await renderWorkspace();
-    expect(html).toMatch(/<aside class="[^"]*\bhidden\b[^"]*\blg:flex\b/);
+    expect(html).toMatch(/<aside aria-label="[^"]+" class="[^"]*\bhidden\b[^"]*\blg:flex\b/);
     expect(html).toMatch(/<header class="[^"]*\blg:hidden\b/);
     const header = /<header[\s\S]*?<\/header>/.exec(html)?.[0] ?? "";
     expect(header).toMatch(/<button[^>]*aria-expanded="false"[^>]*aria-controls=/);

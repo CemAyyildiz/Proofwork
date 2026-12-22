@@ -1,5 +1,5 @@
 import "server-only";
-import { and, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
+import { and, eq, inArray, lt, sql } from "drizzle-orm";
 import { withAdvisoryLock } from "@/db/advisory-lock";
 import { db, type Db } from "@/db/client";
 import { campaigns, escrowOps, type Campaign, type EscrowOp } from "@/db/schema";
@@ -58,25 +58,19 @@ export type OnConfirmed = (op: EscrowOp) => Promise<void>;
 export const STALE_SUBMITTED_MS = 120_000;
 
 /**
- * A close (dispute op) that is confirmed, or intent/submitted and touched
- * within STALE_SUBMITTED_MS. Its confirm rejects every pending or appealed
- * submission, so intake and appeals stop while it holds; an abandoned one
- * stops blocking once stale.
+ * A close (dispute op) that is confirmed, intent/submitted and touched within
+ * STALE_SUBMITTED_MS, or sent and still able to land whatever its send
+ * answered. Its confirm rejects every pending or appealed submission, so intake
+ * and appeals stop while it holds; an abandoned one stops blocking once stale
+ * and expired.
  */
 export async function closeInFlight(campaignId: string, conn: Db = db): Promise<boolean> {
-  const freshSince = new Date(Date.now() - STALE_SUBMITTED_MS);
+  const freshSince = Date.now() - STALE_SUBMITTED_MS;
   const rows = await conn
-    .select({ id: escrowOps.id })
+    .select()
     .from(escrowOps)
-    .where(
-      and(
-        eq(escrowOps.campaignId, campaignId),
-        eq(escrowOps.kind, "dispute"),
-        or(eq(escrowOps.status, "confirmed"), and(inArray(escrowOps.status, ["intent", "submitted"]), gt(escrowOps.updatedAt, freshSince))),
-      ),
-    )
-    .limit(1);
-  return rows.length > 0;
+    .where(and(eq(escrowOps.campaignId, campaignId), eq(escrowOps.kind, "dispute")));
+  return rows.some((op) => opMayLand(op) || (op.status !== "failed" && op.updatedAt.getTime() > freshSince));
 }
 
 export interface PreparedOp {
@@ -157,6 +151,15 @@ export function opMayLand(op: EscrowOp): boolean {
   if (op.status === "confirmed") return true;
   const { earlier = [], ...current } = payloadOf(op);
   return (op.status !== "intent" && mayLand(current, op.updatedAt)) || earlier.some((a) => mayLand(a, op.updatedAt));
+}
+
+/**
+ * True when any transaction of this op went to the network, the current one or
+ * one before it. Its effect may be on chain with nothing recorded, and only
+ * another prepare finds that out.
+ */
+export function opWasSent(op: EscrowOp): boolean {
+  return op.status !== "intent" || (payloadOf(op).earlier ?? []).length > 0;
 }
 
 function preparedHash(op: EscrowOp): string | undefined {
@@ -261,10 +264,13 @@ export async function prepareOp(args: PrepareArgs, conn: Db = db): Promise<Prepa
   };
 
   if (existing) {
+    // Only the row that was read (`reconcile` leaves a stale `submitted` one `failed`): an attempt sent
+    // while this one was being built is not in `earlier` and must not be written over.
+    const read = preparedHash(existing);
     const reused = await conn
       .update(escrowOps)
       .set({ status: "intent", payload, error: null })
-      .where(and(eq(escrowOps.id, existing.id), inArray(escrowOps.status, ["intent", "failed"])))
+      .where(and(read ? stillPrepared(existing.id, read) : eq(escrowOps.id, existing.id), eq(escrowOps.status, existing.status === "intent" ? "intent" : "failed")))
       .returning({ id: escrowOps.id });
     if (reused.length !== 1) throw AppError.conflict(`${args.kind} changed concurrently; retry`);
     return { opId: existing.id, kind: args.kind, unsignedXdr: built.unsignedXdr, milestoneIndex: payload.milestoneIndex };
@@ -336,12 +342,13 @@ export async function submitOp(
   // Past its own maxTime the network refuses it: never send it, the row stays `intent` for a fresh prepare.
   if (isExpired(input.signedXdr)) throw AppError.expired();
 
-  // Claim the row first so two concurrent submits cannot both reach the network.
+  // Claim the row first so two concurrent submits cannot both reach the network. Only while it still
+  // carries this hash: a prepare since the check above would leave what is sent here recorded nowhere.
   const claim = (c: Db) =>
     c
       .update(escrowOps)
       .set({ status: "submitted" })
-      .where(and(eq(escrowOps.id, op.id), eq(escrowOps.status, "intent")))
+      .where(and(stillPrepared(op.id, expected), eq(escrowOps.status, "intent")))
       .returning({ id: escrowOps.id });
   const guard = input.claimGuard;
   const claimed = guard
