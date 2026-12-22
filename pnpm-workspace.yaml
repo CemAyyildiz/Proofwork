@@ -11,6 +11,9 @@ overrides:
   toml: 5.0.1
   # follow-redirects advisories (credential headers, GHSA-mrwp-f3q8-3g9p): axios (via the wallet kit's appkit) allows 1.16.0, fix landed in 1.16.2
   follow-redirects: 1.16.2
+  # GHSA-mc5p-3gj7-h877 (code injection in compat template): the wallet kit's WalletConnect packages pin 1.39.3 and
+  # 1.44.0, fix landed in 1.53.1
+  es-toolkit: 1.53.2
   # GHSA-37g9-w4hg-h9qr (pong memory exhaustion): ws 7 and 8 reach us only through the wallet kit's
   # Solana and Reown deps, browser-side; patched in 7.5.14 and 8.23.0
   "ws@>=7.0.0 <7.5.14": 7.5.14
