@@ -39,7 +39,7 @@ export function SettingsNav({ current }: { current: SettingsSection }) {
                   className={cx("absolute left-1.5 top-1/2 hidden w-[3px] -translate-y-1/2 rounded-full bg-accent transition-[height,opacity] duration-300 ease-expo lg:block", active ? "h-6 opacity-100" : "h-0 opacity-0")}
                 />
                 <span className="text-[14px] font-semibold">{ITEMS[s].title}</span>
-                <span className={cx("hidden text-[12px] lg:block", active ? "text-white/55" : "text-white/35")}>{ITEMS[s].hint}</span>
+                <span className={cx("hidden text-[12px] lg:block", active ? "text-white/65" : "text-white/55")}>{ITEMS[s].hint}</span>
               </Link>
             </li>
           );

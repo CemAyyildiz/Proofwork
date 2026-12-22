@@ -308,7 +308,7 @@ function Limits({ limits, budgetLeft, blocked }: { limits: FunderLimitsView; bud
   return (
     <section aria-label="Your limits" className="rounded-[22px] bg-white/[0.03] p-4 sm:p-5">
       <h2 className="font-mono text-[11px] font-medium uppercase tracking-[0.16em] text-white/60">Your limits</h2>
-      <dl className="mt-4 grid gap-5 sm:grid-cols-2 sm:gap-8">
+      <div className="mt-4 grid gap-5 sm:grid-cols-2 sm:gap-8">
         <LimitMeter
           label="Open campaigns"
           value={`${limits.openCampaigns} of ${limits.maxOpenCampaigns} in use`}
@@ -323,7 +323,7 @@ function Limits({ limits, budgetLeft, blocked }: { limits: FunderLimitsView; bud
           max={limits.maxOpenBudget}
           over={budgetLeft <= 0n}
         />
-      </dl>
+      </div>
       <p className="mt-4 text-[12.5px] leading-relaxed text-white/60">
         A campaign starts to count when its escrow is deployed and stops when it is closed. A new campaign can&apos;t be
         created while a limit is reached, or with a budget larger than what is left.

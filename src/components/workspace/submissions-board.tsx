@@ -659,7 +659,7 @@ function ReviewChip({ r }: { r: BoardRow }) {
     >
       <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
       {review.label}
-      <span aria-hidden="true" className="-mr-0.5 font-sans text-[12px] font-medium normal-case tracking-normal opacity-70">
+      <span aria-hidden="true" className="-mr-0.5 font-sans text-[12px] font-medium normal-case tracking-normal">
         verify →
       </span>
       <span className="sr-only">, verify decision</span>

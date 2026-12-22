@@ -252,7 +252,7 @@ function CountryTable({ rows }: { rows: MetricsOverview["countries"] }) {
             <tr key={r.country ?? "none"} className="border-t border-line">
               <td className={`${td} ${r.country === null ? "text-white/60" : ""}`}>
                 {countryName(r.country)}
-                {r.country ? <span className="ml-2 font-mono text-[11px] text-white/45">{r.country}</span> : null}
+                {r.country ? <span className="ml-2 font-mono text-[11px] text-white/55">{r.country}</span> : null}
               </td>
               <td className={tdNum}>{r.users}</td>
             </tr>

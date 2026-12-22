@@ -42,7 +42,7 @@ function Steps({ current, finished }: { current: WelcomeStep; finished: Record<W
             >
               {done ? "✓" : i + 1}
             </span>
-            <span className={cx("hidden text-[13px] font-medium sm:inline", active ? "text-white" : "text-white/45")}>{STEP_LABELS[s]}</span>
+            <span className={cx("hidden text-[13px] font-medium sm:inline", active ? "text-white" : "text-white/55")}>{STEP_LABELS[s]}</span>
             {i < WELCOME_STEPS.length - 1 ? <span aria-hidden="true" className="mx-1 hidden h-px w-8 bg-white/15 sm:block" /> : null}
           </li>
         );
@@ -165,7 +165,7 @@ export default async function WelcomePage({ searchParams }: { searchParams: Prom
               </>
             )}
           </div>
-          {x ? null : <p className="text-[13px] text-white/45">Needed only to submit posts. Funders and reviewers can skip it.</p>}
+          {x ? null : <p className="text-[13px] text-white/55">Needed only to submit posts. Funders and reviewers can skip it.</p>}
         </div>
         <AccountPreview pubkey={user.pubkey} name={profile?.displayName ?? ""} bio={profile?.bio ?? ""} xConnected={x !== null} />
       </div>

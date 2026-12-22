@@ -118,7 +118,7 @@ export default function DataPage() {
           </p>
         </div>
 
-        <div className="mt-12 overflow-x-auto">
+        <div role="region" aria-label="What is stored" tabIndex={0} className="mt-12 overflow-x-auto">
           <table className="w-full min-w-[760px] border-collapse text-left text-[14.5px] leading-relaxed">
             <caption className="sr-only">What is stored, why, who sees it and how to erase it</caption>
             <thead>

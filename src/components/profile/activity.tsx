@@ -23,7 +23,7 @@ export function ProfileSection({ id, title, count, action, children, className, 
       <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-2">
         <h2 id={`${id}-title`} className={cx("flex items-baseline gap-3 font-display leading-[0.95]", small ? "text-[clamp(1.6rem,2.2vw,2rem)]" : "text-[clamp(1.9rem,3.2vw,2.6rem)]")} style={{ fontVariationSettings: ax(84, 860) }}>
           {title}
-          {count !== undefined && count > 0 ? <span className="font-mono text-[13px] font-medium tracking-normal text-white/45">{count}</span> : null}
+          {count !== undefined && count > 0 ? <span className="font-mono text-[13px] font-medium tracking-normal text-white/55">{count}</span> : null}
         </h2>
         {action}
       </div>

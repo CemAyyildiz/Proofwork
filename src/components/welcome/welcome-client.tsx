@@ -128,7 +128,7 @@ export function AccountPreview({ pubkey, name, bio, xConnected }: { pubkey: stri
           </div>
         </div>
       </div>
-      <figcaption className="mt-4 text-center text-[12.5px] text-white/45">This is how funders and reviewers see you.</figcaption>
+      <figcaption className="mt-4 text-center text-[12.5px] text-white/60">This is how funders and reviewers see you.</figcaption>
     </figure>
   );
 }
@@ -243,7 +243,7 @@ export function NameStep({
             Skip this step
           </Button>
         </div>
-        <p className="text-[13px] leading-relaxed text-white/45">You can change your name any time in Account settings. Nothing here is needed to fund or review.</p>
+        <p className="text-[13px] leading-relaxed text-white/60">You can change your name any time in Account settings. Nothing here is needed to fund or review.</p>
       </form>
       <AccountPreview pubkey={pubkey} name={name} bio={bio} xConnected={xConnected} />
     </div>

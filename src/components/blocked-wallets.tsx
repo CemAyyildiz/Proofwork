@@ -16,7 +16,7 @@ export interface BlockedWalletRow {
 }
 
 const field =
-  "mt-2 w-full rounded-[16px] border border-white/15 bg-white/[0.04] px-4 py-3 text-[14.5px] text-text placeholder:text-white/35 focus-visible:border-white focus-visible:outline-white";
+  "mt-2 w-full rounded-[16px] border border-white/15 bg-white/[0.04] px-4 py-3 text-[14.5px] text-text placeholder:text-white/50 focus-visible:border-white focus-visible:outline-white";
 const label = "block font-mono text-[11px] font-medium uppercase tracking-[0.16em] text-white/60";
 const h3 = "font-mono text-[11px] font-medium uppercase tracking-[0.18em] text-white/55";
 const empty = "rounded-[22px] border border-dashed border-white/12 px-5 py-7 text-sm text-white/60";
