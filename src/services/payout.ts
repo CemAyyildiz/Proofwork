@@ -812,6 +812,51 @@ async function assertPayoutsSettled(c: Campaign, conn: Db): Promise<void> {
 }
 
 /**
+ * Refuses while a reward milestone is open on chain, whatever the records
+ * say: a close would leave the escrow with a milestone nobody can release and
+ * a remainder nobody can return. An approve run that died between its append
+ * and its payout rows leaves such a milestone. Its payout row is written here,
+ * so the funder's page shows it as started and approving it again finishes it,
+ * even when its post was removed since: it was won and is owed.
+ */
+async function assertRewardsSettled(c: Campaign, contractId: string, escrow: EscrowPort, conn: Db): Promise<void> {
+  const open = (await escrow.readOnChain(contractId)).milestones.filter((m, i) => i !== 0 && !m.released && !m.resolved && !m.disputed);
+  if (open.length === 0) return;
+  const rows = await submissionsForFunder(c.id, conn);
+  const unknown: number[] = [];
+  for (const m of open) {
+    const row = rows.find((r) => milestoneOf([m], r.submission));
+    if (!row || (!row.payout && row.latest?.outcome !== "PASS")) {
+      unknown.push(m.index);
+      continue;
+    }
+    if (row.payout) continue;
+    const place = placeOf(m)?.place ?? null;
+    const asked = c.prizes === null ? c.rewardAmount : place === null ? null : prizeFor(c.prizes, place);
+    await conn.transaction(async (tx) => {
+      const added = await tx
+        .insert(payouts)
+        .values({
+          id: newId("pay"),
+          submissionId: row.submission.id,
+          milestoneIndex: m.index,
+          place: c.prizes === null ? null : place,
+          amount: asked !== null && isTwAmount(toStroops(m.amount), asked) ? asked : m.amount,
+          status: "milestone_added",
+        })
+        .onConflictDoNothing()
+        .returning({ id: payouts.id });
+      // As a row that had its payout when the post was removed: the removal is recorded, the pass stands.
+      if (added.length === 1) await tx.update(submissions).set({ status: "decided" }).where(and(eq(submissions.id, row.submission.id), eq(submissions.status, "rejected")));
+    });
+    log.warn("reward milestone on chain had no payout; recorded", { campaignId: c.id, shortId: row.submission.shortId, milestoneIndex: m.index });
+  }
+  await assertPayoutsSettled(c, conn);
+  const which = unknown.length > 0 ? unknown : open.map((m) => m.index);
+  throw AppError.conflict(`milestone(s) ${which.join(", ")} still open in the escrow and not paid; contact the operator`);
+}
+
+/**
  * A funded winner campaign's prize pool is public and fixed: it stays in
  * escrow until the deadline, when the funder can give places. Until someone
  * has submitted, nobody is owed a chance at it, so a winner campaign with no
@@ -857,6 +902,8 @@ export async function prepareClose(campaignId: string, actor: { pubkey: string }
       kind: "dispute",
       keyParts: ["dispute-close", campaignId],
       build: async () => {
+        // Here, after a close already sent was reconciled: that one is recorded whatever is open.
+        await assertRewardsSettled(c, contractId, escrow, conn);
         const u = (await escrow.buildDispute(contractId, c.funderPubkey, [0]))[0];
         if (!u) throw new AppError("ESCROW", "provider returned no transaction");
         return { unsignedXdr: u.unsignedXdr, milestoneIndex: 0 };
@@ -883,8 +930,16 @@ export async function confirmClose(
   const blocker = await closeBlocker(c, conn);
   if (blocker) throw AppError.conflict(blocker);
   await assertPayoutsSettled(c, conn);
-  // Checked again with the claim, under the intake lock createSubmission takes: no submission lands between.
-  const claimGuard = { lock: campaignIntakeLock(c.id), check: (tx: Db) => assertWinnerDeadline(c, tx) };
+  if (op.status === "intent") await assertRewardsSettled(c, c.escrowContractId, escrow, conn);
+  // Checked again with the claim, under the intake lock createSubmission and requestAppeal take: nothing to review lands between.
+  const claimGuard = {
+    lock: campaignIntakeLock(c.id),
+    check: async (tx: Db) => {
+      await assertWinnerDeadline(c, tx);
+      const late = await closeBlocker(await campaignOwnedBy(c.id, actor.pubkey, tx), tx);
+      if (late) throw AppError.conflict(late);
+    },
+  };
   const res = await submitOp({ ...input, expectedKind: "dispute", verify: closeVisible(escrow, c.escrowContractId), claimGuard }, escrow, conn);
   await closeConfirmed(input.campaignId, conn)(res.op);
   return { txHash: res.txHash };

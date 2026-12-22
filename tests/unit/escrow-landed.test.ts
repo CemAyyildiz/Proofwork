@@ -146,7 +146,11 @@ describe("an effect on chain is not a landed transaction", () => {
     const f = await prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn);
     const state = escrow.escrows.get(contractId);
     if (!state) throw new Error("escrow missing");
-    state.balance = "100"; // funded by a transaction the app never prepared
+    const submit = escrow.submit.bind(escrow);
+    vi.spyOn(escrow, "submit").mockImplementationOnce((xdr) => {
+      state.balance = "100"; // funded by a transaction the app never prepared, while this one is being sent
+      return submit(xdr);
+    });
     escrow.failNextSubmit("accept-without-effect");
     await expect(confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, conn)).rejects.toMatchObject({
       message: "effect not visible on chain",

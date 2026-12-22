@@ -7,7 +7,7 @@ import type { CampaignRoles, EscrowPort, Submitted } from "@/escrow/port";
 import { AppError, isAppError, isUniqueViolation } from "@/lib/errors";
 import { idempotencyKey, newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
-import { isExpired, txHashOf } from "@/lib/tx";
+import { isExpired, txHashOf, txMaxTime } from "@/lib/tx";
 
 /**
  * Wallet-signed escrow operations follow one protocol (AD-9):
@@ -123,8 +123,44 @@ async function strictVerify(verify: () => Promise<boolean>, ctx: { opId: string;
   }
 }
 
+/** One transaction prepared for an op, as its payload keeps it. */
+interface Attempt {
+  unsignedHash: string;
+  /** The envelope's maxTime in unix seconds, null without one. Absent on rows written before it was kept. */
+  maxTime?: number | null;
+  milestoneIndex?: number | null;
+  contractId?: string;
+}
+
+/**
+ * The op's current attempt, with the ones sent before it that may still land.
+ * A send that failed can land later, up to its maxTime. The network takes at
+ * most one of them (they carry the same sequence number), so a newer one is
+ * then refused and the one that landed has to be found here.
+ */
+type OpPayload = Partial<Attempt> & { earlier?: Attempt[] };
+
+const payloadOf = (op: EscrowOp) => op.payload as OpPayload;
+
+/** A transaction this long past its maxTime is in no later ledger and Horizon has shown every ledger that could hold it. */
+const LANDING_MARGIN_S = 60;
+/** For an op recorded without its maxTime: far longer than any envelope of the provider's lives. */
+const UNRECORDED_LIFETIME_S = 3600;
+
+function mayLand(a: Partial<Attempt>, sentAt: Date, nowMs = Date.now()): boolean {
+  if (a.maxTime === null) return true;
+  return (a.maxTime ?? sentAt.getTime() / 1000 + UNRECORDED_LIFETIME_S) + LANDING_MARGIN_S > nowMs / 1000;
+}
+
+/** True when a transaction sent for this op is on chain or can still get there. */
+export function opMayLand(op: EscrowOp): boolean {
+  if (op.status === "confirmed") return true;
+  const { earlier = [], ...current } = payloadOf(op);
+  return (op.status !== "intent" && mayLand(current, op.updatedAt)) || earlier.some((a) => mayLand(a, op.updatedAt));
+}
+
 function preparedHash(op: EscrowOp): string | undefined {
-  return (op.payload as { unsignedHash?: string }).unsignedHash;
+  return payloadOf(op).unsignedHash;
 }
 
 /** Matches the row only while it still carries this prepared hash, i.e. no prepare has reused it since. */
@@ -137,6 +173,7 @@ function stillPrepared(id: string, hash: string) {
  * `hash`. A late writer whose row was reconciled and reused meanwhile updates
  * nothing and gets a conflict instead of overwriting the new intent.
  * `contractId` (deploy) is kept in the payload so `onConfirmed` can replay it.
+ * `landed` is the attempt that is on chain, when it is not the current one.
  */
 async function markConfirmed(
   conn: Db,
@@ -144,11 +181,13 @@ async function markConfirmed(
   hash: string,
   from: Array<EscrowOp["status"]>,
   contractId?: string,
+  landed?: Attempt,
 ): Promise<EscrowOp> {
-  const payload = contractId ? sql`${escrowOps.payload} || ${JSON.stringify({ contractId })}::jsonb` : undefined;
+  const known = { ...landed, ...(contractId ? { contractId } : {}) };
+  const payload = Object.keys(known).length > 0 ? sql`${escrowOps.payload} || ${JSON.stringify(known)}::jsonb` : undefined;
   const [row] = await conn
     .update(escrowOps)
-    .set({ status: "confirmed", txHash: hash, error: null, ...(payload ? { payload } : {}) })
+    .set({ status: "confirmed", txHash: landed?.unsignedHash ?? hash, error: null, ...(payload ? { payload } : {}) })
     .where(and(stillPrepared(op.id, hash), inArray(escrowOps.status, from)))
     .returning();
   if (!row) throw AppError.conflict(`${op.kind} changed concurrently; retry`);
@@ -166,18 +205,25 @@ async function markFailed(conn: Db, op: EscrowOp, hash: string, message: string)
 }
 
 /**
- * A stale `submitted` or a `failed` row may still have landed on chain. Ask
- * the chain first: if the effect is there the op is confirmed with the hash
- * we prepared, and the caller gets a conflict instead of a second tx.
- * Otherwise the row is left `failed` for a fresh prepare.
+ * A stale `submitted` or a `failed` row may still have landed on chain, and so
+ * may any attempt sent before it. Ask the chain first: if the effect is there
+ * under one of their hashes the op is confirmed with that hash, and the caller
+ * gets a conflict instead of a second tx. Otherwise the row is left `failed`
+ * for a fresh prepare. Returns the attempts that can still land.
  */
-async function reconcile(conn: Db, op: EscrowOp, args: PrepareArgs): Promise<void> {
-  const hash = preparedHash(op);
-  if (hash && (await strictVerify(() => args.verify({ txHash: hash }, op), { opId: op.id, kind: op.kind }))) {
-    const row = await markConfirmed(conn, op, hash, ["submitted", "failed"]);
-    log.info("escrow op reconciled from chain", { opId: op.id, kind: op.kind, txHash: hash });
+async function reconcile(conn: Db, op: EscrowOp, args: PrepareArgs): Promise<Attempt[]> {
+  const { earlier = [], ...current } = payloadOf(op);
+  const hash = current.unsignedHash;
+  const sent = [...(hash && op.status !== "intent" ? [{ ...current, unsignedHash: hash }] : []), ...earlier];
+  // Taken before the chain is read: what could no longer land then is settled by that read.
+  const open = sent.filter((a) => mayLand(a, op.updatedAt));
+  for (const a of sent) {
+    const asSent = { ...op, payload: { ...a } };
+    if (!hash || !(await strictVerify(() => args.verify({ txHash: a.unsignedHash }, asSent), { opId: op.id, kind: op.kind }))) continue;
+    const row = await markConfirmed(conn, op, hash, ["intent", "submitted", "failed"], undefined, a.unsignedHash === hash ? undefined : a);
+    log.info("escrow op reconciled from chain", { opId: op.id, kind: op.kind, txHash: a.unsignedHash });
     await args.onConfirmed(row);
-    throw AppError.conflict(`${op.kind} already confirmed (tx ${hash})`);
+    throw AppError.conflict(`${op.kind} already confirmed (tx ${a.unsignedHash})`);
   }
   if (op.status === "submitted") {
     const moved = await conn
@@ -188,6 +234,7 @@ async function reconcile(conn: Db, op: EscrowOp, args: PrepareArgs): Promise<voi
     if (moved.length !== 1) throw AppError.conflict(`${op.kind} changed concurrently; retry`);
     log.warn("stale escrow op marked failed", { opId: op.id, kind: op.kind });
   }
+  return open;
 }
 
 export async function prepareOp(args: PrepareArgs, conn: Db = db): Promise<PreparedOp> {
@@ -201,13 +248,17 @@ export async function prepareOp(args: PrepareArgs, conn: Db = db): Promise<Prepa
   if (existing?.status === "submitted" && Date.now() - existing.updatedAt.getTime() < STALE_SUBMITTED_MS) {
     throw AppError.conflict(`${args.kind} is being submitted; wait for confirmation`);
   }
-  if (existing?.status === "submitted" || existing?.status === "failed") {
-    await reconcile(conn, existing, args);
-  }
+  const earlier = existing ? await reconcile(conn, existing, args) : [];
 
   const built = await args.build();
   const unsignedHash = txHashOf(built.unsignedXdr);
-  const payload = { unsignedHash, milestoneIndex: built.milestoneIndex ?? null, ...(built.contractId ? { contractId: built.contractId } : {}) };
+  const payload = {
+    unsignedHash,
+    maxTime: txMaxTime(built.unsignedXdr),
+    milestoneIndex: built.milestoneIndex ?? null,
+    ...(built.contractId ? { contractId: built.contractId } : {}),
+    ...(earlier.length > 0 ? { earlier } : {}),
+  };
 
   if (existing) {
     const reused = await conn

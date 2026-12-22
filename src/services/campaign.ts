@@ -1,9 +1,9 @@
 import "server-only";
 import { StrKey } from "@stellar/stellar-sdk";
-import { and, desc, eq, exists, inArray, isNotNull, isNull, notExists, or } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { env, type FunderLimits } from "@/config/env";
-import { funderCapsLock, withAdvisoryLock } from "@/db/advisory-lock";
+import { campaignIntakeLock, funderCapsLock, withAdvisoryLock } from "@/db/advisory-lock";
 import { db, type Db } from "@/db/client";
 import { campaigns, escrowOps, type Campaign, type EscrowOp } from "@/db/schema";
 import type { SubmissionCounts } from "@/domain/campaign-status";
@@ -17,7 +17,7 @@ import { AppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
 import { readFunderAccount, type FunderAccount } from "@/wallet/onboarding";
-import { campaignOwnedBy, campaignRoles, findOp, OpUnresolved, prepareOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
+import { campaignOwnedBy, campaignRoles, findOp, opMayLand, OpUnresolved, prepareOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
 import { assertNotBlocked } from "./moderation";
 import { countSubmissionsByCampaign } from "./submission-counts";
 import { publicEnv } from "@/config/public-env";
@@ -442,6 +442,16 @@ export async function fundSubmitted(campaignId: string, conn: Db = db): Promise<
 }
 
 /**
+ * True when a fund transaction of this campaign is on chain or can still get
+ * there. A fund that failed stops counting once its envelope has expired: the
+ * escrow's own balance then says for good whether it landed.
+ */
+export async function fundMayLand(campaignId: string, conn: Db = db): Promise<boolean> {
+  const rows = await conn.select().from(escrowOps).where(and(eq(escrowOps.campaignId, campaignId), eq(escrowOps.kind, "fund")));
+  return rows.some(opMayLand);
+}
+
+/**
  * Step 2 of funding: move the budget into escrow. The wallet is checked
  * inside `build`, which `prepareOp` reaches only after it has asked the chain
  * about a fund that was already sent. A fund that landed is confirmed there
@@ -490,8 +500,20 @@ export async function confirmFund(
   // An abandoned campaign takes no money, even through a fund that was prepared before it was abandoned.
   if (c.closedAt) throw AppError.conflict("campaign is closed");
   // A fund that was built but not yet sent is held to the deadline too; one already sent is only read back.
-  if ((await findOp(input.opId, input.campaignId, conn)).status === "intent") assertBeforeDeadline(c);
-  const res = await submitOp({ ...input, expectedKind: "fund", verify: fundVisible(escrow, c.escrowContractId, c.budget) }, escrow, conn);
+  if ((await findOp(input.opId, input.campaignId, conn)).status === "intent") {
+    assertBeforeDeadline(c);
+    // An earlier fund may have landed since this one was built: the budget never goes in twice.
+    if (c.escrowContractId) await assertEscrowMatches(escrow, c.escrowContractId, c);
+  }
+  // Checked again with the claim, under the lock `abandonCampaign` closes under: a campaign given up meanwhile takes no money.
+  const claimGuard = {
+    lock: campaignIntakeLock(c.id),
+    check: async (tx: Db) => {
+      const now = (await tx.select({ closedAt: campaigns.closedAt }).from(campaigns).where(eq(campaigns.id, c.id)).limit(1))[0];
+      if (!now || now.closedAt) throw AppError.conflict("campaign is closed");
+    },
+  };
+  const res = await submitOp({ ...input, expectedKind: "fund", verify: fundVisible(escrow, c.escrowContractId, c.budget), claimGuard }, escrow, conn);
   await fundConfirmed(input.campaignId, conn)(res.op);
   return { txHash: res.txHash };
 }
@@ -499,7 +521,7 @@ export async function confirmFund(
 /**
  * Gives up a campaign whose escrow was deployed and never funded, so that it
  * stops counting against its funder's caps. Allowed only while no fund
- * transaction was ever sent for it and the escrow itself, read through the
+ * transaction sent for it can still land and the escrow itself, read through the
  * port, holds nothing: the app's records alone would miss a fund signed and
  * sent outside the app. Nothing is written to the chain. A closed campaign
  * cannot be funded afterwards (`prepareFund`, `confirmFund`).
@@ -509,7 +531,8 @@ export async function abandonCampaign(campaignId: string, actor: { pubkey: strin
   if (!c.escrowContractId) throw AppError.conflict("the escrow is not deployed, so there is nothing to abandon");
   if (c.closedAt) throw AppError.conflict("campaign already closed");
   if (c.fundedAt) throw AppError.conflict("campaign is funded; close it to return the budget");
-  if (await fundSubmitted(campaignId, conn)) throw AppError.conflict("a fund transaction was sent for this campaign; finish funding it, then close it");
+  // Before the balance is read: from here on no fund sent earlier can change it.
+  if (await fundMayLand(campaignId, conn)) throw AppError.conflict("a fund transaction was sent for this campaign; finish funding it, then close it");
   let balance: string;
   try {
     balance = (await escrow.readOnChain(c.escrowContractId)).balance;
@@ -522,16 +545,16 @@ export async function abandonCampaign(campaignId: string, actor: { pubkey: strin
   if (!isDust(toStroops(balance), toStroops(c.budget))) {
     throw AppError.conflict(`the escrow holds ${fromStroops(toStroops(balance))} USDC, so this campaign cannot be abandoned`);
   }
-  // One statement decides: a fund sent or confirmed since the checks above leaves the row as it is.
-  const sent = conn
-    .select({ id: escrowOps.id })
-    .from(escrowOps)
-    .where(and(eq(escrowOps.campaignId, campaignId), eq(escrowOps.kind, "fund"), inArray(escrowOps.status, ["submitted", "failed", "confirmed"])));
-  const [row] = await conn
-    .update(campaigns)
-    .set({ closedAt: new Date() })
-    .where(and(eq(campaigns.id, campaignId), isNotNull(campaigns.escrowContractId), isNull(campaigns.fundedAt), isNull(campaigns.closedAt), notExists(sent)))
-    .returning();
-  if (!row) throw AppError.conflict("campaign changed; reload and try again");
-  return row;
+  // Under the lock a fund is claimed for sending with: one sent or confirmed since the checks above leaves the row as it is.
+  return withAdvisoryLock(conn, campaignIntakeLock(campaignId), async (tx) => {
+    const [row] = (await fundMayLand(campaignId, tx))
+      ? []
+      : await tx
+          .update(campaigns)
+          .set({ closedAt: new Date() })
+          .where(and(eq(campaigns.id, campaignId), isNotNull(campaigns.escrowContractId), isNull(campaigns.fundedAt), isNull(campaigns.closedAt)))
+          .returning();
+    if (!row) throw AppError.conflict("campaign changed; reload and try again");
+    return row;
+  });
 }

@@ -246,6 +246,9 @@ export async function createSubmission(
     // so either the close sees this submission or this sees the close in flight.
     return await withAdvisoryLock(conn, campaignIntakeLock(c.id), async (tx) => {
       if (await closeInFlight(c.id, tx)) throw AppError.conflict("campaign is closing");
+      // The checks above ask Stellar and X and can outlast the deadline.
+      const now = (await tx.select().from(campaigns).where(eq(campaigns.id, c.id)).limit(1))[0];
+      if (!now || !isOpen(now)) throw AppError.conflict("campaign is not accepting submissions");
       // The binding is held while the row is stored: a disconnect either
       // finished first and this finds no X account, or it waits and then sees
       // this submission in flight.

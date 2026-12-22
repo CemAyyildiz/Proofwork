@@ -98,6 +98,20 @@ function captureLogs(): () => string {
   return () => lines.join("");
 }
 
+describe("createSubmission at the deadline", () => {
+  it("refuses a submission whose checks outlasted the deadline", async () => {
+    const slow: PostAuthorReader = async (postId) => {
+      await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 1) }).where(eq(campaigns.slug, "camp-1"));
+      return x.postAuthor(postId);
+    };
+    await expect(createSubmission(INPUT, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), slow)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "campaign is not accepting submissions",
+    });
+    expect(await conn.select().from(submissions)).toHaveLength(0);
+  });
+});
+
 describe("createSubmission trustline gate", () => {
   it("refuses a wallet without a USDC trustline with CONFLICT and writes nothing", async () => {
     await expect(createSubmission(INPUT, CONTRIBUTOR, conn, reader(false), fundedBy(FRIENDBOT), author)).rejects.toMatchObject({
