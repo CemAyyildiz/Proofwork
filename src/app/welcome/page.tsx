@@ -16,6 +16,8 @@ import { getOwnProfile } from "@/services/profile";
 import { xAccountFor } from "@/services/x-account";
 
 export const dynamic = "force-dynamic";
+/** As the public and workspace layouts: a stalled database answers with an error after 15 s. */
+export const maxDuration = 15;
 export const metadata: Metadata = { title: "Welcome", robots: { index: false } };
 
 type Search = { step?: string | string[]; next?: string | string[]; x?: string | string[] };
