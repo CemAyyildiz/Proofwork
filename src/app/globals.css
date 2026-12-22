@@ -133,6 +133,13 @@
     background-color: var(--color-canvas);
   }
 
+  /* A piece that animates in larger than it ends up (the decision stamp) must not widen the
+     page: mobile Chrome then lays everything out at that width and keeps it. `clip`, not
+     `hidden`, so sticky columns keep working. */
+  main {
+    overflow-x: clip;
+  }
+
   body {
     min-height: 100vh;
     color: var(--color-text);

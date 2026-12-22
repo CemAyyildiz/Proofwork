@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { fetchOrSay } from "@/lib/send-json";
 import { SIGN_WITHIN, throwIfExpired, TxExpiredError } from "@/components/tx-window";
 import { Button } from "@/components/ui/button";
 import { signTransaction } from "@/wallet/kit";
@@ -126,7 +127,7 @@ export function EscrowActions({
 }
 
 export async function call<T = unknown>(campaignId: string, body: unknown): Promise<T> {
-  const res = await fetch(`/api/campaigns/${campaignId}/escrow`, {
+  const res = await fetchOrSay(`/api/campaigns/${campaignId}/escrow`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),

@@ -165,7 +165,7 @@ export interface PayoutRowData {
 }
 
 /** Yellow: everything this bounty has paid, one row per release transaction. `fee` says what one reward arrives as. */
-export function Payouts({ payouts, fee, winners }: { payouts: PayoutRowData[]; fee: { gross: string; net: string }; /** Prizes by place, not a reward per approved post. */ winners: boolean }) {
+export function Payouts({ payouts, fee, winners, closed }: { payouts: PayoutRowData[]; fee: { gross: string; net: string }; /** Prizes by place, not a reward per approved post. */ winners: boolean; closed: boolean }) {
   const reduced = useReducedMotion();
   const track = useRef<HTMLElement>(null);
   const big = useRef<HTMLHeadingElement>(null);
@@ -187,7 +187,11 @@ export function Payouts({ payouts, fee, winners }: { payouts: PayoutRowData[]; f
           {payouts.length === 0 ? "Nobody yet." : `${payouts.length} ${payouts.length === 1 ? "payout" : "payouts"}.`}
         </h2>
         {payouts.length === 0 ? (
-          <p className="mt-6 max-w-md text-lg">{winners ? "Prizes go out once the funder picks the winners." : "The first approved post here gets paid first."} Every payout shows up with its transaction.</p>
+          <p className="mt-6 max-w-md text-lg">
+            {closed
+              ? "This bounty closed without a payout."
+              : `${winners ? "Prizes go out once the funder picks the winners." : "The first approved post here gets paid first."} Every payout shows up with its transaction.`}
+          </p>
         ) : (
           <>
             <p className="mt-6 max-w-lg text-[15px] text-black/70">

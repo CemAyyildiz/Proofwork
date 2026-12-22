@@ -1,6 +1,19 @@
 /** What a form says when its request got no answer at all: no signal, or the connection dropped. */
 export const NOT_REACHED = "The request did not reach Proofwork. Try again.";
 
+/**
+ * `fetch` for calls that may move money. A dropped connection does not say
+ * whether the server got the request, so this does not either; the caller adds
+ * what that means for its step. It replaces the browser's "Load failed".
+ */
+export async function fetchOrSay(path: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(path, init);
+  } catch {
+    throw new Error("Proofwork did not answer. Check your connection.");
+  }
+}
+
 type ErrorBody = { message?: unknown; details?: { issues?: Array<{ path: unknown[]; message: string }> } };
 
 /**

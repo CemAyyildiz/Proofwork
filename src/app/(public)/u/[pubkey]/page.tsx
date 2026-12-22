@@ -5,6 +5,7 @@ import { cache } from "react";
 import { EmptyActivity, FundedGrid, PayoutLedger, ProfileSection, ReceiptGrid } from "@/components/profile/activity";
 import { IdentityCard } from "@/components/profile/identity-card";
 import { ShareButton } from "@/components/profile/share-button";
+import { shareMeta } from "@/lib/share-meta";
 import { publicEnv } from "@/config/public-env";
 import { profilePath, settingsPath } from "@/domain/profile";
 import { currentUser } from "@/lib/current-user";
@@ -38,8 +39,7 @@ export async function generateMetadata({ params }: Params): Promise<Metadata> {
   return {
     title: name,
     description,
-    openGraph: { title: `${name} on Proofwork`, description, type: "profile" },
-    twitter: { card: "summary_large_image", title: `${name} on Proofwork`, description },
+    ...shareMeta(`${name} on Proofwork`, description, "profile"),
   };
 }
 

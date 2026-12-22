@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { dotDecimal } from "@/components/campaign-form";
-import { NOT_REACHED, sendJson } from "@/lib/send-json";
+import { fetchOrSay, NOT_REACHED, sendJson } from "@/lib/send-json";
 
 const answer = (body: string, status = 200) => vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status })));
 
@@ -28,6 +28,13 @@ describe("sendJson", () => {
     await expect(sendJson("/api/x", {})).rejects.toThrow("campaign is closed");
     answer('{"message":"invalid","details":{"issues":[{"path":["prizes",1],"message":"must be positive"}]}}', 400);
     await expect(sendJson("/api/x", {}, { labels: { prizes: "Prizes" } })).rejects.toThrow("Prizes: must be positive");
+  });
+});
+
+describe("fetchOrSay", () => {
+  it("replaces the browser's words and does not claim that nothing was sent", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("Load failed"))));
+    await expect(fetchOrSay("/api/x", {})).rejects.toThrow(/^Proofwork did not answer\. Check your connection\.$/);
   });
 });
 

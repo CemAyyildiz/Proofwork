@@ -7,6 +7,7 @@ import type { BountyCardData } from "@/components/site/bounty-card";
 import { BountyGrid, RollingTotal } from "@/components/site/directory";
 import { axes, FONT } from "@/components/site/type";
 import { cx } from "@/components/ui/cx";
+import { shareMeta } from "@/lib/share-meta";
 import { publicEnv } from "@/config/public-env";
 import { prizeSum } from "@/domain/prizes";
 import { xOutcomeSchema } from "@/domain/x-connect";
@@ -19,8 +20,7 @@ const description = `Escrow-funded bounties on ${publicEnv.networkName}. Do the 
 export const metadata: Metadata = {
   title: "Open bounties",
   description,
-  openGraph: { title: "Open bounties", description, type: "website" },
-  twitter: { card: "summary_large_image", title: "Open bounties", description },
+  ...shareMeta("Open bounties", description),
 };
 
 const STAGE_LABEL: Record<Stage, string> = {
@@ -83,6 +83,8 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
                         w
                       )}
                     </span>
+                    {/* The gap is a margin; this space is what a screen reader or a search engine reads between words. */}
+                    {" "}
                   </span>
                 ))}
               </h1>

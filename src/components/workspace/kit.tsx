@@ -21,6 +21,9 @@ export const isZero = (value: string): boolean => Number(value.replace(/,/g, "")
  */
 export const figureAxes = (value: string, wdth = 62, wght = 900): string => (isZero(value) ? ax(118, 500) : ax(wdth, wght));
 
+/** The size of a figure in a narrow column: an amount with all its decimals ("12.4999998") steps down so it stays inside. */
+export const figureSize = (value: string): string => (value.length > 7 ? "text-[clamp(1.45rem,2.4vw,2.25rem)]" : "text-[clamp(2.25rem,4vw,3.25rem)]");
+
 /** Mono uppercase label, the small print above every block. A colour in `className` replaces the default grey. */
 export function Label({ as: Tag = "p", className, children, id }: { as?: "p" | "span" | "h2" | "h3" | "dt" | "div"; className?: string | undefined; children: ReactNode; id?: string }) {
   const coloured = /(^|\s)text-(white|black|accent|text|fail|pass|paper)/.test(className ?? "");
@@ -69,6 +72,8 @@ export function RiseWords({ text, delay = 60 }: { text: string; delay?: number }
           <span className="inline-block animate-rise" style={{ animationDelay: `${delay + i * 45}ms` }}>
             {w}
           </span>
+          {/* The gap is a margin; this space is what a screen reader or a search engine reads between words. */}
+          {" "}
         </span>
       ))}
     </>

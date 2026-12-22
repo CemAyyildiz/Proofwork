@@ -152,6 +152,7 @@ export default async function ContributorCampaignPage({
 
       <Payouts
         winners={c.prizes !== null}
+        closed={stage === "closed"}
         fee={{ gross: amount(sample), net: amount(netOfFee(sample)) }}
         payouts={payouts.map((p) => ({
           shortId: p.shortId,
@@ -270,6 +271,8 @@ function Hero({
               <span className="inline-block animate-rise" style={{ animationDelay: `${80 + i * 55}ms` }}>
                 {w}
               </span>
+              {/* The gap is a margin; this space is what a screen reader or a search engine reads between words. */}
+              {" "}
             </span>
           ))}
         </h1>

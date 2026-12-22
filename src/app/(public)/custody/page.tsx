@@ -41,6 +41,8 @@ export default function CustodyPage() {
                 <span className={cx("inline-block animate-rise", i === 2 && "text-accent")} style={{ animationDelay: `${80 + i * 80}ms` }}>
                   {w}
                 </span>
+                {/* The gap is a margin; this space is what a screen reader or a search engine reads between words. */}
+                {" "}
               </span>
             ))}
           </h1>

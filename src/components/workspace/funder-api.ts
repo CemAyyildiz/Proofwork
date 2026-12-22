@@ -1,4 +1,5 @@
 import { throwIfExpired } from "@/components/tx-window";
+import { fetchOrSay } from "@/lib/send-json";
 
 /** A refused payouts call: the server's message, and the submission ids an approve finished on chain before it stopped. */
 export class PayoutsError extends Error {
@@ -19,7 +20,7 @@ function finishedOf(json: { details?: unknown }): string[] {
 
 /** POST to the campaign's payouts route; a non-2xx answer throws the server's message as a PayoutsError. */
 export async function payoutsCall<T = unknown>(campaignId: string, body: unknown): Promise<T> {
-  const res = await fetch(`/api/campaigns/${encodeURIComponent(campaignId)}/payouts`, {
+  const res = await fetchOrSay(`/api/campaigns/${encodeURIComponent(campaignId)}/payouts`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
