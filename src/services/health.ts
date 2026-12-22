@@ -68,8 +68,13 @@ export interface HealthProbes extends CoreProbes {
   lastSweep: (() => Promise<Date | null>) | null;
 }
 
-/** The sweep runs every 15 minutes; GitHub's schedule often runs late, so six missed runs is down. */
-export const SWEEP_MAX_AGE_MS = 90 * 60_000;
+/**
+ * The sweep is asked for every 15 minutes, but GitHub drops most scheduled runs: from
+ * 10 to 22 December 2026 they came 3 to 21 hours apart, in the last week mostly under 8.
+ * A 90-minute limit kept the uptime check red with nothing else wrong. A gap over eight
+ * hours still counts as down; an external scheduler would let this come back down.
+ */
+export const SWEEP_MAX_AGE_MS = 8 * 60 * 60_000;
 const DEFAULT_TIMEOUT_MS = 5_000;
 
 class ProbeTimeout extends Error {
