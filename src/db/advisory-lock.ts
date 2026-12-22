@@ -45,12 +45,32 @@ function isLockTimeout(e: unknown): boolean {
   return false;
 }
 
+/** How often a lock held across network calls speaks on its connection; well under DB_SILENCE_MS. */
+export const LOCK_HEARTBEAT_MS = 10_000;
+
+/** Waits for `work` while a small query every LOCK_HEARTBEAT_MS keeps the transaction's connection from being cut as silent. */
+async function whileAwake<T>(tx: Db, work: Promise<T>): Promise<T> {
+  let beat: Promise<unknown> = Promise.resolve();
+  const timer = setInterval(() => {
+    // A failed beat means the connection is gone; the commit reports that.
+    beat = beat.then(() => tx.execute(sql`select 1`)).catch(() => undefined);
+  }, LOCK_HEARTBEAT_MS);
+  try {
+    return await work;
+  } finally {
+    clearInterval(timer);
+    await beat;
+  }
+}
+
 export interface LockOptions {
   /**
    * `fn` did its lasting work outside the transaction (a chain write, writes
-   * through the pool): if the transaction then fails to commit, that work
-   * still happened, so its result is returned and the failure logged. Leave
-   * false when `fn` writes through `tx`: those writes are undone with it.
+   * through the pool): if the transaction then fails, even while `fn` runs,
+   * that work still happens, so its own outcome is waited for and returned and
+   * the failure logged. The lock's connection is also kept from falling silent
+   * meanwhile (DB_SILENCE_MS). Leave false when `fn` writes through `tx`:
+   * those writes are undone with it.
    */
   keepResultIfCommitFails?: boolean;
 }
@@ -72,24 +92,24 @@ export interface LockOptions {
  */
 export async function withAdvisoryLock<T>(conn: Db, name: string, fn: (tx: Db) => Promise<T>, opts: LockOptions = {}): Promise<T> {
   return queued(name, async () => {
-    let finished = false;
-    let result: T | undefined;
+    let work: Promise<T> | undefined;
     try {
       return await conn.transaction(async (tx) => {
         await tx.execute(sql.raw(`set local lock_timeout = '${ADVISORY_LOCK_TIMEOUT}'`));
         await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${name}))`);
-        result = await fn(tx);
-        finished = true;
-        return result;
+        work = fn(tx);
+        return opts.keepResultIfCommitFails ? await whileAwake(tx, work) : await work;
       });
     } catch (e) {
       if (isLockTimeout(e)) {
         log.warn("advisory lock busy", { lock: name });
         throw new AppError("UNAVAILABLE", "busy, try again in a minute", undefined, { cause: e });
       }
-      if (finished && opts.keepResultIfCommitFails) {
-        log.error("advisory lock transaction failed after its work finished; keeping the result", { lock: name, err: e instanceof Error ? e.message : String(e) });
-        return result as T;
+      if (work && opts.keepResultIfCommitFails) {
+        // Rejects with the work's own error when that is what ended the transaction.
+        const result = await work;
+        log.error("advisory lock transaction failed but its work finished; keeping the result", { lock: name, err: e instanceof Error ? e.message : String(e) });
+        return result;
       }
       throw e;
     }

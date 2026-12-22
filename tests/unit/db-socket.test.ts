@@ -7,13 +7,17 @@ import { DB_SILENCE_MS, dbSocket } from "@/db/socket";
  * A Postgres server that signs the client in and then never answers a query: what
  * the app saw on 2026-12-22 when the pooler in front of the database stalled.
  */
-async function stallingServer(): Promise<{ port: number; close: () => Promise<void> }> {
+async function stallingServer(stalled: () => boolean = () => true): Promise<{ port: number; close: () => Promise<void> }> {
   const sockets = new Set<net.Socket>();
   const server = net.createServer((s) => {
     sockets.add(s);
     let started = false;
     s.on("data", () => {
-      if (started) return; // every later message, the query included, goes unanswered
+      if (started) {
+        // While stalled, every later message, the query included, goes unanswered.
+        if (!stalled()) s.write(Buffer.concat([Buffer.from([0x43, 0, 0, 0, 13]), Buffer.from("SELECT 0\0"), Buffer.from([0x5a, 0, 0, 0, 5, 0x49])]));
+        return;
+      }
       started = true;
       const authOk = Buffer.from([0x52, 0, 0, 0, 8, 0, 0, 0, 0]); // 'R' AuthenticationOk
       const ready = Buffer.from([0x5a, 0, 0, 0, 5, 0x49]); // 'Z' ReadyForQuery, idle
@@ -84,6 +88,25 @@ describe("the database socket", () => {
     expect(await outcome(sql`select 1`, 3000)).toMatch(/^failed: /);
     // With one connection and no limit, this second query would queue behind the first forever.
     expect(await outcome(sql`select 2`, 3000)).toMatch(/^failed: /);
+  });
+
+  it("keeps its limit when every listener is removed, as postgres-js does before TLS", async () => {
+    const srv = await stallingServer();
+    cleanup.push(srv.close);
+    const socket = dbSocket({ host: ["127.0.0.1"], port: [srv.port] }, 200);
+    socket.removeAllListeners();
+    const closed = new Promise((r) => socket.once("close", () => r("closed")));
+    expect(await Promise.race([closed, new Promise((r) => setTimeout(() => r("still open"), 2000))])).toBe("closed");
+  });
+
+  it("answers a query sent the moment the cut one fails", async () => {
+    let stalled = true;
+    const real = await stallingServer(() => stalled);
+    cleanup.push(real.close);
+    const sql = client(real.port, 300);
+    expect(await outcome(sql.unsafe("select 1"), 3000)).toMatch(/^failed: /);
+    stalled = false;
+    expect(await outcome(sql.unsafe("select 2"), 3000)).toBe("answered");
   });
 
   it("without it, the same stall leaves the query waiting", async () => {
