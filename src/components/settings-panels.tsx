@@ -16,7 +16,7 @@ type Check = { status: "checking" } | { status: "unreachable" } | { status: "rea
 
 const TRUSTLINE_TEXT: Record<AccountState["kind"], string> = {
   "no-account": `Not activated: the account does not exist on ${publicEnv.networkName} yet, so it cannot hold USDC.`,
-  "no-trustline": "No USDC trustline. Add it from a campaign page before you submit, or payouts cannot reach this wallet.",
+  "no-trustline": "No USDC trustline, so payouts cannot reach this wallet. Add it from the page of a campaign you are entering or waiting on.",
   ready: "USDC trustline open. Payouts can reach this wallet.",
 };
 

@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { prizeStep, stageOf, timelineView, xExploreNotice, xNotice, type XNotice } from "@/components/contributor-state";
+import { payoutAhead, prizeStep, stageOf, timelineView, xExploreNotice, xNotice, type XNotice } from "@/components/contributor-state";
 import { sealFor } from "@/components/hash-check";
 import type { Decision, Payout, Submission } from "@/db/schema";
 import type { MySubmission } from "@/services/submission";
@@ -189,6 +189,27 @@ describe("prizeStep (winner campaign)", () => {
   it("a fail is never not selected, and a post in review only might be", () => {
     expect(step(mine("rejected", [decision("d1", "FAIL", "tx")]), closed)).toEqual({ kind: "needs-pass" });
     expect(step(mine("pending", []), open)).toEqual({ kind: "if-passes" });
+  });
+});
+
+describe("payoutAhead", () => {
+  const open = { prizes: null, closedAt: null, deadlineAt: new Date(Date.now() + 60_000), placesLeft: 0 };
+  const ended = { ...open, prizes: ["5"], deadlineAt: new Date(Date.now() - 60_000) };
+  const ahead = (m: MySubmission, c: Parameters<typeof payoutAhead>[1]) => payoutAhead(m, c);
+  const pass = mine("decided", [decision("d1", "PASS", "tx")]);
+
+  it("is true while a pass can still be paid, or a payout is on its way", () => {
+    expect(ahead(pass, open)).toBe(true);
+    expect(ahead(pass, { ...ended, placesLeft: 1 })).toBe(true);
+    expect(ahead(mine("decided", [decision("d1", "PASS", "tx")], payout("approved", null)), ended)).toBe(true);
+  });
+
+  it("is false once paid, without a pass, or when nothing more can be paid", () => {
+    expect(ahead(mine("paid", [decision("d1", "PASS", "tx")], payout("released", "rtx")), open)).toBe(false);
+    expect(ahead(mine("pending", []), open)).toBe(false);
+    expect(ahead(mine("rejected", [decision("d1", "FAIL", "tx")]), open)).toBe(false);
+    expect(ahead(pass, { ...open, closedAt: new Date() })).toBe(false);
+    expect(ahead(pass, ended)).toBe(false);
   });
 });
 

@@ -32,6 +32,20 @@ const horizon = { horizonUrl: publicEnv.horizonUrl, usdcIssuer: publicEnv.usdcIs
  * submit.
  */
 export function WalletOnboarding({ campaignSlug, address, x }: { campaignSlug: string; address: string; x: XGate }) {
+  return <WalletSetup campaignSlug={campaignSlug} address={address} x={x} />;
+}
+
+/**
+ * The same set-up for a wallet that is owed money and can no longer take it,
+ * because its USDC trustline was removed after the post was submitted. Shows
+ * nothing while the wallet is fine or could not be read.
+ */
+export function PayoutWallet({ address }: { address: string }) {
+  return <WalletSetup campaignSlug={null} address={address} x={{ connected: true, available: true }} />;
+}
+
+/** `campaignSlug` null: a payout is ahead, so there is no form and only a wallet that needs something shows. */
+function WalletSetup({ campaignSlug, address, x }: { campaignSlug: string | null; address: string; x: XGate }) {
   const [check, setCheck] = useState<WalletCheck>({ status: "checking" });
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
@@ -165,7 +179,7 @@ export function WalletOnboarding({ campaignSlug, address, x }: { campaignSlug: s
             Activate testnet account
             <Sub>Friendbot sends free testnet XLM so the account exists.</Sub>
             {view.activate === "current" ? (
-              <Button size="sm" className="mt-2.5" busy={busy === "fund"} busyLabel="Activating on testnet…" disabled={busy !== null} onClick={() => void activate()}>
+              <Button size="sm" className="mt-2.5 max-sm:px-3 max-sm:text-[12.5px]" busy={busy === "fund"} busyLabel="Activating on testnet…" disabled={busy !== null} onClick={() => void activate()}>
                 Activate testnet account
               </Button>
             ) : null}
@@ -225,6 +239,8 @@ export function WalletOnboarding({ campaignSlug, address, x }: { campaignSlug: s
     </p>
   );
 
+  if (campaignSlug === null && (view.step === "checking" || view.step === "unreachable" || (view.step === "ready" && !trustTx))) return null;
+
   return (
     <>
       {view.step === "ready" ? (
@@ -270,12 +286,16 @@ export function WalletOnboarding({ campaignSlug, address, x }: { campaignSlug: s
       ) : (
         <StepRow state="current" title="Get this wallet ready for USDC">
           {live}
-          <StepNote>This wallet can&apos;t receive USDC yet. Set it up here in two steps, then submit.</StepNote>
+          <StepNote>
+            {campaignSlug === null
+              ? "This wallet can't receive USDC now, so a payout can't reach it. Fix it here, so the funder can pay you."
+              : "This wallet can't receive USDC yet. Set it up here in two steps, then submit."}
+          </StepNote>
           {setup}
           {notes}
         </StepRow>
       )}
-      <SubmitForm campaignSlug={campaignSlug} payTo={address} locked={!view.canSubmit} />
+      {campaignSlug === null ? null : <SubmitForm campaignSlug={campaignSlug} payTo={address} locked={!view.canSubmit} />}
     </>
   );
 }

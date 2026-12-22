@@ -83,6 +83,23 @@ export function prizeStep(
 /** The browser's latest read of the connected wallet on Horizon testnet. */
 export type WalletCheck = { status: "checking" } | { status: "unreachable" } | { status: "read"; account: AccountState };
 
+/**
+ * Money can still reach this submission's wallet: a payout is on its way, or a
+ * recorded pass that the campaign can still pay. Then the wallet has to be able
+ * to receive USDC, whatever it could do when the post was submitted.
+ */
+export function payoutAhead(
+  mine: MySubmission,
+  c: Pick<PublicCampaign, "prizes" | "closedAt" | "deadlineAt"> & { placesLeft: number },
+  now = Date.now(),
+): boolean {
+  const view = timelineView(mine, c.closedAt === null);
+  if (view.paid) return false;
+  if (mine.payout) return true;
+  if (view.reReviewPending || view.recorded.at(-1)?.outcome !== "PASS" || c.closedAt) return false;
+  return c.prizes === null || prizeStep(mine, view, c, now).kind !== "not-selected";
+}
+
 export type OnboardingStep = "checking" | "unreachable" | "no-account" | "no-trustline" | "ready";
 export type OnboardingNode = "done" | "current" | "pending";
 

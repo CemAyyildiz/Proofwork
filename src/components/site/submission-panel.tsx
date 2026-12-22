@@ -1,14 +1,14 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { AppealButton } from "@/components/appeal-button";
-import { prizeStep, timelineView, type PrizeStep, type Stage, type XNotice } from "@/components/contributor-state";
+import { payoutAhead, prizeStep, timelineView, type PrizeStep, type Stage, type XNotice } from "@/components/contributor-state";
 import { netOfFee } from "@/components/site/amount";
 import { Stamp } from "@/components/site/stamp";
 import { StepList, StepNote, StepRow } from "@/components/site/steps";
 import { axes, FONT } from "@/components/site/type";
 import { HashChip } from "@/components/ui/hash-chip";
 import { WalletButton } from "@/components/wallet-button";
-import { WalletOnboarding } from "@/components/wallet-onboarding";
+import { PayoutWallet, WalletOnboarding } from "@/components/wallet-onboarding";
 import { XConnectStep } from "@/components/x-connect";
 import { publicEnv } from "@/config/public-env";
 import type { Decision } from "@/db/schema";
@@ -293,6 +293,8 @@ export function Timeline({
           <StepNote>Waiting for review. Every post is read by a person.</StepNote>
         </StepRow>
       ) : null}
+
+      {payoutAhead(mine, { ...c, placesLeft: placesLeft ?? c.prizes?.length ?? 0 }) ? <PayoutWallet address={s.contributorPubkey} /> : null}
 
       {c.prizes !== null ? (
         <PrizeRow step={prizeStep(mine, view, { ...c, placesLeft: placesLeft ?? c.prizes.length })} />
