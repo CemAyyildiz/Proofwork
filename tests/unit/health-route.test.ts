@@ -154,7 +154,7 @@ describe("GET /api/health", () => {
     ["Horizon answers 503", async () => void (world.horizonStatus = 503), "horizon"],
     ["Trustless Work refuses the key", async () => void (world.twStatus = 401), "trustless-work"],
     ["a server account is under 10 XLM", async () => void (world.xlmBalance = "10.5000000"), "balance:platform-admin"],
-    ["the sweep finished two hours ago", async () => void (await conn.update(jobRuns).set({ finishedAt: new Date(Date.now() - 2 * 3_600_000) })), "post-sweep"],
+    ["the sweep finished nine hours ago", async () => void (await conn.update(jobRuns).set({ finishedAt: new Date(Date.now() - 9 * 3_600_000) })), "post-sweep"],
     ["the sweep never finished", async () => asOwner(conn, async () => void (await conn.delete(jobRuns))), "post-sweep"],
   ];
 

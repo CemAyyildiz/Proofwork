@@ -92,11 +92,13 @@ describe("checkHealth", () => {
     expect(await find(healthy({ trustlessWork: async () => "rate-limited" }), "trustless-work")).toEqual({ name: "trustless-work", status: "ok", detail: "rate limited" });
   });
 
-  it("is down when the last sweep is 90 minutes old or more, ok just under", async () => {
+  it("is down when the last sweep is 8 hours old or more, ok just under", async () => {
     const at = (ms: number) => healthy({ lastSweep: async () => new Date(NOW.getTime() - ms) });
-    expect(SWEEP_MAX_AGE_MS).toBe(90 * 60_000);
+    expect(SWEEP_MAX_AGE_MS).toBe(8 * 60 * 60_000);
     expect((await statusOf(at(SWEEP_MAX_AGE_MS)))["post-sweep"]).toBe("down");
-    expect((await statusOf(at(3 * 3_600_000)))["post-sweep"]).toBe("down");
+    expect((await statusOf(at(9 * 3_600_000)))["post-sweep"]).toBe("down");
+    // The gaps GitHub's schedule leaves between runs are not an outage.
+    expect((await statusOf(at(3 * 3_600_000)))["post-sweep"]).toBe("ok");
     expect((await statusOf(at(SWEEP_MAX_AGE_MS - 1)))["post-sweep"]).toBe("ok");
   });
 
