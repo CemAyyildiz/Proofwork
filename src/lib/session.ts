@@ -79,7 +79,8 @@ export async function setSessionCookie(pk: string): Promise<void> {
 
 export async function clearSessionCookie(): Promise<void> {
   const jar = await cookies();
-  jar.delete(COOKIE);
+  // Not `jar.delete`: it sends no Secure, and a browser ignores a `__Host-` cookie without it, so the token would stay.
+  jar.set(COOKIE, "", { httpOnly: true, secure: env.NODE_ENV === "production", sameSite: "lax", path: "/", maxAge: 0 });
 }
 
 export async function readSession(): Promise<Session | null> {

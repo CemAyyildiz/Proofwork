@@ -17,15 +17,18 @@ const ready = (inTransaction: boolean) => msg("Z", Buffer.from(inTransaction ? "
  * the overlap a transaction-mode pooler cannot carry.
  */
 async function server() {
-  const seen = { overlaps: 0 };
+  const seen = { overlaps: 0, texts: [] as string[][] };
   const sockets = new Set<net.Socket>();
   const srv = net.createServer((s) => {
     sockets.add(s);
+    const texts: string[] = [];
+    seen.texts.push(texts);
     let buf = Buffer.alloc(0);
     let started = false;
     let open = 0;
     let inTransaction = false;
     const track = (text: string) => {
+      texts.push(text.replace(/[^ -~]/g, " ").trim());
       if (text.includes("begin")) inTransaction = true;
       if (text.includes("commit") || text.includes("rollback")) inTransaction = false;
     };
@@ -76,6 +79,11 @@ async function server() {
   return {
     seen,
     port: (srv.address() as net.AddressInfo).port,
+    /** Drops every connection, as a pooler or a network does. */
+    drop: () => {
+      for (const s of sockets) s.destroy();
+      sockets.clear();
+    },
     close: () => {
       for (const s of sockets) s.destroy();
       return new Promise<void>((r) => srv.close(() => r()));
@@ -116,5 +124,52 @@ describe("queries on one database connection", () => {
 
   it("overlap with postgres-js's default", async () => {
     expect((await burst((sql) => sql)).overlaps).toBeGreaterThan(0);
+  });
+});
+
+describe("a connection lost inside a transaction (patches/postgres)", () => {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const open = (port: number) => {
+    const sql = oneQueryPerConnection(postgres({ host: "127.0.0.1", port, username: "u", database: "d", fetch_types: false, prepare: false, max: 1 }));
+    cleanup.push(() => sql.end({ timeout: 0 }));
+    return sql;
+  };
+
+  it("fails the transaction and leaves the pool usable, with nothing thrown outside a promise", async () => {
+    const srv = await server();
+    cleanup.push(srv.close);
+    const sql = open(srv.port);
+    const tx = sql.begin(async (t) => {
+      await t.unsafe("select 1");
+      srv.drop();
+      await wait(30);
+    });
+    await expect(tx).rejects.toMatchObject({ code: "CONNECTION_CLOSED" });
+    // The callback ends now; before the patch its commit was written to a null socket, which threw and broke the pool's slot.
+    await wait(60);
+    await expect(sql.unsafe("select 2")).resolves.toEqual([]);
+  });
+
+  it("never sends its late statements or commit on the connection the next transaction got", async () => {
+    const srv = await server();
+    cleanup.push(srv.close);
+    const sql = open(srv.port);
+    let late: unknown;
+    const lost = sql.begin(async (t) => {
+      await t.unsafe("select 1");
+      srv.drop();
+      await wait(100);
+      await t.unsafe("insert late").catch((e: unknown) => (late = e));
+    });
+    lost.catch(() => undefined);
+    await wait(20);
+    await sql.begin(async (t) => {
+      await t.unsafe("insert mine");
+      await wait(200);
+      await t.unsafe("insert mine too");
+    });
+    await expect(lost).rejects.toMatchObject({ code: "CONNECTION_CLOSED" });
+    expect(late).toMatchObject({ code: "CONNECTION_CLOSED" });
+    expect(srv.seen.texts[1]).toEqual(["begin", "insert mine", "insert mine too", "commit"]);
   });
 });

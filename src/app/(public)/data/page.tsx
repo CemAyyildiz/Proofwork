@@ -63,9 +63,9 @@ const ROWS: Row[] = [
     erase: "Not erasable: the payment is on Stellar.",
   },
   {
-    what: "Campaigns you funded and decisions you made as a reviewer",
+    what: "Campaigns you funded and decisions you made as a reviewer, with how long each review took",
     why: "To run the campaign's escrow and payouts, and to let anyone check each decision.",
-    who: "Anyone: a campaign is public on its page and its escrow, with your wallet, on Stellar, and a listed one you funded also on your public page; a decision is public on its /verify page with your wallet.",
+    who: "Anyone: a campaign is public on its page and its escrow, with your wallet, on Stellar, and a listed one you funded also on your public page; a decision is public on its /verify page with your wallet. Review times: you and the operator.",
     erase: "Not erasable: escrows, payouts and decision hashes depend on them.",
   },
   {

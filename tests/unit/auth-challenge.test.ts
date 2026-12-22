@@ -22,7 +22,9 @@ vi.mock("next/headers", () => ({
   cookies: async () => ({
     get: (name: string) => (world.jar.has(name) ? { name, value: world.jar.get(name) } : undefined),
     set: (name: string, value: string, options?: unknown) => {
-      world.jar.set(name, value);
+      // A browser drops a cookie set with no lifetime.
+      if ((options as { maxAge?: number } | undefined)?.maxAge === 0) world.jar.delete(name);
+      else world.jar.set(name, value);
       world.cookieOptions.set(name, options);
     },
     delete: (name: string) => {
@@ -49,6 +51,7 @@ beforeAll(() => {
 });
 
 const { consumeChallenge, issueChallenge, recordSignIn } = await import("@/services/auth");
+const { sessionRevoked } = await import("@/services/sessions");
 const { decodeSession, encodeSession } = await import("@/lib/session");
 const challengeRoute = await import("@/app/api/auth/challenge/route");
 const verifyRoute = await import("@/app/api/auth/verify/route");
@@ -298,6 +301,66 @@ describe("session cookie", () => {
     } finally {
       vi.doUnmock("@/lib/ratelimit");
       vi.stubEnv("NODE_ENV", "test");
+      vi.resetModules();
+    }
+  });
+});
+
+describe("a verify request that is not a real challenge answer", () => {
+  it("is a 400 when the nonce holds a NUL byte, which Postgres cannot store", async () => {
+    const body = { pubkey: Keypair.random().publicKey(), nonce: `${"a".repeat(20)}\u0000`, signature: "A".repeat(88) };
+    const res = await verifyRoute.POST(post(`https://${HOST}/api/auth/verify`, body, { "x-forwarded-for": "203.0.113.30" }));
+    expect(res.status).toBe(400);
+  });
+});
+
+describe("signing out", () => {
+  const logout = (route: { POST: typeof logoutRoute.POST }, ip: string) => route.POST(post(`https://${HOST}/api/auth/logout`, {}, { "x-forwarded-for": ip }));
+
+  it("clears the cookie with the attributes a __Host- cookie needs to be replaced", async () => {
+    world.jar.set(COOKIE, encodeSession(Keypair.random().publicKey()));
+    expect((await logout(logoutRoute, "203.0.113.31")).status).toBe(200);
+    expect(world.cookieOptions.get(COOKIE)).toEqual({ httpOnly: true, secure: false, sameSite: "lax", path: "/", maxAge: 0 });
+    expect(world.jar.has(COOKIE)).toBe(false);
+  });
+
+  it("with an already signed-out token does not end the sessions opened since", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const kp = Keypair.random();
+    vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+    const old = encodeSession(kp.publicKey());
+    world.jar.set(COOKIE, old);
+    vi.setSystemTime(new Date("2026-12-10T12:00:01.000Z"));
+    expect((await logout(logoutRoute, "203.0.113.32")).status).toBe(200);
+    vi.setSystemTime(new Date("2026-12-10T12:00:02.000Z"));
+    const fresh = encodeSession(kp.publicKey());
+    vi.setSystemTime(new Date("2026-12-10T12:00:03.000Z"));
+    world.jar.set(COOKIE, old);
+    expect((await logout(logoutRoute, "203.0.113.32")).status).toBe(200);
+    expect(world.jar.has(COOKIE)).toBe(false);
+    const s = decodeSession(fresh);
+    expect(s).not.toBeNull();
+    expect(await sessionRevoked(kp.publicKey(), new Date(s!.iatMs!), conn)).toBe(false);
+  });
+
+  it.each([
+    ["UNAVAILABLE", 200, true],
+    ["RATE_LIMITED", 429, false],
+  ] as const)("when the limiter answers %s: status %i, cookie cleared", async (code, status, revoked) => {
+    vi.resetModules();
+    vi.doMock("@/lib/ratelimit", async () => {
+      const { AppError } = await import("@/lib/errors");
+      return { limiters: {}, enforce: async () => { throw new AppError(code, "no"); } };
+    });
+    try {
+      const kp = Keypair.random();
+      const issued = Date.now() - 1000;
+      world.jar.set(COOKIE, encodeSession(kp.publicKey(), issued));
+      expect((await logout(await import("@/app/api/auth/logout/route"), "203.0.113.33")).status).toBe(status);
+      expect(world.jar.has(COOKIE)).toBe(false);
+      expect(await sessionRevoked(kp.publicKey(), new Date(issued), conn)).toBe(revoked);
+    } finally {
+      vi.doUnmock("@/lib/ratelimit");
       vi.resetModules();
     }
   });

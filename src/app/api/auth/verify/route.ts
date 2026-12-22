@@ -9,7 +9,8 @@ export const runtime = "nodejs";
 
 const schema = z.object({
   pubkey: pubkeySchema,
-  nonce: z.string().min(16).max(64),
+  // As `issueChallenge` writes it: base64url. Anything else, a NUL byte above all, is a bad request, not a database error.
+  nonce: z.string().min(16).max(64).regex(/^[A-Za-z0-9_-]+$/),
   signature: z.string().min(64).max(128),
 });
 

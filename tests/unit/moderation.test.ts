@@ -194,6 +194,7 @@ describe("blockWallet / unblockWallet", () => {
   });
 
   it("block self: refused with CONFLICT, nothing written", async () => {
+    for (const reason of ["spam\u0000 posts", "spam \u202e posts"]) await expect(blockWallet({ pubkey: WALLET, reason }, ops(), conn)).rejects.toMatchObject({ code: "VALIDATION" });
     await expect(blockWallet({ pubkey: OPS, reason: REASON }, ops(), conn)).rejects.toMatchObject({ code: "CONFLICT", message: "you cannot block your own wallet" });
     expect(await account(OPS)).toBeUndefined();
     expect(await blockLog()).toEqual([]);

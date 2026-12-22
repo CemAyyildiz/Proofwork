@@ -1,0 +1,120 @@
+diff --git a/cjs/src/connection.js b/cjs/src/connection.js
+index 07f6716702ac888215c86ad6e0071aaf55ae519c..ca2575a9e02bbae4dc05fcf2dd92d533b3dbe77d 100644
+--- a/cjs/src/connection.js
++++ b/cjs/src/connection.js
+@@ -450,7 +450,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     if (initial)
+       return reconnect()
+ 
+-    !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
++    // Proofwork patch: also after an error, for a query sent between the socket's 'error' and 'close' events.
++    ;(query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
+     closedTime = performance.now()
+     hadError && options.shared.retries++
+     delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
+diff --git a/cjs/src/index.js b/cjs/src/index.js
+index f09c61c7e998f411560b95c9a8e1ed6a97972c11..e4b5c87f48dcdc2beb512b55e9c4214eaac9de76 100644
+--- a/cjs/src/index.js
++++ b/cjs/src/index.js
+@@ -237,12 +237,18 @@ function Postgres(a, b) {
+     let savepoints = 0
+       , connection
+       , prepare = null
++      , dead = null
++      , drop
++
++    // Proofwork patch: once the connection is gone, nothing of this transaction may be sent on it again.
++    const dropped = new Promise((_, reject) => drop = reject)
++    dropped.catch(() => {})
+ 
+     try {
+       await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
+       return await Promise.race([
+         scope(connection, fn),
+-        new Promise((_, reject) => connection.onclose = reject)
++        dropped
+       ])
+     } catch (error) {
+       throw error
+@@ -290,6 +296,8 @@ function Postgres(a, b) {
+ 
+       function handler(q) {
+         q.catch(e => uncaughtError || (uncaughtError = e))
++        if (dead)
++          return q.reject(dead)
+         c.queue === full
+           ? queries.push(q)
+           : c.execute(q) || move(c, full)
+@@ -298,6 +306,12 @@ function Postgres(a, b) {
+ 
+     function onexecute(c) {
+       connection = c
++      c.onclose = e => {
++        dead = e
++        while (queries.length)
++          queries.shift().reject(e)
++        drop(e)
++      }
+       move(c, reserved)
+       c.reserved = () => queries.length
+         ? c.execute(queries.shift())
+diff --git a/src/connection.js b/src/connection.js
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..dbf0211db7a5f25a7aae61cbafb918a06179454c 100644
+--- a/src/connection.js
++++ b/src/connection.js
+@@ -450,7 +450,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     if (initial)
+       return reconnect()
+ 
+-    !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
++    // Proofwork patch: also after an error, for a query sent between the socket's 'error' and 'close' events.
++    ;(query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
+     closedTime = performance.now()
+     hadError && options.shared.retries++
+     delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
+diff --git a/src/index.js b/src/index.js
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..442f69a1203ebd89cb1dfc0230d6d892ac40b56a 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -237,12 +237,18 @@ function Postgres(a, b) {
+     let savepoints = 0
+       , connection
+       , prepare = null
++      , dead = null
++      , drop
++
++    // Proofwork patch: once the connection is gone, nothing of this transaction may be sent on it again.
++    const dropped = new Promise((_, reject) => drop = reject)
++    dropped.catch(() => {})
+ 
+     try {
+       await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
+       return await Promise.race([
+         scope(connection, fn),
+-        new Promise((_, reject) => connection.onclose = reject)
++        dropped
+       ])
+     } catch (error) {
+       throw error
+@@ -290,6 +296,8 @@ function Postgres(a, b) {
+ 
+       function handler(q) {
+         q.catch(e => uncaughtError || (uncaughtError = e))
++        if (dead)
++          return q.reject(dead)
+         c.queue === full
+           ? queries.push(q)
+           : c.execute(q) || move(c, full)
+@@ -298,6 +306,12 @@ function Postgres(a, b) {
+ 
+     function onexecute(c) {
+       connection = c
++      c.onclose = e => {
++        dead = e
++        while (queries.length)
++          queries.shift().reject(e)
++        drop(e)
++      }
+       move(c, reserved)
+       c.reserved = () => queries.length
+         ? c.execute(queries.shift())

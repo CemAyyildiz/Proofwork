@@ -1,5 +1,6 @@
 import net from "node:net";
 import type { Sql } from "postgres";
+import { log } from "@/lib/logger";
 
 /**
  * How long a database connection may stay silent, no byte either way, before it is
@@ -30,7 +31,22 @@ export function dbSocket(options: { host: string[]; port: number[] }, silenceMs 
   const socket = net.connect(port, host);
   // postgres-js reads the host back for the TLS server name.
   Object.assign(socket, { host, port });
-  socket.setTimeout(silenceMs, () => socket.destroy(new Error(`database connection silent for ${silenceMs} ms; closed`)));
+  // Closed without an error: postgres-js then fails the waiting query and frees the connection in one step.
+  // With one, a query sent between the socket's "error" and "close" events is lost and waits forever.
+  const cut = () => {
+    log.warn("database connection silent; closed", { silenceMs });
+    socket.destroy();
+  };
+  socket.setTimeout(silenceMs);
+  socket.on("timeout", cut);
+  // For TLS, postgres-js strips every listener off this socket before it wraps it: the limit is put back.
+  const removeAll = socket.removeAllListeners.bind(socket);
+  socket.removeAllListeners = (event?: string | symbol) => {
+    if (event === undefined) removeAll();
+    else removeAll(event);
+    if (!socket.destroyed && !socket.listeners("timeout").includes(cut)) socket.on("timeout", cut);
+    return socket;
+  };
   return socket;
 }
 

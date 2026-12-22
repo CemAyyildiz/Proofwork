@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
  * key prefix carries the network so testnet and mainnet, which share one
  * Redis, never share a count. The Upstash clients are swapped for recorders.
  */
-const made = vi.hoisted(() => ({ limiters: [] as Array<{ prefix: unknown }>, redis: [] as Array<{ url: unknown }>, answer: { success: true } as { success: boolean; reason?: string } }));
+const made = vi.hoisted(() => ({ limiters: [] as Array<{ prefix: unknown }>, redis: [] as Array<{ url: unknown }>, answer: { success: true } as { success: boolean; reason?: string }, error: null as Error | null }));
 
 vi.mock("@upstash/redis", () => ({
   Redis: class {
@@ -22,6 +22,7 @@ vi.mock("@upstash/ratelimit", () => ({
         made.limiters.push(opts);
       }
       async limit() {
+        if (made.error) throw made.error;
         return made.answer;
       }
     },
@@ -35,6 +36,7 @@ async function limitersFor(over: Record<string, string>) {
   made.limiters = [];
   made.redis = [];
   made.answer = { success: true };
+  made.error = null;
   vi.stubEnv("DATABASE_URL", "postgres://u:p@localhost/db");
   vi.stubEnv("TW_API_KEY", "k".repeat(16));
   vi.stubEnv("PLATFORM_ADMIN_SECRET", Keypair.random().secret());
@@ -56,6 +58,17 @@ afterEach(() => {
 });
 
 describe("rate limiter in production", () => {
+  it("logs why the backend failed without the command, which holds the IP address and the wallet", async () => {
+    const limiters = await limitersFor({ STELLAR_NETWORK: "testnet", NEXT_PUBLIC_STELLAR_NETWORK: "testnet", UPSTASH_REDIS_REST_URL: "https://r.example", UPSTASH_REDIS_REST_TOKEN: "t" });
+    const { enforce } = await import("@/lib/ratelimit");
+    const { log } = await import("@/lib/logger");
+    const error = vi.spyOn(log, "error").mockImplementation(() => undefined);
+    made.error = new Error('ERR max daily request limit exceeded, command was: ["evalsha","x","2","pw:testnet:verify:203.0.113.9:GABC"]');
+    await expect(enforce(limiters.auth, "verify:203.0.113.9:GABC")).rejects.toMatchObject({ code: "UNAVAILABLE" });
+    expect(error).toHaveBeenCalledWith("ratelimit unavailable", { limiter: "auth", err: "ERR max daily request limit exceeded" });
+    error.mockRestore();
+  });
+
   it("refuses to run without Upstash instead of counting in memory", async () => {
     const limiters = await limitersFor({ STELLAR_NETWORK: "testnet", NEXT_PUBLIC_STELLAR_NETWORK: "testnet" });
     expect(() => limiters.auth).toThrow(/Upstash rate limiting is required in production/);

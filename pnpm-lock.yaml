@@ -17,6 +17,11 @@ overrides:
 
 packageExtensionsChecksum: sha256-Z9PoklkhhwcDAg079Of1cxD2PjhVdMMdBUjh59gsj38=
 
+patchedDependencies:
+  postgres@3.4.9:
+    hash: 1fbf09c62aefa260b2edd9e5d21874d5f44524fd8a0d336c44db5c82e6648999
+    path: patches/postgres@3.4.9.patch
+
 importers:
 
   .:
@@ -41,7 +46,7 @@ importers:
         version: 1.39.0
       drizzle-orm:
         specifier: 0.45.3
-        version: 0.45.3(@electric-sql/pglite@0.5.8)(@neondatabase/serverless@1.1.0)(@upstash/redis@1.39.0)(postgres@3.4.9)
+        version: 0.45.3(@electric-sql/pglite@0.5.8)(@neondatabase/serverless@1.1.0)(@upstash/redis@1.39.0)(postgres@3.4.9(patch_hash=1fbf09c62aefa260b2edd9e5d21874d5f44524fd8a0d336c44db5c82e6648999))
       lucide-react:
         specifier: 1.73.0
         version: 1.73.0(@types/react@19.3.0)(react@19.2.8)
@@ -50,7 +55,7 @@ importers:
         version: 16.4.5(@babel/core@7.29.7)(@types/node@22.20.4)(babel-plugin-react-compiler@1.0.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
       postgres:
         specifier: 3.4.9
-        version: 3.4.9
+        version: 3.4.9(patch_hash=1fbf09c62aefa260b2edd9e5d21874d5f44524fd8a0d336c44db5c82e6648999)
       react:
         specifier: 19.2.8
         version: 19.2.8
@@ -8281,12 +8286,12 @@ snapshots:
       esbuild: 0.25.12
       tsx: 4.23.15
 
-  drizzle-orm@0.45.3(@electric-sql/pglite@0.5.8)(@neondatabase/serverless@1.1.0)(@upstash/redis@1.39.0)(postgres@3.4.9):
+  drizzle-orm@0.45.3(@electric-sql/pglite@0.5.8)(@neondatabase/serverless@1.1.0)(@upstash/redis@1.39.0)(postgres@3.4.9(patch_hash=1fbf09c62aefa260b2edd9e5d21874d5f44524fd8a0d336c44db5c82e6648999)):
     optionalDependencies:
       '@electric-sql/pglite': 0.5.8
       '@neondatabase/serverless': 1.1.0
       '@upstash/redis': 1.39.0
-      postgres: 3.4.9
+      postgres: 3.4.9(patch_hash=1fbf09c62aefa260b2edd9e5d21874d5f44524fd8a0d336c44db5c82e6648999)
 
   dunder-proto@1.0.1:
     dependencies:
@@ -9745,7 +9750,7 @@ snapshots:
       picocolors: 1.1.1
       source-map-js: 1.2.2
 
-  postgres@3.4.9: {}
+  postgres@3.4.9(patch_hash=1fbf09c62aefa260b2edd9e5d21874d5f44524fd8a0d336c44db5c82e6648999): {}
 
   preact@10.24.2:
     optional: true
