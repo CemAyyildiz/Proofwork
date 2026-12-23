@@ -41,10 +41,10 @@ vi.mock("@creit.tech/stellar-wallets-kit/sdk", () => {
   };
 });
 vi.mock("@creit.tech/stellar-wallets-kit/modules/varial", () => ({ VarialModule: class { productId = "varial"; isAvailable = async () => kit.extensions.includes("varial"); }, VARIAL_ID: "varial" }));
-vi.mock("@creit.tech/stellar-wallets-kit/modules/xbull", () => ({ xBullModule: class { productId = "xbull"; } }));
+vi.mock("@creit.tech/stellar-wallets-kit/modules/xbull", () => ({ xBullModule: class { productId = "xbull"; getAddress = vi.fn(); signTransaction = vi.fn(); signMessage = vi.fn(); } }));
 vi.mock("@creit.tech/stellar-wallets-kit/modules/lobstr", () => ({ LobstrModule: class { productId = "lobstr"; isAvailable = async () => kit.extensions.includes("lobstr"); } }));
 vi.mock("@creit.tech/stellar-wallets-kit/modules/hana", () => ({ HanaModule: class { productId = "hana"; isAvailable = async () => kit.extensions.includes("hana"); } }));
-vi.mock("@creit.tech/stellar-wallets-kit/modules/hotwallet", () => ({ HotWalletModule: class { productId = "hot-wallet"; } }));
+vi.mock("@creit.tech/stellar-wallets-kit/modules/hotwallet", () => ({ HotWalletModule: class { productId = "hot-wallet"; signTransaction = vi.fn(); signMessage = vi.fn(); signAuthEntry = vi.fn(); } }));
 vi.mock("@creit.tech/stellar-wallets-kit/modules/wallet-connect", () => ({
   WalletConnectModule: class {
     productId = "wallet_connect";
@@ -53,6 +53,9 @@ vi.mock("@creit.tech/stellar-wallets-kit/modules/wallet-connect", () => ({
       kit.wcParams.push(params);
     }
     signClient = { connect: kit.wcConnect };
+    signTransaction = vi.fn();
+    signMessage = vi.fn();
+    signAuthEntry = vi.fn();
     async isAvailable() {
       return kit.bridgeUp;
     }
@@ -209,6 +212,22 @@ describe("the wallet list", () => {
     const { connectWallet } = await import("@/wallet/kit");
     expect(await connectWallet()).toBe("G_A");
     expect(kit.authModal).toHaveBeenCalledTimes(1);
+  });
+
+  it("is a cancellation when the visitor closes it", async () => {
+    const { connectWallet, WalletCancelled } = await import("@/wallet/kit");
+    kit.authModal.mockRejectedValueOnce({ code: -1, message: "The user closed the modal." });
+    await expect(connectWallet()).rejects.toBeInstanceOf(WalletCancelled);
+    kit.authModal.mockRejectedValueOnce({ code: -1, message: "wallet connection cancelled" });
+    await expect(connectWallet()).rejects.toBeInstanceOf(WalletCancelled);
+  });
+
+  it("shows a wallet's failure, which the kit gives the same code as closing the list", async () => {
+    const { connectWallet, WalletCancelled } = await import("@/wallet/kit");
+    kit.authModal.mockRejectedValueOnce({ code: -1, message: "WalletConnect could not be reached from this network." });
+    const e = await connectWallet().catch((x: unknown) => x);
+    expect(e).not.toBeInstanceOf(WalletCancelled);
+    expect(e).toMatchObject({ message: "WalletConnect could not be reached from this network." });
   });
 
   it("waits for WalletConnect to start, so a phone is not shown it as \"Install\"", async () => {
