@@ -35,7 +35,7 @@ export default async function WorkspaceLayout({ children }: { children: React.Re
 
   return (
     <div className="min-h-screen bg-canvas lg:grid lg:grid-cols-[244px_minmax(0,1fr)]">
-      <aside className="sticky top-0 hidden h-screen flex-col border-r border-white/[0.07] bg-[#050505] px-3 pb-4 pt-6 lg:flex">
+      <aside aria-label="Main navigation" className="sticky top-0 hidden h-screen flex-col border-r border-white/[0.07] bg-[#050505] px-3 pb-4 pt-6 lg:flex">
         <Link href="/" className="mx-3 mb-7 inline-flex min-h-11 items-center self-start rounded-full" aria-label="Proofwork home">
           <Logo />
         </Link>

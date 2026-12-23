@@ -57,10 +57,10 @@ export function LimitMeter({
   ];
   return (
     <div className="min-w-0">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+      <dl className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
         <dt className="font-mono text-[11px] font-medium uppercase tracking-[0.14em] text-white/60">{label}</dt>
         <dd className={cx("text-[13.5px] font-semibold tabular-nums", over ? "text-fail" : "text-text")}>{value}</dd>
-      </div>
+      </dl>
       <div aria-hidden="true" className="relative mt-2.5 h-2.5 overflow-hidden rounded-full bg-white/10">
         {stretches.map((st) =>
           st.to > st.from ? <span key={st.key} className={cx("absolute inset-y-0 origin-left animate-grow", st.className)} style={{ left: pct(st.from), width: pct(st.to - st.from) }} /> : null,

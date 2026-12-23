@@ -5,7 +5,7 @@ import { campaigns, decisionIntents, decisions, escrowOps, payouts, submissions 
 import { POST_RECHECK_MS } from "@/domain/post-state";
 import { FakeEscrow } from "@/escrow/fake";
 import { txHashOf } from "@/lib/tx";
-import { abandonCampaign, confirmDeploy, confirmFund, fundMayLand, prepareDeploy, prepareFund } from "@/services/campaign";
+import { abandonCampaign, confirmDeploy, confirmFund, fundMayLand, fundSubmitted, prepareDeploy, prepareFund } from "@/services/campaign";
 import { approveForPayout, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp } from "@/services/payout";
 import { checkSubmissionPost } from "@/services/post-check";
 import { confirmRemainderReturn, prepareRemainderReturn } from "@/services/remainder-op";
@@ -73,7 +73,7 @@ async function pass(n: number): Promise<void> {
   await conn.insert(submissions).values({ id: `sub_${n}`, shortId: `s${n}`, campaignId: CAMPAIGN, contributorPubkey: `G_C${n}`, workUrl: `https://x.com/a/status/${n}`, postId: `${n}`, status: "decided" });
   await decision(n, "PASS");
 }
-async function decision(n: number, outcome: "PASS" | "FAIL"): Promise<void> {
+async function decision(n: number, outcome: "PASS" | "FAIL", txHash: string | null = null): Promise<void> {
   await conn.insert(decisions).values({
     id: `dec_${n}`,
     submissionId: `sub_${n}`,
@@ -85,6 +85,7 @@ async function decision(n: number, outcome: "PASS" | "FAIL"): Promise<void> {
     canonicalJson: "{}",
     decisionHash: "h",
     ledgerKey: `pw:s${n}`,
+    txHash,
   } as typeof decisions.$inferInsert);
 }
 const approve = (ids: string[], post = livePost) => approveForPayout(CAMPAIGN, ids, funder, escrow, conn, post);
@@ -137,7 +138,7 @@ describe("a transaction that lands after a second one was built for the same ste
     const second = await newFund();
     await escrow.submit(first.unsignedXdr);
     const sent = escrow.submits;
-    await expect(confirmFund(signed(second), actor, escrow, conn)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("already holds 100 USDC") });
+    await expect(confirmFund(signed(second), actor, escrow, conn)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("press Fund again") });
     expect(escrow.submits).toBe(sent);
     await expect(newFund()).rejects.toMatchObject({ message: expect.stringContaining("already confirmed") });
     expect((await campaign()).fundedAt).toBeInstanceOf(Date);
@@ -327,5 +328,57 @@ describe("dust sent to an escrow while its remainder goes back", () => {
     });
     const { txHash } = await confirmRemainderReturn(signed(op), { pubkey: "G_DR" }, escrow, conn, landed);
     expect((await campaign()).remainderTxHash).toBe(txHash);
+  });
+});
+
+describe("two prepares, submits or closes that cross each other", () => {
+  it("an earlier fund that landed keeps the fund step open, and says to press Fund again", async () => {
+    await deployed();
+    const first = await newFund();
+    await lostInFlight(() => confirmFund(signed(first), actor, escrow, conn));
+    const second = await newFund();
+    expect(await fundSubmitted(CAMPAIGN, conn)).toBe(true);
+    await escrow.submit(first.unsignedXdr);
+    await expect(confirmFund(signed(second), actor, escrow, conn)).rejects.toThrow(/fund again/i);
+    await expect(newFund()).rejects.toThrow(/already confirmed/);
+    expect((await campaign()).fundedAt).not.toBeNull();
+  });
+
+  it("does not send a transaction whose op was prepared afresh between its check and its claim", async () => {
+    await deployed();
+    const first = await newFund();
+    const real = conn.transaction.bind(conn);
+    let second: Prepared | undefined;
+    vi.spyOn(conn, "transaction").mockImplementationOnce((async (fn: Parameters<typeof real>[0]) => {
+      second = await newFund();
+      return real(fn);
+    }) as typeof conn.transaction);
+    await expect(confirmFund(signed(first), actor, escrow, conn)).rejects.toThrow(/in progress|changed/);
+    expect(escrow.landed.has(txHashOf(first.unsignedXdr))).toBe(false);
+    await confirmFund(signed(second!), actor, escrow, conn);
+    expect((await campaign()).fundedAt).not.toBeNull();
+  });
+
+  it("keeps an attempt that was sent while a new one was being built", async () => {
+    await deployed();
+    const first = await newFund();
+    const build = escrow.buildFund.bind(escrow);
+    vi.spyOn(escrow, "buildFund").mockImplementationOnce(async (...args: Parameters<typeof build>) => {
+      await lostInFlight(() => confirmFund(signed(first), actor, escrow, conn));
+      return build(...args);
+    });
+    await expect(newFund()).rejects.toThrow(/changed concurrently/);
+    await escrow.submit(first.unsignedXdr);
+    await expect(newFund()).rejects.toThrow(/already confirmed/);
+    expect((await campaign()).fundedAt).not.toBeNull();
+  });
+
+  it("takes no appeal while a close that failed can still land", async () => {
+    await funded();
+    await conn.insert(submissions).values({ id: "sub_1", shortId: "s1", campaignId: CAMPAIGN, contributorPubkey: "G_C1", workUrl: "https://x.com/a/status/1", postId: "1", status: "rejected" });
+    await decision(1, "FAIL", "t");
+    const closing = await prepareClose(CAMPAIGN, funder, escrow, conn);
+    await lostInFlight(() => confirmClose(signed(closing), funder, escrow, conn));
+    await expect(requestAppeal("sub_1", { pubkey: "G_C1" }, conn)).rejects.toThrow(/campaign is closing/);
   });
 });

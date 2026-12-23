@@ -37,6 +37,12 @@ export async function assertSameSiteWrite(req: Request): Promise<void> {
   throw AppError.forbidden("cross-site request refused");
 }
 
+/** Postgres stores no NUL character in text, so a body holding one is refused here rather than failing in a query. */
+function refuseNul(_key: string, value: unknown): unknown {
+  if (typeof value === "string" && value.includes("\0")) throw new SyntaxError("NUL character");
+  return value;
+}
+
 /**
  * Route-handler wrapper: refuses cross-site writes, parses the JSON body with
  * a zod schema, maps AppError to a status code, and never leaks internals on 500.
@@ -51,7 +57,7 @@ export function jsonRoute<S extends z.ZodTypeAny>(schema: S, handler: Handler<z.
       if (req.method !== "GET") {
         const text = await req.text();
         try {
-          raw = text ? JSON.parse(text) : {};
+          raw = text ? JSON.parse(text, refuseNul) : {};
         } catch {
           // Only the body parse maps to 400; a SyntaxError from the handler is a server fault.
           return NextResponse.json({ error: "VALIDATION", message: "malformed JSON" }, { status: 400 });

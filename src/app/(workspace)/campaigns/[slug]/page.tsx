@@ -242,7 +242,7 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
           </Section>
         </div>
 
-        <aside className="min-w-0 space-y-5 min-[1360px]:sticky min-[1360px]:top-10 min-[1360px]:self-start">
+        <aside aria-label="Campaign record" className="min-w-0 space-y-5 min-[1360px]:sticky min-[1360px]:top-10 min-[1360px]:self-start">
           <div className="rounded-[28px] border border-white/[0.07] bg-[#0d0d0d] p-6">
             <Label>Details</Label>
             <dl className="mt-4 space-y-3.5 text-sm">
@@ -330,9 +330,9 @@ function limitItems(message: string, caps: Cap[], budget: string): LimitItem[] {
           body: (
             <div className="space-y-3">
               <p className="text-white/75">{campaignsCapText(Number(k.used), Number(k.limit))}</p>
-              <dl>
+              <div>
                 <LimitMeter label="Open campaigns" value={`${k.used} of ${k.limit} in use, plus this one`} used={Number(k.used)} max={Number(k.limit)} adding={1} over />
-              </dl>
+              </div>
               {exact(said("open-campaign"))}
             </div>
           ),
@@ -343,7 +343,7 @@ function limitItems(message: string, caps: Cap[], budget: string): LimitItem[] {
           body: (
             <div className="space-y-3">
               <p className="text-white/75">{budgetCapText(k.used, k.limit, budget)}</p>
-              <dl>
+              <div>
                 <LimitMeter
                   label="Open budget"
                   value={`${formatUsdc(k.used)} of ${formatUsdc(k.limit)} in use, plus ${formatUsdc(budget)} here`}
@@ -352,7 +352,7 @@ function limitItems(message: string, caps: Cap[], budget: string): LimitItem[] {
                   adding={budget}
                   over
                 />
-              </dl>
+              </div>
               {exact(said("open-budget"))}
             </div>
           ),

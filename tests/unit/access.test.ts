@@ -912,7 +912,8 @@ describe("a revoked funder", () => {
     const { unsignedXdr } = (await rebuilt.json()) as { unsignedXdr: string };
     expect((await opRow(opId)).status).toBe("intent");
     expect((await escrowCall(id, { action: "submit", kind: "fund", opId, signedXdr: unsignedXdr })).status).toBe(403);
-    expect((await escrowCall(id, { action: "prepare", kind: "fund" })).status).toBe(403);
+    // Asking again stays open, since the first one may still land; it sends nothing.
+    expect((await escrowCall(id, { action: "prepare", kind: "fund" })).status).toBe(200);
     expect((await campaignRow(id)).fundedAt).toBeNull();
     expect(escrow.submits).toBe(1);
     const contractId = (await campaignRow(id)).escrowContractId;

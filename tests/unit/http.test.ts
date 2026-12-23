@@ -29,6 +29,15 @@ describe("jsonRoute", () => {
     expect(await res.json()).toMatchObject({ error: "VALIDATION", message: "malformed JSON" });
   });
 
+  it.each(['{"v":"a\\u0000b"}', '{"v":{"deep":["\\u0000"]}}'])("answers 400 for a NUL character, which Postgres cannot store: %s", async (body) => {
+    const handler = vi.fn(async () => ({ ok: true }));
+    const res = await jsonRoute(z.object({ v: z.unknown() }), handler)(post(body));
+    expect(res.status).toBe(400);
+    expect(handler).not.toHaveBeenCalled();
+    // The same six characters as plain text are fine.
+    expect((await jsonRoute(z.object({ v: z.unknown() }), handler)(post('{"v":"\\\\u0000"}'))).status).toBe(200);
+  });
+
   it("answers 500, not 400, when the handler itself throws a SyntaxError", async () => {
     vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     const route = jsonRoute(z.object({}), async () => {

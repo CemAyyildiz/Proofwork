@@ -189,7 +189,7 @@ export function SealedReviewWorkspace({ view, address }: { view: View; address: 
   }
 
   async function payoutPost(body: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return sendJson(`/api/campaigns/${encodeURIComponent(view.campaign.id)}/payouts`, body);
+    return sendJson(`/api/campaigns/${encodeURIComponent(view.campaign.id)}/payouts`, body, { moves: true });
   }
 
   async function approveReward(): Promise<string> {

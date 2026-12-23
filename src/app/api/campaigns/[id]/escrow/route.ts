@@ -35,10 +35,9 @@ export async function POST(req: Request, ctx: Ctx): Promise<Response> {
     // Deploy and a first fund put new money in, so they need the funder role.
     // A fund already sent to the network is different: the budget may be in
     // the escrow with the campaign not yet marked funded, and its owner must
-    // be able to reconcile that after losing the role. A rebuilt fund is back
-    // at `intent`, so it cannot be submitted without the role either. The
-    // services check ownership.
-    const reconcilingFund = input.action !== "abandon" && input.kind === "fund" && (await fundSubmitted(id));
+    // be able to reconcile that after losing the role. Preparing does that, and
+    // sends nothing; submitting always needs the role. The services check ownership.
+    const reconcilingFund = input.action === "prepare" && input.kind === "fund" && (await fundSubmitted(id));
     if (!user.roles.has("funder") && !reconcilingFund) throw AppError.forbidden("requires funder role");
     const escrow = getEscrow();
     if (input.action === "abandon") {

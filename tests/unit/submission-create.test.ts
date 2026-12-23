@@ -297,19 +297,19 @@ describe("createSubmission refusals", () => {
 });
 
 describe("createSubmission during a close", () => {
-  async function closeOp(status: EscrowOp["status"], ageMs = 0): Promise<void> {
+  async function closeOp(status: EscrowOp["status"], ageMs = 0, expiresInMs = 60_000): Promise<void> {
     await conn.insert(escrowOps).values({
       id: "op_close",
       campaignId: "cmp_1",
       kind: "dispute",
       idempotencyKey: "dispute-close:cmp_1",
-      payload: {},
+      payload: { unsignedHash: "h", maxTime: Math.floor((Date.now() + expiresInMs) / 1000) },
       status,
       updatedAt: new Date(Date.now() - ageMs),
     });
   }
 
-  it.each(["intent", "submitted", "confirmed"] as const)("refuses while the close dispute is %s and writes nothing", async (status) => {
+  it.each(["intent", "submitted", "confirmed", "failed"] as const)("refuses while the close dispute is %s and can land, and writes nothing", async (status) => {
     await closeOp(status);
     await expect(createSubmission(INPUT, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), author)).rejects.toMatchObject({
       code: "CONFLICT",
@@ -319,13 +319,13 @@ describe("createSubmission during a close", () => {
     expect(x.lookedUp).toEqual([]);
   });
 
-  it.each(["intent", "submitted"] as const)("accepts once a %s close is stale", async (status) => {
-    await closeOp(status, STALE_SUBMITTED_MS + 1_000);
+  it.each(["intent", "submitted"] as const)("accepts once a %s close is stale and expired", async (status) => {
+    await closeOp(status, STALE_SUBMITTED_MS + 1_000, -120_000);
     await expect(createSubmission(INPUT, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), author)).resolves.toMatchObject({ status: "pending" });
   });
 
-  it("accepts again after the close failed and the campaign is still open", async () => {
-    await closeOp("failed");
+  it("accepts again after the close failed for good and the campaign is still open", async () => {
+    await closeOp("failed", 0, -120_000);
     const s = await createSubmission(INPUT, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), author);
     expect(s.status).toBe("pending");
   });

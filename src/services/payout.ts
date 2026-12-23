@@ -15,7 +15,7 @@ import { blockedContributor, blockState, walletBlocked } from "./moderation";
 import { approveKeyParts, deliverKeyParts } from "./op-keys";
 import { checkSubmissionPost, postDeleted, postRefusal } from "./post-check";
 import { xPostAuthorReader, type PostAuthorReader } from "./submission";
-import { campaignOwnedBy, campaignRoles, closeInFlight, findOp, prepareOp, recordServerOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
+import { campaignOwnedBy, campaignRoles, closeInFlight, findOp, opWasSent, prepareOp, recordServerOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
 
 /**
  * Payout pipeline (architecture §3.1), per approved submission:
@@ -874,12 +874,8 @@ async function assertWinnerDeadline(c: Campaign, conn: Db): Promise<void> {
 
 /** A close dispute that may have reached the chain. */
 async function priorClose(campaignId: string, conn: Db): Promise<boolean> {
-  const rows = await conn
-    .select({ id: escrowOps.id })
-    .from(escrowOps)
-    .where(and(eq(escrowOps.campaignId, campaignId), eq(escrowOps.kind, "dispute"), inArray(escrowOps.status, ["submitted", "failed", "confirmed"])))
-    .limit(1);
-  return rows.length > 0;
+  const rows = await conn.select().from(escrowOps).where(and(eq(escrowOps.campaignId, campaignId), eq(escrowOps.kind, "dispute")));
+  return rows.some(opWasSent);
 }
 
 /** Funder closes the campaign: disputes the close milestone so the resolver can sweep the remainder. */
