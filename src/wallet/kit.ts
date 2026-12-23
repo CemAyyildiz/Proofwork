@@ -2,6 +2,7 @@
 
 import type { StellarWalletsKit as Kit } from "@creit.tech/stellar-wallets-kit/sdk";
 import { Networks, type ModuleInterface, type SwkAppTheme } from "@creit.tech/stellar-wallets-kit/types";
+import type { WalletConnectModule } from "@creit.tech/stellar-wallets-kit/modules/wallet-connect";
 import { fetchOrSay } from "@/lib/send-json";
 import { publicEnv } from "@/config/public-env";
 
@@ -22,6 +23,18 @@ let bridge: ModuleInterface | null = null;
 
 /** How long the wallet list waits for WalletConnect before it opens without it. */
 export const BRIDGE_WAIT_MS = 6000;
+
+/**
+ * WalletConnect's relay by its .com name. The client's default, relay.walletconnect.org,
+ * is cut by some networks (seen in Turkey, with reown.com and web3modal.org): tapping
+ * WalletConnect then opened nothing. Both names lead to the same relay, so a wallet that
+ * uses the other one still meets the page there. The phone's wallet list has the same
+ * problem and no option for it: see patches/@reown__appkit-common.
+ */
+const RELAY_URL = "wss://relay.walletconnect.com";
+
+/** How long a tap on WalletConnect waits for the relay before it says it cannot be reached. */
+export const RELAY_WAIT_MS = 15_000;
 
 /** The kit's modal in Proofwork's dark tokens, so it doesn't flash a white sheet over the page. */
 const THEME: SwkAppTheme = {
@@ -46,8 +59,10 @@ const THEME: SwkAppTheme = {
 
 /**
  * WalletConnect explorer IDs of the Stellar wallets the phone list offers, for the
- * build's network: wallets people hold, not custody platforms. Varial first, as the
- * one Proofwork's own guides use.
+ * build's network: every one listed there for that network with an iPhone and an Android
+ * app (2026-12-23), except custody platforms (Dfns, GK8, Anchorage, MPCVault) and Trezor,
+ * whose link does not take a WalletConnect pairing. Varial first, as the one Proofwork's
+ * own guides use.
  */
 export const WALLETCONNECT_WALLETS = {
   mainnet: [
@@ -57,16 +72,53 @@ export const WALLETCONNECT_WALLETS = {
     "9c78aee7d8a771255942334d06d2cbab89e2178ee49fee4ea3b6c78032fcac76", // Scopuly
     "0b415a746fb9ee99cce155c2ceca0c6f6061b1dbca2d722b3ba16381d0562150", // SafePal
     "380efff687c7d2222d62378c588d45d2e0ff40a0fc4d8f778c4d6fbe58cec5ed", // Atomic Wallet
+    "84b43e8ddfcd18e5fcb5d21e7277733f9cccef76f7d92c836d0e481db0c70c04", // Blockchain.com
+    "34fca0f0eaa51af856cc7f205bacc36ede45545fa987fd81274e53db7718a183", // COCA Wallet
+    "d757db40fd0987092673c8c4f33398ac48bb52aa12abb027a652fb4c50b2dce0", // Bron
+    "63488e0e0679da829dd964a670f2d0bf8643f52aa2d5a8a8539c3a4fcad6a78a", // Trustee Wallet
+    "482779b01ffd93b70c1f62e7905658ca1a6b02799f498b07cce423f7841aed75", // Zypto
+    "0db9b539a5e519dab9097250f5abb6f0b2a11c2e17dee313b650401e089945b8", // MaxWallet
+    "a4604022bf9199ca6d762c5663d8a6186a9ca4b607b9dcb29bcb81054d6f1091", // SwiftEx Wallet
+    "ec1fddec78ac2ae4d3c2e1215740399885381819c91a4254006177df0e86688d", // UKey Wallet
+    "a1f3f8956346e2ba29e25bc5252c6dc0b2afa9ee17aa13ecd026abafedaf8696", // Hero Wallet
+    "7ef48bf6722bd9694ab35f1fa9f8239ef1d44dc721c6950b9afe2468a77aad5a", // Kotai Wallet
+    "0e4915107da5b3408b38e248f7a710f4529d54cd30e9d12ff0eb886d45c18e92", // Arculus Wallet
   ],
   testnet: [
     "997a355c8f682468706a76cff1b004a7115f505fb962dac54b6e9b442dd1c380", // Varial
     "9c78aee7d8a771255942334d06d2cbab89e2178ee49fee4ea3b6c78032fcac76", // Scopuly
+    "ec1fddec78ac2ae4d3c2e1215740399885381819c91a4254006177df0e86688d", // UKey Wallet
+    "7ef48bf6722bd9694ab35f1fa9f8239ef1d44dc721c6950b9afe2468a77aad5a", // Kotai Wallet
   ],
 } as const;
+
+/** A phone or tablet. An iPad's Safari calls itself a Mac, but no Mac has a touch screen. */
+function onPhone(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent;
+  return /android|iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
+}
+
+/**
+ * The list for a phone: WalletConnect first, named after the apps it opens, since "WalletConnect"
+ * alone does not say that it is the way to Varial or LOBSTR. Wallets that exist only as a browser
+ * extension are left out unless the browser has them: their row was a link to a site that offers
+ * nothing a phone can install into its browser.
+ */
+async function phoneList(wc: ModuleInterface, others: ModuleInterface[]): Promise<ModuleInterface[]> {
+  wc.productName = publicEnv.isMainnet ? "WalletConnect: Varial, LOBSTR…" : "WalletConnect: Varial…";
+  const usable = await Promise.all(
+    others.map((m) => (EXTENSION_ONLY.has(m.productId) ? m.isAvailable().catch(() => false) : true)),
+  );
+  return [wc, ...others.filter((_, i) => usable[i])];
+}
 
 function walletConnectWallets(): readonly string[] {
   return WALLETCONNECT_WALLETS[publicEnv.isMainnet ? "mainnet" : "testnet"];
 }
+
+/** Module ids of the wallets that reach a page only through a browser extension. */
+const EXTENSION_ONLY: ReadonlySet<string> = new Set(["varial", "lobstr", "hana"]);
 
 /** The visitor closed the wallet modal: not an error, the button just resets. */
 export class WalletCancelled extends Error {
@@ -87,7 +139,7 @@ function kit(): Promise<typeof Kit> {
     ]);
     // Only wallets that sign a message: signing in is a signed message, and a wallet
     // without it (Albedo, Ledger, Trezor) would stop every visitor at the first step.
-    const modules: ModuleInterface[] = [new VarialModule(), new xBullModule(), new LobstrModule(), new HanaModule()];
+    let modules: ModuleInterface[] = [new VarialModule(), new xBullModule(), new LobstrModule(), new HanaModule()];
     if (publicEnv.isMainnet) {
       // HOT signs for mainnet whatever network it is asked for, so a testnet build leaves it out.
       const { HotWalletModule } = await import("@creit.tech/stellar-wallets-kit/modules/hotwallet");
@@ -97,17 +149,21 @@ function kit(): Promise<typeof Kit> {
     if (projectId) {
       // The Varial mobile app connects only over WalletConnect, also from its own in-app browser.
       // Loaded only when configured: it pulls in Reown AppKit.
-      const { WalletConnectModule, WalletConnectTargetChain } = await import("@creit.tech/stellar-wallets-kit/modules/wallet-connect");
+      const { WalletConnectModule: Module, WalletConnectTargetChain } = await import("@creit.tech/stellar-wallets-kit/modules/wallet-connect");
       const origin = window.location.origin;
-      bridge = new WalletConnectModule({
+      const wc = new Module({
         projectId,
+        // The kit adds projectId and metadata itself; its type asks for every option.
+        signClientOptions: { relayUrl: RELAY_URL } as never,
         metadata: { name: "Proofwork", description: "Human-verified bounties settled on Stellar", url: origin, icons: [`${origin}/icon.svg`] },
         allowedChains: [publicEnv.isMainnet ? WalletConnectTargetChain.PUBLIC : WalletConnectTargetChain.TESTNET],
         // The kit gives AppKit an Ethereum network, so its list held every wallet it knows,
         // MetaMask and Trust among them, which cannot sign for Stellar. Only Stellar wallets.
         appKitOptions: { includeWalletIds: [...walletConnectWallets()], featuredWalletIds: [...walletConnectWallets()] } as never,
       });
-      modules.push(bridge);
+      sayWhenUnreachable(wc);
+      bridge = wc;
+      modules = onPhone() ? await phoneList(wc, modules) : [...modules, wc];
     }
     StellarWalletsKit.init({
       modules,
@@ -122,7 +178,7 @@ function kit(): Promise<typeof Kit> {
     try {
       void StellarWalletsKit.selectedModule;
     } catch {
-      StellarWalletsKit.setWallet(VARIAL_ID);
+      StellarWalletsKit.setWallet(modules.some((m) => m.productId === VARIAL_ID) ? VARIAL_ID : modules[0]!.productId);
     }
     return StellarWalletsKit;
   })().catch((e: unknown) => {
@@ -131,6 +187,34 @@ function kit(): Promise<typeof Kit> {
     throw e;
   });
   return loaded;
+}
+
+/**
+ * WalletConnect retries an unreachable relay without end, and the kit shows nothing while
+ * it does. Its `connect()` answers as soon as the relay has taken the pairing, before the
+ * visitor picks a wallet, so a bound on it never cuts someone who is still approving.
+ */
+function sayWhenUnreachable(wc: WalletConnectModule): void {
+  const getAddress = wc.getAddress.bind(wc);
+  const bounded = new WeakSet<object>();
+  wc.getAddress = async () => {
+    const client = wc.signClient;
+    if (client && !bounded.has(client)) {
+      bounded.add(client);
+      const connect = client.connect.bind(client);
+      client.connect = (params) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const late = new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("WalletConnect could not be reached from this network. Try again, or switch to mobile data or another Wi-Fi.")),
+            RELAY_WAIT_MS,
+          );
+        });
+        return Promise.race([connect(params), late]).finally(() => clearTimeout(timer));
+      };
+    }
+    return getAddress();
+  };
 }
 
 /**

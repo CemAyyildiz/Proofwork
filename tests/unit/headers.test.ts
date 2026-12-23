@@ -41,6 +41,11 @@ describe("static security headers", () => {
     expect(all.headers.get("x-frame-options")).toBe("DENY");
   });
 
+  it("let a wallet's window answer the page that opened it: xBull connects through window.opener", async () => {
+    const all = (await configHeaders()).find((r) => r.source === "/(.*)");
+    expect(all?.headers.get("cross-origin-opener-policy")).toBe("same-origin-allow-popups");
+  });
+
   it("leave the CSP to the proxy, so the browser never enforces two policies", async () => {
     const all = (await configHeaders()).find((r) => r.source === "/(.*)");
     expect(all?.headers.has("content-security-policy")).toBe(false);

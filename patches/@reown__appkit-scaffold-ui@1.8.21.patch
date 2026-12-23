@@ -1,0 +1,18 @@
+diff --git a/dist/esm/src/partials/w3m-all-wallets-list/index.js b/dist/esm/src/partials/w3m-all-wallets-list/index.js
+index 95c9675..b9cfc23 100644
+--- a/dist/esm/src/partials/w3m-all-wallets-list/index.js
++++ b/dist/esm/src/partials/w3m-all-wallets-list/index.js
+@@ -22,7 +22,12 @@ let W3mAllWalletsList = class W3mAllWalletsList extends LitElement {
+         this.loading = !ApiController.state.wallets.length;
+         this.wallets = ApiController.state.wallets;
+         this.mobileFullScreen = OptionsController.state.enableMobileFullScreen;
+-        this.unsubscribe.push(...[ApiController.subscribeKey('wallets', val => (this.wallets = val))]);
++        this.unsubscribe.push(...[
++            ApiController.subscribeKey('wallets', val => (this.wallets = val)),
++            // The rendered list also reads these; without this it stayed empty when they arrived after it.
++            ApiController.subscribeKey('featured', () => this.requestUpdate()),
++            ApiController.subscribeKey('recommended', () => this.requestUpdate())
++        ]);
+     }
+     firstUpdated() {
+         if (this.mobileFullScreen) {

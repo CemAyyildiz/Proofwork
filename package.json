@@ -82,6 +82,8 @@
       }
     },
     "patchedDependencies": {
+      "@reown/appkit-common@1.8.21": "patches/@reown__appkit-common@1.8.21.patch",
+      "@reown/appkit-scaffold-ui@1.8.21": "patches/@reown__appkit-scaffold-ui@1.8.21.patch",
       "postgres@3.4.9": "patches/postgres@3.4.9.patch"
     }
   }
