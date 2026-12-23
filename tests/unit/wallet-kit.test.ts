@@ -18,7 +18,11 @@ const kit = vi.hoisted(() => ({
   mainnet: undefined as boolean | undefined,
   /** What WalletConnect's isAvailable answers: false until its client has started. */
   bridgeUp: true,
+  /** Browser extensions that are installed. */
+  extensions: [] as string[],
   authModal: vi.fn(async () => ({ address: "G_A" })),
+  /** WalletConnect's own connect(): resolves once the relay has answered. */
+  wcConnect: vi.fn(async (): Promise<{ uri: string }> => ({ uri: "wc:1" })),
 }));
 
 vi.mock("@creit.tech/stellar-wallets-kit/sdk", () => {
@@ -36,19 +40,25 @@ vi.mock("@creit.tech/stellar-wallets-kit/sdk", () => {
     },
   };
 });
-vi.mock("@creit.tech/stellar-wallets-kit/modules/varial", () => ({ VarialModule: class { productId = "varial"; }, VARIAL_ID: "varial" }));
+vi.mock("@creit.tech/stellar-wallets-kit/modules/varial", () => ({ VarialModule: class { productId = "varial"; isAvailable = async () => kit.extensions.includes("varial"); }, VARIAL_ID: "varial" }));
 vi.mock("@creit.tech/stellar-wallets-kit/modules/xbull", () => ({ xBullModule: class { productId = "xbull"; } }));
-vi.mock("@creit.tech/stellar-wallets-kit/modules/lobstr", () => ({ LobstrModule: class { productId = "lobstr"; } }));
-vi.mock("@creit.tech/stellar-wallets-kit/modules/hana", () => ({ HanaModule: class { productId = "hana"; } }));
+vi.mock("@creit.tech/stellar-wallets-kit/modules/lobstr", () => ({ LobstrModule: class { productId = "lobstr"; isAvailable = async () => kit.extensions.includes("lobstr"); } }));
+vi.mock("@creit.tech/stellar-wallets-kit/modules/hana", () => ({ HanaModule: class { productId = "hana"; isAvailable = async () => kit.extensions.includes("hana"); } }));
 vi.mock("@creit.tech/stellar-wallets-kit/modules/hotwallet", () => ({ HotWalletModule: class { productId = "hot-wallet"; } }));
 vi.mock("@creit.tech/stellar-wallets-kit/modules/wallet-connect", () => ({
   WalletConnectModule: class {
     productId = "wallet_connect";
+    productName = "WalletConnect";
     constructor(params: unknown) {
       kit.wcParams.push(params);
     }
+    signClient = { connect: kit.wcConnect };
     async isAvailable() {
       return kit.bridgeUp;
+    }
+    async getAddress() {
+      await this.signClient.connect();
+      return { address: "G_WC" };
     }
   },
   WalletConnectTargetChain: { PUBLIC: "stellar:pubnet", TESTNET: "stellar:testnet" },
@@ -73,13 +83,14 @@ beforeEach(() => {
   kit.mainnet = undefined;
   kit.wcParams = [];
   kit.bridgeUp = true;
+  kit.extensions = [];
   kit.authModal.mockClear();
   kit.init.mockReset();
   kit.setWallet.mockClear();
   kit.signTransaction.mockClear();
 });
 
-const modulesOf = () => (kit.init.mock.calls[0]?.[0] as { modules: { productId?: string }[] }).modules;
+const modulesOf = () => (kit.init.mock.calls[0]?.[0] as { modules: { productId?: string; productName?: string }[] }).modules;
 
 describe("the wallet kit loader", () => {
   it("loads and initialises nothing on import", async () => {
@@ -222,6 +233,107 @@ describe("the wallet list", () => {
       await vi.advanceTimersByTimeAsync(1000);
       expect(await connecting).toBe("G_A");
     });
+  });
+});
+
+describe("WalletConnect on a network that blocks its .org domains", () => {
+  type Bridge = { getAddress(): Promise<{ address: string }> };
+  const withWc = async <T>(run: (wc: Bridge, m: typeof import("@/wallet/kit")) => Promise<T>): Promise<T> => {
+    kit.projectId = "0123456789abcdef0123456789abcdef";
+    vi.stubGlobal("window", { location: { origin: "https://proofwork.online" } });
+    vi.useFakeTimers();
+    try {
+      const m = await import("@/wallet/kit");
+      await m.signTransaction("G_A", "X1");
+      return await run(modulesOf().at(-1) as unknown as Bridge, m);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      kit.wcConnect.mockReset().mockResolvedValue({ uri: "wc:1" });
+    }
+  };
+
+  it("uses the relay's .com name, which networks that cut .org let through", async () => {
+    await withWc(async () => {
+      expect(kit.wcParams).toEqual([expect.objectContaining({ signClientOptions: { relayUrl: "wss://relay.walletconnect.com" } })]);
+    });
+  });
+
+  it("reads the phone's wallet list from the .com name too (patches/@reown__appkit-common)", async () => {
+    const { readFileSync, realpathSync } = await import("node:fs");
+    // The copy the app loads: kit -> appkit -> appkit-common, each beside the last in pnpm's store.
+    const kitDir = realpathSync("node_modules/@creit.tech/stellar-wallets-kit");
+    const appkit = realpathSync(`${kitDir}/../../@reown/appkit`);
+    const source = readFileSync(`${appkit}/../appkit-common/dist/esm/src/utils/ConstantsUtil.js`, "utf8");
+    expect(source).toContain("W3M_API_URL: 'https://api.web3modal.com'");
+  });
+
+  it("redraws the phone's list when its wallets arrive after it opened (patches/@reown__appkit-scaffold-ui)", async () => {
+    const { readFileSync, realpathSync } = await import("node:fs");
+    const appkit = realpathSync(`${realpathSync("node_modules/@creit.tech/stellar-wallets-kit")}/../../@reown/appkit`);
+    const source = readFileSync(`${appkit}/../appkit-scaffold-ui/dist/esm/src/partials/w3m-all-wallets-list/index.js`, "utf8");
+    expect(source).toContain("subscribeKey('featured'");
+  });
+
+  it("says so when the relay never answers, instead of leaving the button waiting", async () => {
+    await withWc(async (wc, { RELAY_WAIT_MS }) => {
+      kit.wcConnect.mockReturnValue(new Promise(() => {}));
+      const refused = expect(wc.getAddress()).rejects.toThrow(/could not be reached.*mobile data/);
+      await vi.advanceTimersByTimeAsync(RELAY_WAIT_MS + 1);
+      await refused;
+    });
+  });
+
+  it("leaves a working connection alone, on every try", async () => {
+    await withWc(async (wc) => {
+      expect(await wc.getAddress()).toEqual({ address: "G_WC" });
+      expect(await wc.getAddress()).toEqual({ address: "G_WC" });
+      expect(kit.wcConnect).toHaveBeenCalledTimes(2);
+    });
+  });
+});
+
+describe("the wallet list on a phone", () => {
+  const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1";
+  const ANDROID = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/140.0.0.0 Mobile Safari/537.36";
+  const MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15";
+  const listOn = async (userAgent: string, maxTouchPoints = 0) => {
+    kit.mainnet = true;
+    vi.stubGlobal("window", { location: { origin: "https://proofwork.online" } });
+    vi.stubGlobal("navigator", { userAgent, maxTouchPoints });
+    try {
+      const { signTransaction } = await import("@/wallet/kit");
+      await signTransaction("G_A", "X1");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    return modulesOf().map((m) => m.productId);
+  };
+
+  it.each([
+    ["an iPhone", IPHONE, 5],
+    ["an Android phone", ANDROID, 5],
+    ["an iPad, which calls itself a Mac", MAC, 5],
+  ])("on %s leads with WalletConnect and leaves out extensions it cannot install", async (_, ua, touch) => {
+    kit.projectId = "0123456789abcdef0123456789abcdef";
+    expect(await listOn(ua, touch)).toEqual(["wallet_connect", "xbull", "hot-wallet"]);
+    expect(modulesOf()[0]?.productName).toBe("WalletConnect: Varial, LOBSTR…");
+    expect(kit.setWallet).toHaveBeenCalledWith("wallet_connect");
+  });
+
+  it("keeps an extension the phone's browser does have", async () => {
+    kit.projectId = "0123456789abcdef0123456789abcdef";
+    kit.extensions = ["varial"];
+    expect(await listOn(ANDROID, 5)).toEqual(["wallet_connect", "varial", "xbull", "hot-wallet"]);
+  });
+
+  it("keeps the whole list on a computer, and on a phone without WalletConnect", async () => {
+    kit.projectId = "0123456789abcdef0123456789abcdef";
+    expect(await listOn(MAC)).toEqual(["varial", "xbull", "lobstr", "hana", "hot-wallet", "wallet_connect"]);
+    vi.resetModules();
+    kit.init.mockReset();
+    kit.projectId = null;
+    expect(await listOn(IPHONE, 5)).toEqual(["varial", "xbull", "lobstr", "hana", "hot-wallet"]);
   });
 });
 
