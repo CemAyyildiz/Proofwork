@@ -5,6 +5,9 @@ import { Networks, type ModuleInterface, type SwkAppTheme } from "@creit.tech/st
 import type { WalletConnectModule } from "@creit.tech/stellar-wallets-kit/modules/wallet-connect";
 import { fetchOrSay } from "@/lib/send-json";
 import { publicEnv } from "@/config/public-env";
+import { guardHot, guardWalletConnect, guardXBull, WalletCancelled } from "./guards";
+
+export { WalletCancelled };
 
 /**
  * Browser-only wallet layer. The kit is a static singleton; we initialise it
@@ -120,13 +123,8 @@ function walletConnectWallets(): readonly string[] {
 /** Module ids of the wallets that reach a page only through a browser extension. */
 const EXTENSION_ONLY: ReadonlySet<string> = new Set(["varial", "lobstr", "hana"]);
 
-/** The visitor closed the wallet modal: not an error, the button just resets. */
-export class WalletCancelled extends Error {
-  constructor() {
-    super("wallet connection cancelled");
-    this.name = "WalletCancelled";
-  }
-}
+/** The kit's own words for a closed wallet list, and ours for a wallet the visitor turned back from. */
+const CANCELLED: ReadonlySet<string> = new Set(["The user closed the modal.", new WalletCancelled().message]);
 
 function kit(): Promise<typeof Kit> {
   loaded ??= (async () => {
@@ -139,11 +137,15 @@ function kit(): Promise<typeof Kit> {
     ]);
     // Only wallets that sign a message: signing in is a signed message, and a wallet
     // without it (Albedo, Ledger, Trezor) would stop every visitor at the first step.
-    let modules: ModuleInterface[] = [new VarialModule(), new xBullModule(), new LobstrModule(), new HanaModule()];
+    const xbull = new xBullModule();
+    guardXBull(xbull);
+    let modules: ModuleInterface[] = [new VarialModule(), xbull, new LobstrModule(), new HanaModule()];
     if (publicEnv.isMainnet) {
       // HOT signs for mainnet whatever network it is asked for, so a testnet build leaves it out.
       const { HotWalletModule } = await import("@creit.tech/stellar-wallets-kit/modules/hotwallet");
-      modules.push(new HotWalletModule());
+      const hot = new HotWalletModule();
+      guardHot(hot);
+      modules.push(hot);
     }
     const projectId = publicEnv.walletConnectProjectId;
     if (projectId) {
@@ -162,6 +164,7 @@ function kit(): Promise<typeof Kit> {
         appKitOptions: { includeWalletIds: [...walletConnectWallets()], featuredWalletIds: [...walletConnectWallets()] } as never,
       });
       sayWhenUnreachable(wc);
+      if (onPhone()) guardWalletConnect(wc);
       bridge = wc;
       modules = onPhone() ? await phoneList(wc, modules) : [...modules, wc];
     }
@@ -241,8 +244,9 @@ export async function connectWallet(): Promise<string> {
     const { address } = await StellarWalletsKit.authModal();
     return address;
   } catch (e) {
-    // The kit rejects with a plain `{ code: -1 }` object when the modal is closed.
-    if (typeof e === "object" && e !== null && "code" in e && e.code === -1) throw new WalletCancelled();
+    // The kit rejects with a plain `{ code: -1 }` object when the modal is closed, but gives
+    // the same code to every failure that has none of its own: only the message tells them apart.
+    if (CANCELLED.has(walletMessage(e))) throw new WalletCancelled();
     throw e instanceof Error ? e : new Error(walletMessage(e));
   }
 }
