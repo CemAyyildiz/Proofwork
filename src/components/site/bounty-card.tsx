@@ -26,9 +26,9 @@ export interface BountyCardData {
   deadline: string;
   /** "in 6d 4h" or "9d ago". */
   distance: string;
-  /** For a card that is not open: "Deadline passed", "Closed" or "Not funded yet". */
+  /** For a card that is not open: "Deadline passed", "Closed" or "Not taking posts". */
   status: string;
-  /** For a card that is not open: the UTC date it ended or closed. */
+  /** For a card that is not open: the UTC date it ended or closed, or the deadline of one that is stopped. */
   dateLabel: string;
 }
 

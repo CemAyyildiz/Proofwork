@@ -1,8 +1,8 @@
-import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, max, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@/db/client";
-import { accessLog, accounts } from "@/db/schema";
-import { PLAIN, PLAIN_LINES, plainLines } from "@/domain/plain-text";
+import { accessLog, accounts, campaigns, funderRequests, roleGrants, xAccountLinks } from "@/db/schema";
+import { plainLines } from "@/domain/plain-text";
 import { pubkeySchema } from "@/domain/wallet-auth";
 import { AppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
@@ -12,7 +12,7 @@ import { revokeSessionsIn } from "./sessions";
 /**
  * Ops blocking a wallet. A blocked wallet can still sign in and read. A block
  * stops new actions, through `assertNotBlocked`: submitting, connecting X,
- * requesting funder access, appealing, deciding (sealed rounds included),
+ * saving a profile, requesting funder access, appealing, deciding (sealed rounds included),
  * creating a campaign, building a new deploy, fund or remainder-return
  * transaction, sending a deploy or remainder return still unsent, approving
  * a pick that needs a new milestone, and ops work (role changes,
@@ -26,7 +26,14 @@ import { revokeSessionsIn } from "./sessions";
  * not checked, so escrowed money is never stranded. Its past decisions and
  * payouts stay as they are, and its roles are left to the access tools. Every
  * block and unblock writes an access-log entry in the same transaction, and a
- * block also ends the wallet's sessions there.
+ * block also ends the wallet's sessions and turns down its pending
+ * funder request there: it could not be approved, and would stay in the
+ * operator's queue. Its public profile page is not shown while the block lasts.
+ *
+ * A block also follows the X accounts the wallet holds or held: none of them
+ * can be connected to another wallet or enter a campaign from one
+ * (`heldByBlocked` in `services/x-account.ts`). Posts that are already in keep
+ * their course.
  *
  * `services/access.ts` calls `assertNotBlocked` and runs in scripts too, so
  * this module does not import "server-only" and every function takes its
@@ -35,7 +42,7 @@ import { revokeSessionsIn } from "./sessions";
 
 export const blockSchema = z.object({
   pubkey: pubkeySchema,
-  reason: plainLines(z.string().trim().min(3).max(500).regex(PLAIN_LINES, PLAIN)),
+  reason: plainLines(3, 500),
 });
 export const unblockSchema = z.object({ pubkey: pubkeySchema });
 
@@ -64,6 +71,16 @@ export async function blockState(pubkey: string, conn: Db): Promise<BlockState |
   return row?.blockedAt ? { blockedAt: row.blockedAt, reason: row.reason ?? "" } : null;
 }
 
+/** Which of these wallets are blocked. No reason leaves here: that is between the operator and the wallet. */
+export async function blockedAmong(pubkeys: readonly string[], conn: Db): Promise<Set<string>> {
+  if (pubkeys.length === 0) return new Set();
+  const rows = await conn
+    .select({ pubkey: accounts.pubkey })
+    .from(accounts)
+    .where(and(inArray(accounts.pubkey, [...new Set(pubkeys)]), isNotNull(accounts.blockedAt)));
+  return new Set(rows.map((r) => r.pubkey));
+}
+
 /** The refusal of a blocked wallet's own action. */
 export function walletBlocked(): AppError {
   return new AppError("FORBIDDEN", "this wallet is blocked", { reason: "blocked" });
@@ -85,8 +102,10 @@ export function isBlockedError(e: unknown): boolean {
 }
 
 /**
- * Blocks a wallet with a reason. Ops only, never the ops wallet itself, and
- * not by an ops wallet that is blocked. A wallet that never signed in gets
+ * Blocks a wallet with a reason. Ops only, not by an ops wallet that is
+ * blocked, and never an operator's wallet, its own included: a block takes
+ * every operator action away, and only the script may do that
+ * (`changeRole`). A wallet in the wrong hands loses the role there first. A wallet that never signed in gets
  * its account row here, with no seen times, so it does not count as
  * registered. Blocking a wallet already blocked is refused and changes nothing.
  * Every session the wallet holds ends with the block, as on logout.
@@ -97,6 +116,12 @@ export async function blockWallet(input: BlockInput, actor: { pubkey: string }, 
     await requireOps(actor.pubkey, tx);
     await assertNotBlocked(actor.pubkey, tx);
     if (pubkey === actor.pubkey) throw AppError.conflict("you cannot block your own wallet");
+    const [operator] = await tx
+      .select({ pubkey: roleGrants.pubkey })
+      .from(roleGrants)
+      .where(and(eq(roleGrants.pubkey, pubkey), eq(roleGrants.role, "ops"), isNull(roleGrants.campaignId)))
+      .limit(1);
+    if (operator) throw AppError.conflict("this wallet is an operator. Take the role away with the script first, then block it");
     const block = { blockedAt: now, blockedReason: reason, blockedBy: actor.pubkey };
     const changed = await tx
       .insert(accounts)
@@ -105,6 +130,11 @@ export async function blockWallet(input: BlockInput, actor: { pubkey: string }, 
       .returning({ pubkey: accounts.pubkey });
     if (changed.length === 0) throw AppError.conflict("this wallet is already blocked");
     await tx.insert(accessLog).values({ id: newId("acl"), pubkey, role: null, action: "block", actorPubkey: actor.pubkey, via: "admin", reason, at: now });
+    // It may ask again once the block is lifted.
+    await tx
+      .update(funderRequests)
+      .set({ status: "rejected", decidedAt: now, decidedBy: actor.pubkey })
+      .where(and(eq(funderRequests.pubkey, pubkey), eq(funderRequests.status, "pending")));
     await revokeSessionsIn(pubkey, tx);
   });
 }
@@ -130,6 +160,10 @@ export interface BlockedWallet {
   blockedAt: Date;
   reason: string;
   blockedBy: string | null;
+  /** The X accounts it has or had, the latest first: none of them can be connected to another wallet (`heldByBlocked`). */
+  xUserIds: string[];
+  /** The campaigns this wallet funded that are not closed, newest first: the block holds them up. */
+  campaigns: Array<{ slug: string; title: string }>;
 }
 
 /** The admin page reads at most this many blocked wallets, newest block first. */
@@ -145,6 +179,30 @@ export async function blockedWallets(actor: { pubkey: string }, conn: Db): Promi
     .where(isNotNull(accounts.blockedAt))
     .orderBy(desc(accounts.blockedAt), desc(accounts.pubkey))
     .limit(BLOCKED_LIMIT + 1);
-  const wallets = rows.flatMap((r) => (r.blockedAt ? [{ pubkey: r.pubkey, blockedAt: r.blockedAt, reason: r.reason ?? "", blockedBy: r.blockedBy }] : []));
+  const held = await conn
+    .select({ pubkey: xAccountLinks.pubkey, xUserId: xAccountLinks.xUserId })
+    .from(xAccountLinks)
+    .where(inArray(xAccountLinks.pubkey, rows.map((r) => r.pubkey)))
+    .groupBy(xAccountLinks.pubkey, xAccountLinks.xUserId)
+    .orderBy(desc(max(xAccountLinks.linkedAt)), asc(xAccountLinks.xUserId));
+  const funded = await conn
+    .select({ funder: campaigns.funderPubkey, slug: campaigns.slug, title: campaigns.title })
+    .from(campaigns)
+    .where(and(inArray(campaigns.funderPubkey, rows.map((r) => r.pubkey)), isNotNull(campaigns.fundedAt), isNull(campaigns.closedAt)))
+    .orderBy(desc(campaigns.createdAt), asc(campaigns.id));
+  const wallets = rows.flatMap((r) =>
+    r.blockedAt
+      ? [
+          {
+            pubkey: r.pubkey,
+            blockedAt: r.blockedAt,
+            reason: r.reason ?? "",
+            blockedBy: r.blockedBy,
+            xUserIds: held.filter((x) => x.pubkey === r.pubkey).map((x) => x.xUserId),
+            campaigns: funded.filter((c) => c.funder === r.pubkey).map((c) => ({ slug: c.slug, title: c.title })),
+          },
+        ]
+      : [],
+  );
   return { wallets: wallets.slice(0, BLOCKED_LIMIT), cut: wallets.length > BLOCKED_LIMIT };
 }

@@ -1,53 +1,27 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { ArrowRight, ArrowUpRight } from "lucide-react";
-import { stageOf, xExploreNotice, type Stage } from "@/components/contributor-state";
+import { xExploreNotice } from "@/components/contributor-state";
 import { amount } from "@/components/site/amount";
-import type { BountyCardData } from "@/components/site/bounty-card";
+import { bountyCard } from "@/components/site/bounty-card-data";
 import { BountyGrid, RollingTotal } from "@/components/site/directory";
 import { axes, FONT } from "@/components/site/type";
 import { cx } from "@/components/ui/cx";
 import { shareMeta } from "@/lib/share-meta";
 import { publicEnv } from "@/config/public-env";
-import { prizeSum } from "@/domain/prizes";
+import { fundedByLine } from "@/domain/funded-by";
 import { xOutcomeSchema } from "@/domain/x-connect";
-import { formatDateShort, formatRelative, truncateMiddle } from "@/lib/format";
-import { publicDirectory, publicTotals, recentPayouts, type DirectoryRow } from "@/services/public-directory";
+import { formatRelative, truncateMiddle } from "@/lib/format";
+import { publicDirectory, publicTotals, recentPayouts } from "@/services/public-directory";
 
 export const dynamic = "force-dynamic";
 
-const description = `Escrow-funded bounties on ${publicEnv.networkName}. Do the task, get reviewed by a person, get paid in USDC.`;
+const description = `Escrow-funded bounties on ${publicEnv.networkName}. Do the task and post it on X, a person reviews it, and the winners are paid in USDC.`;
 export const metadata: Metadata = {
   title: "Open bounties",
   description,
   ...shareMeta("Open bounties", description),
 };
-
-const STAGE_LABEL: Record<Stage, string> = {
-  open: "Open",
-  closed: "Closed",
-  ended: "Deadline passed",
-  unfunded: "Not funded yet",
-};
-
-function card(c: DirectoryRow, now: Date): BountyCardData {
-  const stage = stageOf(c, now.getTime());
-  return {
-    slug: c.slug,
-    title: c.title,
-    team: c.team,
-    reward: amount(c.rewardAmount),
-    prizes: c.prizes ? { pool: amount(prizeSum(c.prizes)), places: c.prizes.length } : null,
-    budget: amount(c.budget),
-    paid: c.paid,
-    submissions: c.submissions,
-    open: c.open,
-    deadline: c.deadlineAt.toISOString(),
-    distance: formatRelative(c.deadlineAt, now),
-    status: STAGE_LABEL[stage],
-    dateLabel: formatDateShort(c.closedAt ?? c.deadlineAt),
-  };
-}
 
 /** Public campaign directory: no wallet needed to browse; one is asked for only on submit. */
 export default async function ExplorePage({ searchParams }: { searchParams: Promise<{ x?: string | string[] }> }) {
@@ -58,7 +32,8 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
   const notice = xExploreNotice(xOutcome.success ? xOutcome.data : null);
   const open = list.filter((c) => c.open);
   const past = list.filter((c) => !c.open);
-  const words = ["Open", "now."];
+  const fundedBy = fundedByLine(totals.ownCampaigns, totals.campaigns);
+  const words = open.length > 0 ? ["Open", "now"] : ["Bounties"];
 
   return (
     <div className="bg-canvas text-white">
@@ -75,13 +50,8 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
                 {words.map((w, i) => (
                   <span key={w} className="mr-[0.2em] inline-block overflow-y-clip -mt-[0.12em] pt-[0.12em] pb-[0.04em] align-top">
                     <span className="inline-block animate-rise" style={{ animationDelay: `${80 + i * 90}ms` }}>
-                      {i === 1 ? (
-                        <>
-                          now<span className="text-accent">.</span>
-                        </>
-                      ) : (
-                        w
-                      )}
+                      {w}
+                      {i === words.length - 1 ? <span className="text-accent">.</span> : null}
                     </span>
                     {/* The gap is a margin; this space is what a screen reader or a search engine reads between words. */}
                     {" "}
@@ -89,19 +59,22 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
                 ))}
               </h1>
             </div>
-            <dl className="grid min-w-[16rem] grid-cols-2 gap-x-8 gap-y-5 pb-3 sm:grid-cols-3">
-              <div className="col-span-2 flex flex-col-reverse sm:col-span-3">
-                <dt className="mt-2 font-mono text-[11px] uppercase tracking-[0.18em] text-white/55">USDC released</dt>
-                <dd className={`text-[clamp(3.5rem,7vw,5.5rem)] leading-[0.82] text-accent ${FONT}`} style={{ fontVariationSettings: axes(62, 900) }}>
-                  <RollingTotal value={amount(totals.paidAmount)} />
-                </dd>
-              </div>
-              <Stat label="Payouts" value={totals.payouts} />
-              <Stat label="Decisions on-chain" value={totals.decisions} />
-              <Stat label="Contributors paid" value={totals.paidContributors} />
-              <Stat label="Wallets registered" value={totals.registered} />
-              <Stat label="X accounts verified" value={totals.xVerified} />
-            </dl>
+            <div>
+              <dl className="grid min-w-[16rem] grid-cols-2 gap-x-8 gap-y-5 pb-3 sm:grid-cols-3">
+                <div className="col-span-2 flex flex-col-reverse sm:col-span-3">
+                  <dt className="mt-2 font-mono text-[11px] uppercase tracking-[0.18em] text-white/55">USDC released</dt>
+                  <dd className={`text-[clamp(3.5rem,7vw,5.5rem)] leading-[0.82] text-accent ${FONT}`} style={{ fontVariationSettings: axes(62, 900) }}>
+                    <RollingTotal value={amount(totals.paidAmount)} />
+                  </dd>
+                </div>
+                <Stat label="Payouts" value={totals.payouts} />
+                <Stat label="Decisions on-chain" value={totals.decisions} />
+                <Stat label="Contributors paid" value={totals.paidContributors} />
+                <Stat label="Wallets registered" value={totals.registered} />
+                <Stat label="X accounts connected" value={totals.xVerified} />
+              </dl>
+              {fundedBy ? <p className="max-w-[24rem] pb-3 text-[13px] leading-snug text-white/65">{fundedBy}</p> : null}
+            </div>
           </div>
           {notice ? (
             <p
@@ -118,15 +91,19 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
                 <p className={`text-4xl ${FONT}`} style={{ fontVariationSettings: axes(85, 850) }}>
                   No live campaigns yet.
                 </p>
-                <p className="mt-3 text-white/60">The first campaign appears here as soon as its budget is in escrow.</p>
+                <p className="mt-3 text-white/60">
+                  The first campaign appears here as soon as its budget is in escrow. <NextOne />
+                </p>
               </div>
             ) : (
               <>
-                <GroupHead title="Taking posts" count={open.length} note="Each card is a funded escrow; the slots are the posts it can still pay for." />
+                <GroupHead title="Taking posts" count={open.length} note="Each card is a funded escrow; a filled slot is a payout already made." />
                 {open.length === 0 ? (
-                  <p className="rounded-[30px] border border-dashed border-white/15 px-6 py-14 text-center text-white/60">No campaign is open right now.</p>
+                  <p className="rounded-[30px] border border-dashed border-white/15 px-6 py-14 text-center text-white/60">
+                    No campaign is open right now. <NextOne />
+                  </p>
                 ) : (
-                  <BountyGrid items={open.map((c) => card(c, now))} variant="open" />
+                  <BountyGrid items={open.map((c) => bountyCard(c, now))} variant="open" />
                 )}
               </>
             )}
@@ -138,7 +115,8 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-10 gap-y-4 border-y border-white/10 py-8">
           <p className="max-w-2xl text-[17px] leading-relaxed text-white/70">
             <span className="font-semibold text-white">New here?</span> Do the task and post it on X, then submit the link with a Stellar
-            {publicEnv.isMainnet ? "" : " testnet"} wallet. A person reviews it, and winners are paid from escrow in{publicEnv.isMainnet ? "" : " testnet"} USDC.
+            {publicEnv.isMainnet ? "" : " testnet"} wallet. A person reviews it, and after the deadline the funder picks the winners among the passes. They are
+            paid from escrow in{publicEnv.isMainnet ? "" : " testnet"} USDC.
             No wallet needed to look around.
           </p>
           <Link href="/#how" className="inline-flex min-h-11 items-center gap-2 rounded-full border border-white/20 px-5 text-sm font-semibold transition-colors hover:bg-white hover:text-black">
@@ -150,8 +128,8 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
       {past.length > 0 ? (
         <section className="px-5 py-20 sm:px-6">
           <div className="mx-auto max-w-6xl">
-            <GroupHead title="Ended" count={past.length} note="Closed or past their deadline. Every payout they made stays on chain." />
-            <BountyGrid items={past.map((c) => card(c, now))} variant="past" />
+            <GroupHead title="Not taking posts" count={past.length} note="Closed, past their deadline or stopped. Every payout they made stays on chain." />
+            <BountyGrid items={past.map((c) => bountyCard(c, now))} variant="past" />
           </div>
         </section>
       ) : null}
@@ -205,6 +183,19 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
         </div>
       </section>
     </div>
+  );
+}
+
+/** Where to hear of the next campaign while there is nothing to enter. */
+function NextOne() {
+  return (
+    <>
+      Follow{" "}
+      <a href="https://x.com/proofworkapp" target="_blank" rel="noreferrer" className="rounded-sm font-semibold text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">
+        @proofworkapp
+      </a>{" "}
+      on X for the next one.
+    </>
   );
 }
 

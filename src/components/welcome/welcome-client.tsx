@@ -7,66 +7,27 @@ import { Avatar } from "@/components/profile/avatar";
 import { formField, formLabel } from "@/components/profile-form";
 import { Button, buttonClasses } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
-import { PROFILE_LIMITS, safeNext, welcomePath } from "@/domain/profile";
-import { WELCOME_RETURN } from "@/domain/x-connect";
+import { useFormError, useSignedOut } from "@/components/use-form-error";
+import { WalletButton } from "@/components/wallet-button";
+import { XConnectLink } from "@/components/x-connect-link";
+import { PROFILE_LIMITS, welcomePath } from "@/domain/profile";
+import { connectPath, WELCOME_RETURN } from "@/domain/x-connect";
 import { shortKey } from "@/lib/format";
-
-/**
- * Where the welcome flow ends. The page carries it as `next` until the X step
- * leaves the site for Sign in with X, which brings back only the outcome, so
- * it is also kept for this tab in sessionStorage. A per-tab convenience: when
- * it is gone the flow ends on the campaign list.
- */
-const NEXT_KEY = "pw:welcome-next";
-
-function readStored(): string | null {
-  try {
-    return window.sessionStorage.getItem(NEXT_KEY);
-  } catch {
-    return null;
-  }
-}
-
-export function useWelcomeNext(fromPage: string): string {
-  const [next, setNext] = useState(fromPage);
-  useEffect(() => {
-    try {
-      if (fromPage !== "/") {
-        window.sessionStorage.setItem(NEXT_KEY, fromPage);
-        return;
-      }
-    } catch {
-      return;
-    }
-    const stored = readStored();
-    // Read after mount: the server render cannot see this tab's storage.
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- one read of browser-only state after hydration
-    if (stored) setNext(safeNext(stored));
-  }, [fromPage]);
-  return next;
-}
-
-function forgetNext() {
-  try {
-    window.sessionStorage.removeItem(NEXT_KEY);
-  } catch {
-    // Storage blocked: nothing was kept.
-  }
-}
+import { pageWallet } from "@/lib/page-wallet";
+import { fetchOrSay, MAYBE_SAVED } from "@/lib/send-json";
 
 /** Where the flow ends when nothing says otherwise. */
 const DEFAULT_END = "/explore";
 const endOf = (next: string) => (next === "/" ? DEFAULT_END : next);
 
 async function postLater(): Promise<void> {
-  const res = await fetch("/api/profile", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "later" }) });
+  const res = await fetchOrSay("/api/profile", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "later" }) });
   if (!res.ok) throw new Error(`request failed (${res.status})`);
 }
 
 /** "Skip setup" in the top bar: records that the wallet was asked, then leaves for where it came from. */
 export function SkipSetup({ next, asked }: { next: string; asked: boolean }) {
   const router = useRouter();
-  const end = useWelcomeNext(next);
   const [busy, setBusy] = useState(false);
   return (
     <button
@@ -77,8 +38,7 @@ export function SkipSetup({ next, asked }: { next: string; asked: boolean }) {
         void (asked ? Promise.resolve() : postLater())
           .catch(() => undefined)
           .finally(() => {
-            forgetNext();
-            router.push(endOf(end));
+            router.push(endOf(next));
             router.refresh();
           });
       }}
@@ -105,7 +65,7 @@ export function AccountPreview({ pubkey, name, bio, xConnected }: { pubkey: stri
             <Avatar pubkey={pubkey} className="size-16 shrink-0 rounded-[18px]" />
             <div className="min-w-0">
               <p
-                className={cx("truncate font-display text-[2rem] leading-[1.05]", shown ? "text-paper-ink" : "text-black/25")}
+                className={cx("truncate font-display text-[2rem] leading-[1.05]", shown ? "text-paper-ink" : "text-black/45")}
                 style={{ fontVariationSettings: '"wdth" 80, "wght" 880' }}
               >
                 {shown || "Your name"}
@@ -113,22 +73,22 @@ export function AccountPreview({ pubkey, name, bio, xConnected }: { pubkey: stri
               <p className="mt-1 font-mono text-[12px] text-black/55">{shortKey(pubkey)}</p>
             </div>
           </div>
-          <p className={cx("min-h-[3.2em] text-[14.5px] leading-relaxed", bio.trim() ? "text-black/75" : "text-black/30")}>
+          <p className={cx("min-h-[3.2em] text-[14.5px] leading-relaxed", bio.trim() ? "text-black/75" : "text-black/60")}>
             {bio.trim() || "A line about what you build or write."}
           </p>
           <div className="flex flex-wrap items-center gap-2 border-t border-black/10 pt-4">
             <span
               className={cx(
                 "inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-[12.5px] font-semibold",
-                xConnected ? "bg-black text-white" : "border border-dashed border-black/25 text-black/45",
+                xConnected ? "bg-black text-white" : "border border-dashed border-black/25 text-black/60",
               )}
             >
-              {xConnected ? "X verified ✓" : "X not connected"}
+              {xConnected ? "X connected ✓" : "X not connected"}
             </span>
           </div>
         </div>
       </div>
-      <figcaption className="mt-4 text-center text-[12.5px] text-white/60">This is how funders and reviewers see you.</figcaption>
+      <figcaption className="mt-4 text-center text-[12.5px] text-white/60">This card opens your public page.</figcaption>
     </figure>
   );
 }
@@ -138,7 +98,9 @@ type ErrorBody = { message?: string; details?: { issues?: Array<{ path: unknown[
 /**
  * Step 1: the public name and bio, with the card beside it. The private
  * fields (Telegram, city, country) are left to Settings; ones already saved
- * are sent back unchanged, since saving replaces the whole profile.
+ * are sent back unchanged, since saving replaces the whole profile. This page
+ * has no header with a wallet button, so when the sign-in has ended the step
+ * offers one itself.
  */
 export function NameStep({
   pubkey,
@@ -155,18 +117,19 @@ export function NameStep({
   initial: { displayName: string; bio: string; telegram: string; country: string; city: string };
 }) {
   const router = useRouter();
-  const end = useWelcomeNext(next);
   const [name, setName] = useState(initial.displayName);
   const [bio, setBio] = useState(initial.bio);
   const [busy, setBusy] = useState<"save" | "skip" | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useFormError();
+  const over = useSignedOut();
+  useEffect(() => pageWallet.set(pubkey), [pubkey]);
 
   async function save(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setBusy("save");
     setError(null);
     try {
-      const res = await fetch("/api/profile", {
+      const res = await fetchOrSay("/api/profile", {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ displayName: name, bio, telegram: initial.telegram, country: initial.country, city: initial.city }),
@@ -178,10 +141,10 @@ export function NameStep({
         setBusy(null);
         return;
       }
-      router.push(welcomePath("x", end));
+      router.push(welcomePath("x", next));
       router.refresh();
     } catch {
-      setError("The request did not reach Proofwork. Try again.");
+      setError(MAYBE_SAVED);
       setBusy(null);
     }
   }
@@ -191,7 +154,7 @@ export function NameStep({
     void (asked ? Promise.resolve() : postLater())
       .catch(() => undefined)
       .finally(() => {
-        router.push(welcomePath("x", end));
+        router.push(welcomePath("x", next));
         router.refresh();
       });
   }
@@ -216,7 +179,7 @@ export function NameStep({
         <label className="block">
           <span className="flex items-baseline justify-between">
             <span className={formLabel}>Bio</span>
-            <span className="font-mono text-[11px] text-white/40">
+            <span className="font-mono text-[11px] text-white/60">
               Optional · {bio.length}/{PROFILE_LIMITS.bio}
             </span>
           </span>
@@ -235,6 +198,7 @@ export function NameStep({
             {error}
           </p>
         ) : null}
+        {over ? <WalletButton pubkey={null} inlineError className="flex-wrap" /> : null}
         <div className="flex flex-wrap items-center gap-3 pt-2">
           <Button type="submit" busy={busy === "save"} busyLabel="Saving…" disabled={busy !== null || name.trim() === ""}>
             Continue <span aria-hidden="true">→</span>
@@ -250,24 +214,22 @@ export function NameStep({
   );
 }
 
-/** Step 2's way out to Sign in with X: a link, since the flow leaves the site by redirect. `next` is kept for the way back. */
-export function ConnectX({ next }: { next: string }) {
-  useWelcomeNext(next);
+/** Step 2's way out to Sign in with X, which brings `next` back with the outcome. */
+export function ConnectX({ wallet, next }: { wallet: string; next: string }) {
   return (
-    <a href={`/api/x/connect?slug=${WELCOME_RETURN}`} className={buttonClasses("primary", "md")}>
+    <XConnectLink href={connectPath(WELCOME_RETURN, wallet, next)} className={buttonClasses("primary", "md")}>
       <svg viewBox="0 0 24 24" className="size-4" fill="currentColor" aria-hidden="true" focusable="false">
         <path d="M17.75 3h3.07l-6.7 7.66L22 21h-6.17l-4.83-6.32L5.47 21H2.4l7.17-8.2L2 3h6.33l4.37 5.77L17.75 3Zm-1.08 16.17h1.7L7.4 4.74H5.58l11.09 14.43Z" />
       </svg>
       Connect X
-    </a>
+    </XConnectLink>
   );
 }
 
 /** A link to another welcome step that keeps where the flow ends. */
 export function StepLink({ step, next, variant = "primary", children }: { step: "x" | "done"; next: string; variant?: "primary" | "secondary"; children: React.ReactNode }) {
-  const end = useWelcomeNext(next);
   return (
-    <Link href={welcomePath(step, end)} className={buttonClasses(variant, "md")}>
+    <Link href={welcomePath(step, next)} className={buttonClasses(variant, "md")}>
       {children}
     </Link>
   );
@@ -275,10 +237,9 @@ export function StepLink({ step, next, variant = "primary", children }: { step: 
 
 /** The last step's way out: back to where the visitor signed in, or the campaign list. */
 export function FinishLink({ next }: { next: string }) {
-  const end = useWelcomeNext(next);
-  const to = endOf(end);
+  const to = endOf(next);
   return (
-    <Link href={to} onClick={forgetNext} className={buttonClasses("primary", "md")}>
+    <Link href={to} className={buttonClasses("primary", "md")}>
       {to === DEFAULT_END ? "Browse open campaigns" : "Continue where you were"} <span aria-hidden="true">→</span>
     </Link>
   );

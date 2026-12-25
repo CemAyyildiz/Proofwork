@@ -22,7 +22,7 @@ export default async function SealedReviewPage() {
 
   return (
     <div className="space-y-10 pb-24">
-      <PageHeader eyebrow="Experimental" title="Sealed dual review" description="Two assigned reviewers seal rubric v2 assessments in a zero-escrow Sub Rosa ReceiptOnly round, reveal together, then an authorized reviewer records the final Proofwork decision." />
+      <PageHeader eyebrow="Experimental" title="Sealed dual review" description="Two assigned reviewers seal rubric v2 assessments in a zero-escrow Sub Rosa ReceiptOnly round, reveal together, then Proofwork's founder wallet records the final decision." />
       <SealedReviewCreate candidates={candidates} />
       <section>
         <h2 className="font-display text-[clamp(1.5rem,2.4vw,2rem)] leading-none" style={{ fontVariationSettings: ax(85, 830) }}>

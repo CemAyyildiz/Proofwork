@@ -6,16 +6,33 @@ import { Logo } from "@/components/ui/logo";
 import { NetworkBadge } from "@/components/ui/network-badge";
 import { WorkspaceMenu, WorkspaceNav } from "@/components/workspace-nav";
 import { db } from "@/db/client";
-import { currentUser } from "@/lib/current-user";
+import { viewer, type CurrentUser } from "@/lib/current-user";
+import { log } from "@/lib/logger";
+import { within } from "@/lib/within";
 import { adminNav, campaignsNav } from "@/services/access";
 
 /**
  * The longest a page here may run. A page reads the database and, at most, Horizon
  * for a few seconds; when a database connection stalls (see DB_SILENCE_MS in
- * src/db/client.ts), the visitor gets an error after this many seconds instead of
+ * src/db/socket.ts), the visitor gets an error after this many seconds instead of
  * a blank tab for five minutes. Route handlers that sign and submit set their own.
  */
 export const maxDuration = 15;
+
+/** The longest a page waits for its menu. */
+const MENU_TIMEOUT_MS = 3_000;
+
+/** The workspace items that take a read of their own. Left out when the database cannot be read in time: the pages under this shell do not depend on them. */
+async function workspaceItems(user: CurrentUser | null): Promise<{ campaigns: "manage" | "request" | null; admin: boolean }> {
+  if (!user) return { campaigns: null, admin: false };
+  try {
+    const [campaigns, admin] = await within(Promise.all([campaignsNav(user, db), adminNav(user, db)]), MENU_TIMEOUT_MS);
+    return { campaigns, admin };
+  } catch (e) {
+    log.warn("workspace menu not read", { err: e instanceof Error ? e.message : String(e) });
+    return { campaigns: null, admin: false };
+  }
+}
 
 /**
  * Public shell: a solid black pill nav floating over full-bleed pages. Each
@@ -24,10 +41,9 @@ export const maxDuration = 15;
  * Menu button on phones, so the pill stays one row.
  */
 export default async function PublicLayout({ children }: { children: React.ReactNode }) {
-  const user = await currentUser();
-  const campaigns = user ? await campaignsNav(user, db) : null;
+  const user = await viewer();
+  const { campaigns, admin } = await workspaceItems(user);
   const reviewer = user?.roles.has("reviewer") ?? false;
-  const admin = user ? await adminNav(user, db) : false;
   const metrics = user?.roles.has("ops") ?? false;
   const workspace = campaigns !== null || reviewer || admin;
   return (

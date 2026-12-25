@@ -25,6 +25,10 @@ describe("amount", () => {
     expect(fromApiAmount(10.5)).toBe("10.5");
     expect(fromApiAmount(0)).toBe("0");
   });
+
+  it("takes no amount from the provider that no escrow can hold", () => {
+    for (const n of [-0.0000001, Number.NaN, Number.POSITIVE_INFINITY]) expect(() => fromApiAmount(n)).toThrow(`provider returned invalid amount ${n}`);
+  });
 });
 
 describe("what Trustless Work writes for a decimal", () => {

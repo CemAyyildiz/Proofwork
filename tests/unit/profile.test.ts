@@ -49,11 +49,13 @@ beforeAll(() => {
 });
 
 const route = await import("@/app/api/profile/route");
-const { default: PublicProfilePage } = await import("@/app/(public)/u/[pubkey]/page");
+const { default: PublicProfilePage, generateMetadata: publicMetadata } = await import("@/app/(public)/u/[pubkey]/page");
 const { default: ProfilePage } = await import("@/app/(workspace)/profile/page");
+const { default: WelcomePage } = await import("@/app/welcome/page");
+const { ConnectX } = await import("@/components/welcome/welcome-client");
 const { encodeSession } = await import("@/lib/session");
 const { needsProfile } = await import("@/services/auth");
-const { dismissPrompt, getOwnProfile, profileHeader, profileSchema, profileView, publicProfile, saveProfile } = await import("@/services/profile");
+const { dismissPrompt, eraseProfile, getOwnProfile, profileHeader, profileSchema, profileView, publicProfile, saveProfile } = await import("@/services/profile");
 
 let conn: Db;
 let close: () => Promise<void>;
@@ -169,6 +171,12 @@ describe("saveProfile and dismissPrompt", () => {
     await expect(dismissPrompt({ pubkey: "" }, conn)).rejects.toMatchObject({ code: "UNAUTHENTICATED" });
   });
 
+  it("names the fields it refuses, and stores nothing", async () => {
+    const refused = saveProfile({ ...FULL, displayName: "", telegram: "no spaces please" } as never, { pubkey: ME }, conn);
+    await expect(refused).rejects.toMatchObject({ code: "VALIDATION", details: { issues: [expect.objectContaining({ path: ["displayName"] }), expect.objectContaining({ path: ["telegram"] })] } });
+    expect(await row(ME)).toBeNull();
+  });
+
   it("Later stores a row with no name and leaves a saved profile alone", async () => {
     await dismissPrompt({ pubkey: ME }, conn);
     const r = await row(ME);
@@ -178,6 +186,18 @@ describe("saveProfile and dismissPrompt", () => {
     await saveProfile(FULL, { pubkey: OTHER }, conn);
     await dismissPrompt({ pubkey: OTHER }, conn);
     expect((await getOwnProfile(OTHER, conn))?.displayName).toBe("Ada");
+  });
+});
+
+describe("eraseProfile", () => {
+  it("leaves the wallet and two dates, nothing that was typed", async () => {
+    await saveProfile(profileSchema.parse(FULL), { pubkey: ME }, conn);
+    const asked = (await row(ME))?.promptedAt;
+    await eraseProfile({ pubkey: ME }, conn);
+    const left = (await row(ME)) ?? {};
+    // Read from the row, so that a column added later has to be erased as well.
+    expect(Object.entries(left).filter(([, value]) => value !== null).map(([column]) => column).sort()).toEqual(["promptedAt", "pubkey", "updatedAt"]);
+    expect(left).toMatchObject({ pubkey: ME, promptedAt: asked });
   });
 });
 
@@ -275,9 +295,20 @@ describe("/profile settings", () => {
     expect(await page({ erased: "1" })).toContain("Profile fields erased.");
   });
 
-  it("never offers Later in settings: skipping belongs to the welcome flow", async () => {
+  it("says that the fields were erased only while they are, whatever the address says", async () => {
     as(ME);
-    expect(await page({})).not.toContain(">Later<");
+    const fields = { displayName: "Ada", telegram: "ada_writes" };
+    await saveProfile(fields, { pubkey: ME }, conn);
+    expect(await page({ erased: "1" })).not.toContain("Profile fields erased.");
+    await eraseProfile({ pubkey: ME }, conn);
+    expect(await page({ erased: "1" })).toContain("Profile fields erased.");
+    await saveProfile(fields, { pubkey: ME }, conn);
+    expect(await page({ erased: "1" })).not.toContain("Profile fields erased.");
+  });
+
+  it("offers no skip in settings: that belongs to the welcome flow", async () => {
+    as(ME);
+    expect(await page({})).not.toMatch(/skip/i);
   });
 });
 
@@ -529,12 +560,16 @@ describe("profileView", () => {
       ["eligible", await campaign({ prizes: ["5"] }), "decided"],
       ["no-prize", await campaign({ prizes: ["5"], closedAt: past }), "decided"],
       ["unpaid", await campaign({ closedAt: past }), "decided"],
+      ["settled", await campaign(), "decided"],
       ["waiting", await campaign(), "decided"],
     ] as const;
     for (const [i, [, campaignId, status]] of cases.entries()) {
       await conn.insert(submissions).values({ id: `st_${i}`, shortId: `st_${i}`, campaignId, contributorPubkey: ME, workUrl: `https://x.com/ada/status/3${i}`, status, submittedAt: new Date(Date.now() - i * 1000) });
     }
-    await conn.insert(payouts).values({ id: "p_st", submissionId: "st_0", amount: "5", place: 1, status: "approved" });
+    await conn.insert(payouts).values([
+      { id: "p_st", submissionId: "st_0", amount: "5", place: 1, status: "approved" },
+      { id: "p_settled", submissionId: "st_4", amount: "5", status: "failed" },
+    ]);
     const v = await profileView(ME, conn);
     expect(v.submissions.map((s) => s.standing)).toEqual(cases.map(([standing]) => standing));
     expect(v.submissions.every((s) => s.payout === null)).toBe(true);
@@ -594,7 +629,47 @@ describe("profileView", () => {
 describe("identity card and hub pages", () => {
   const renderU = async (pubkey: string) => renderToStaticMarkup((await PublicProfilePage({ params: Promise.resolve({ pubkey }) })) as ReactElement);
   const renderHub = async (tab?: string) => renderToStaticMarkup((await ProfilePage({ searchParams: Promise.resolve(tab ? { tab } : {}) })) as ReactElement);
+  const renderWelcome = async (params: Record<string, string> = {}) => renderToStaticMarkup((await WelcomePage({ searchParams: Promise.resolve(params) })) as ReactElement);
   const short = (k: string) => `${k.slice(0, 4)}…${k.slice(-4)}`;
+
+  it("promises the name only where it is shown: the public page, not a reviewer or a funder", async () => {
+    as(ME);
+    // Review is blind and the funder's board lists wallets, so neither ever sees a display name.
+    for (const html of [await renderWelcome(), await renderWelcome({ step: "done" }), await renderHub("settings")]) {
+      expect(html).not.toMatch(/(reviewers|funders)[^.<"]*see/i);
+      expect(html).toContain("public page");
+    }
+  });
+
+  it("the X step keeps where the visitor was going on the way to X", () => {
+    const html = renderToStaticMarkup(createElement(ConnectX, { wallet: ME, next: "/c/launch-1#submit" }));
+    expect(html).toContain(`href="/api/x/connect?slug=welcome&amp;wallet=${ME}&amp;next=%2Fc%2Flaunch-1%23submit"`);
+  });
+
+  it("the last step leads back to the campaign the visitor came from, in whatever tab it opens", async () => {
+    as(ME);
+    const html = await renderWelcome({ step: "done", next: "/c/launch-1#submit" });
+    expect(html).toContain('href="/c/launch-1#submit"');
+    expect(html).toContain("Continue where you were");
+    expect(await renderWelcome({ step: "done" })).toContain("Browse open campaigns");
+  });
+
+  it("explains a return to another browser to a visitor who is signed out there", async () => {
+    const said = "X brought you back in a different browser or after more than 10 minutes, so nothing is connected yet.";
+    expect(await renderWelcome({ step: "x", x: "elsewhere" })).toContain(said);
+    expect(renderToStaticMarkup((await ProfilePage({ searchParams: Promise.resolve({ tab: "settings", x: "elsewhere" }) })) as ReactElement)).toContain(said);
+    expect(await renderWelcome({})).not.toContain(said);
+  });
+
+  it("keeps the way out of the welcome on a phone's screen: the wordmark waits for a wider one", async () => {
+    as(ME);
+    const html = await renderWelcome();
+    const header = html.slice(html.indexOf("<header"), html.indexOf("</header>"));
+    expect(header).toContain("Skip setup");
+    // The mark alone below `sm`, the mark with the wordmark from `sm` up, as in the other two headers.
+    expect(header).toMatch(/<span class="sm:hidden"><span[^>]*><svg/);
+    expect(header).toMatch(/<span class="hidden sm:inline">/);
+  });
 
   it("shows a new named wallet one friendly line and a way in: no zeros, no stats row, no empty stub", async () => {
     await saveProfile({ displayName: "Ada" }, { pubkey: ME }, conn);
@@ -658,6 +733,19 @@ describe("identity card and hub pages", () => {
     expect(html).toContain('aria-label="Payouts"');
   });
 
+  it("says that a funded campaign has no payouts yet only until it is closed", async () => {
+    await saveProfile({ displayName: "Ada" }, { pubkey: ME }, conn);
+    await conn.insert(campaigns).values({
+      id: "c_f", slug: "funded-one", title: "Funded one", brief: "A brief long enough to pass validation.", rewardAmount: "5", budget: "100",
+      deadlineAt: new Date(Date.now() - 86_400_000), fundedAt: new Date(), funderPubkey: ME, disputeResolverPubkey: "G_DR",
+    });
+    expect(await renderU(ME)).toContain("<span>No payouts yet</span>");
+    await conn.update(campaigns).set({ closedAt: new Date() });
+    const closed = await renderU(ME);
+    expect(closed).toContain("<span>No payouts</span>");
+    expect(closed).not.toContain("No payouts yet");
+  });
+
   it("shows the owner of an unnamed wallet how to turn the page on; everyone else gets a 404", async () => {
     await dismissPrompt({ pubkey: ME }, conn);
     await expect(renderU(ME)).rejects.toThrow("NEXT_NOT_FOUND");
@@ -670,7 +758,18 @@ describe("identity card and hub pages", () => {
     expect(html).toContain('href="/profile?tab=settings"');
   });
 
-  it("says X verified, never a handle from a submitted link, and links the account by its ID", async () => {
+  it("names the wallet in the tab and to search engines only once its page is on", async () => {
+    const meta = (pubkey: string) => publicMetadata({ params: Promise.resolve({ pubkey }) });
+    expect(await meta(ME)).toEqual({ title: "Profile not found" });
+    as(ME);
+    expect(await meta(ME)).toEqual({ title: "Your public page", robots: { index: false } });
+    await saveProfile({ displayName: "Ada" }, { pubkey: ME }, conn);
+    const named = await meta(ME);
+    expect(named).toMatchObject({ title: "Ada", description: "Ada on Proofwork: approved work and USDC payouts on Stellar testnet." });
+    expect(named).not.toHaveProperty("robots");
+  });
+
+  it("says X connected, never a handle from a submitted link, and links the account by its ID", async () => {
     await saveProfile({ displayName: "Ada" }, { pubkey: ME }, conn);
     await conn.insert(xAccounts).values({ pubkey: ME, xUserId: "42", connectedAt: new Date(Date.now() - 60_000) });
     await conn.insert(campaigns).values({
@@ -687,7 +786,9 @@ describe("identity card and hub pages", () => {
     });
     await conn.insert(submissions).values({ id: "s_x", shortId: "s_x", campaignId: "c_x", contributorPubkey: ME, workUrl: "https://x.com/ada_writes/status/77", status: "decided" });
     const html = await renderU(ME);
-    expect(html).toContain("X verified");
+    expect(html).toContain("X connected");
+    // X's own badge is called "Verified"; the app only knows that the wallet connected the account.
+    expect(html).not.toMatch(/X verified/i);
     expect(html).not.toContain("@ada_writes");
     expect(html).toContain('href="https://x.com/i/user/42"');
     expect(html).toContain(short(ME));

@@ -36,6 +36,12 @@ describe("xCheck", () => {
     await expect(check([POST, AUTHOR], x)).resolves.toEqual({ exitCode: 1, lines: ["post not visible: X reports its author as protected or suspended"] });
   });
 
+  it("a repost by the expected account: exit 1, named as a repost", async () => {
+    const x = xWith();
+    x.addRepost("556", AUTHOR);
+    await expect(check(["556", AUTHOR], x)).resolves.toEqual({ exitCode: 1, lines: ["post found", "author matches the expected account", "it is a repost of another post, so the app refuses it"] });
+  });
+
   it("X failing: exit 3 with the adapter's step, reason and status", async () => {
     const x = xWith();
     x.failPosts();

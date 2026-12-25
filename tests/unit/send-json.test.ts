@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { dotDecimal } from "@/components/campaign-form";
-import { fetchOrSay, NOT_REACHED, sendJson } from "@/lib/send-json";
+import { fetchOrSay, NoAnswerError, sendJson } from "@/lib/send-json";
 
 const answer = (body: string, status = 200) => vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status })));
 
@@ -13,9 +13,11 @@ describe("sendJson", () => {
     expect(fetch).toHaveBeenCalledWith("/api/x", { method: "POST", headers: { "content-type": "application/json" }, body: '{"a":1}' });
   });
 
-  it("no answer at all says so, never the browser's own words", async () => {
+  it("no answer at all: it may have been saved all the same, so the page never says it did not arrive", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("Load failed"))));
-    await expect(sendJson("/api/x", {})).rejects.toThrow(NOT_REACHED);
+    const lost = sendJson("/api/x", {});
+    await expect(lost).rejects.toBeInstanceOf(NoAnswerError);
+    await expect(lost).rejects.toThrow("Proofwork did not answer, so this may or may not have been saved. Reload the page before you try again.");
   });
 
   it("a host's HTML error page is a sentence, not a parse error", async () => {
@@ -34,7 +36,9 @@ describe("sendJson", () => {
 describe("fetchOrSay", () => {
   it("replaces the browser's words and does not claim that nothing was sent", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("Load failed"))));
-    await expect(fetchOrSay("/api/x", {})).rejects.toThrow(/^Proofwork did not answer\. Check your connection\.$/);
+    const lost = fetchOrSay("/api/x", {});
+    await expect(lost).rejects.toBeInstanceOf(NoAnswerError);
+    await expect(lost).rejects.toThrow(/^Proofwork did not answer\. Check your connection\.$/);
   });
 });
 

@@ -1,12 +1,19 @@
 import { Address, Asset, FeeBumpTransaction, type Keypair, type Transaction, TransactionBuilder } from "@stellar/stellar-sdk";
-import { AppError } from "@/lib/errors";
-import { type ChainRoles, type DeployerPin, type Distribution, type EscrowCall, type ExpectedMilestone, guardEscrowXdr } from "../xdr-guard";
+import { oneAtATime, type Serialize } from "@/db/advisory-lock";
+import { AppError, isAppError } from "@/lib/errors";
+import { log } from "@/lib/logger";
+import { txMaxTime } from "@/lib/tx";
+import { assertNotAppended } from "../append";
+import { type ChainRoles, type DeployerPin, type Distribution, type EscrowCall, type ExpectedMilestone, guardEscrowXdr, readEscrowCall } from "../xdr-guard";
 import type {
+  AppendCheck,
+  BeforeSend,
   CampaignRoles,
   DeployInput,
   EscrowMilestone,
   EscrowPort,
   EscrowState,
+  LandedCall,
   MilestoneInput,
   OnChainEscrow,
   Submitted,
@@ -14,7 +21,8 @@ import type {
 } from "../port";
 import { fromApiAmount, toApiAmount, twStroops } from "../amount";
 import type { EscrowChainReader } from "../chain-read";
-import type { TxLandedReader } from "../horizon";
+import type { AccountReader, LandedOptions, NumberReader, TxLandedReader, TxReader, UsedNumber } from "../horizon";
+import { type SignatureGap, signatureGap } from "../signatures";
 import { cutText } from "../text";
 import { TrustlessWorkClient, type TwEscrowRead, type TwMilestoneWrite, type TwRoles } from "./client";
 
@@ -28,13 +36,34 @@ export interface TrustlessWorkAdapterOptions {
   networkPassphrase: string;
   /** Horizon's word on a transaction (`horizonTxLanded`). Without it `txSucceeded` refuses to answer. */
   txLanded?: TxLandedReader;
-  /** Whether an account can be paid the escrow's asset (`hasUsdcTrustline`). Without it `canReceive` refuses to answer. */
-  receiverReady?: (address: string) => Promise<boolean>;
+  /** Horizon's record of a transaction (`horizonTxRead`). Without it `readCall` and `txFailed` refuse to answer. */
+  txRead?: TxReader;
+  /** Which transaction used a sequence number (`horizonNumberRead`). Without it `usedNumber` refuses to answer. */
+  numberRead?: NumberReader;
+  /** Whether an account can take an amount of the escrow's asset (`canBePaid`). Without it `canReceive` refuses to answer. */
+  receiverReady?: (address: string, amount: string) => Promise<boolean>;
+  /** Horizon's body of an account (`horizonAccount`). Without it `signatureGap` cannot tell. */
+  accountBody?: AccountReader;
   /** The factory a deploy must call and the escrow code it may install. Without it deploys are refused. */
   deployer?: DeployerPin | null;
   /** Reads an escrow from the ledger, not from TW (`sorobanEscrowReader`): the source of every check that guards money. */
   chain: EscrowChainReader;
+  /**
+   * One lock per server account, held while one of its transactions is built,
+   * signed and sent. The app passes Postgres advisory locks, which hold across
+   * its server instances; without it only this adapter's own calls take turns.
+   */
+  turns?: Record<ServerKey, Serialize>;
+  /** Wait before a transaction refused over its sequence number is built again: about one ledger. */
+  retryMs?: number;
+  /** How often, and with what pause, `waitUntil` asks; `noneAfterMs` into the wait it asks no more. */
+  wait?: { tries: number; ms: number; noneAfterMs?: number };
+  /** Told of every provider transaction the guard refused, with the check that failed. */
+  onRefused?: (refusal: { op: string; check: string }) => Promise<void>;
 }
+
+/** The two accounts the platform signs escrow transactions from. */
+type ServerKey = "admin" | "ops";
 
 /**
  * Trustless Work v1 multi-release implementation of EscrowPort (AD-1, AD-2).
@@ -50,13 +79,24 @@ export class TrustlessWorkAdapter implements EscrowPort {
   private readonly ops: Keypair;
   private readonly passphrase: string;
   private readonly txLanded: TxLandedReader | undefined;
-  private readonly receiverReady: ((address: string) => Promise<boolean>) | undefined;
+  private readonly txRead: TxReader | undefined;
+  private readonly numberRead: NumberReader | undefined;
+  private readonly receiverReady: TrustlessWorkAdapterOptions["receiverReady"];
+  private readonly accountBody: AccountReader | undefined;
   private readonly deployer: DeployerPin | null;
   /** USDC's Stellar Asset Contract on this network: the escrow's trustline and the token a fund moves. */
   private readonly usdcToken: string;
   private readonly chain: EscrowChainReader;
-  /** The code each escrow runs, by contract id. It cannot change after deploy (`codes.ts`), so it is read once. */
-  private readonly codes = new Map<string, string>();
+  private readonly turns: Record<ServerKey, Serialize>;
+  private readonly retryMs: number;
+  private readonly wait: { tries: number; ms: number; noneAfterMs: number };
+  private readonly onRefused: TrustlessWorkAdapterOptions["onRefused"];
+  /**
+   * What the last ledger read of each escrow said of it. The code it runs
+   * cannot change after deploy (`codes.ts`); the number of its milestones only
+   * grows, and every money step reads the escrow before it builds.
+   */
+  private readonly known = new Map<string, { wasmHash: string; milestones: number }>();
 
   constructor(o: TrustlessWorkAdapterOptions) {
     this.client = o.client;
@@ -65,25 +105,44 @@ export class TrustlessWorkAdapter implements EscrowPort {
     this.ops = o.platformOps;
     this.passphrase = o.networkPassphrase;
     this.txLanded = o.txLanded;
+    this.txRead = o.txRead;
+    this.numberRead = o.numberRead;
     this.receiverReady = o.receiverReady;
+    this.accountBody = o.accountBody;
     this.deployer = o.deployer ?? null;
     this.usdcToken = new Asset("USDC", o.usdcIssuer).contractId(o.networkPassphrase);
     this.chain = o.chain;
+    this.turns = o.turns ?? { admin: oneAtATime(), ops: oneAtATime() };
+    this.retryMs = o.retryMs ?? 6_000;
+    this.wait = { tries: 10, ms: 1_500, noneAfterMs: 20_000, ...o.wait };
+    this.onRefused = o.onRefused;
   }
 
   /**
-   * The code `call` runs against, whose argument shapes the guard reads it
-   * by: for a deploy the pinned code it must install, otherwise the code the
-   * escrow's own contract instance runs on chain.
+   * The provider's XDR as a transaction, once it is exactly `call`. Its
+   * arguments are read by the shapes of the code it runs against: for a deploy
+   * the pinned code it must install, otherwise the code the escrow's own
+   * contract instance runs on chain.
    */
-  private async escrowCodeFor(call: EscrowCall): Promise<string> {
-    if (call.kind === "deploy") return call.deployer.wasmHash;
-    return this.codes.get(call.contractId) ?? (await this.readOnChain(call.contractId)).wasmHash;
+  private async inspected(unsignedXdr: string, call: EscrowCall): Promise<Transaction> {
+    try {
+      if (call.kind === "deploy") return guardEscrowXdr(unsignedXdr, this.passphrase, call, call.deployer.wasmHash);
+      const { wasmHash, milestones } = this.known.get(call.contractId) ?? seenOf(await this.readOnChain(call.contractId));
+      return guardEscrowXdr(unsignedXdr, this.passphrase, call, wasmHash, { lines: milestones });
+    } catch (e) {
+      const refusal = isAppError(e) ? e.details : undefined;
+      if (typeof refusal?.["op"] === "string" && typeof refusal["check"] === "string") {
+        await this.onRefused?.({ op: refusal["op"], check: refusal["check"] }).catch((err: unknown) => {
+          log.error("a refused escrow transaction could not be recorded", { err: err instanceof Error ? err.message : String(err) });
+        });
+      }
+      throw e;
+    }
   }
 
   /** The provider's XDR, handed on only once it is exactly `call`. */
   private async guarded(unsignedXdr: string, call: EscrowCall): Promise<string> {
-    guardEscrowXdr(unsignedXdr, this.passphrase, call, await this.escrowCodeFor(call));
+    await this.inspected(unsignedXdr, call);
     return unsignedXdr;
   }
 
@@ -204,8 +263,12 @@ export class TrustlessWorkAdapter implements EscrowPort {
    * the current escrow from the ledger, echo it back unchanged and add the
    * new entries.
    */
-  async appendMilestones(contractId: string, milestones: MilestoneInput[], roles: CampaignRoles): Promise<Submitted> {
+  async appendMilestones(contractId: string, milestones: MilestoneInput[], roles: CampaignRoles, beforeSend?: BeforeSend, check?: AppendCheck): Promise<Submitted> {
     if (milestones.length === 0) throw new AppError("VALIDATION", "no milestones to append");
+    return this.serverOp("admin", () => this.buildAppend(contractId, milestones, roles, check), beforeSend);
+  }
+
+  private async buildAppend(contractId: string, milestones: MilestoneInput[], roles: CampaignRoles, check?: AppendCheck): Promise<{ unsignedXdr: string; call: EscrowCall }> {
     const current = await this.readOnChain(contractId);
     if (current.roles.platformAdmin !== this.admin.publicKey()) {
       throw new AppError("ESCROW", "escrow platformAddress is not the configured platform admin key");
@@ -215,6 +278,8 @@ export class TrustlessWorkAdapter implements EscrowPort {
         throw new AppError("VALIDATION", "receiver cannot be the dispute resolver");
       }
     }
+    assertNotAppended(current.milestones, milestones);
+    check?.(current);
     const existing: TwMilestoneWrite[] = current.milestones.map(echoMilestone);
     const appended: TwMilestoneWrite[] = milestones.map((m) => ({
       description: cutText(m.description, 500),
@@ -239,7 +304,7 @@ export class TrustlessWorkAdapter implements EscrowPort {
       ...current.milestones.map(expectedExisting),
       ...milestones.map((m, i) => ({ description: appended[i]?.description ?? "", amount: twStroops(m.amount), receiver: m.receiver, evidence: "", flags: {} })),
     ];
-    return this.signAndSubmit(res.unsignedTransaction, this.admin, {
+    const call: EscrowCall = {
       kind: "append_milestones",
       source: this.admin.publicKey(),
       contractId,
@@ -255,32 +320,41 @@ export class TrustlessWorkAdapter implements EscrowPort {
         trustline: this.usdcToken,
         milestones: expected,
       },
-    });
+    };
+    return { unsignedXdr: res.unsignedTransaction, call };
   }
 
-  async markDelivered(contractId: string, updates: Array<{ index: number; evidence: string }>): Promise<Submitted[]> {
+  async markDelivered(contractId: string, updates: Array<{ index: number; evidence: string }>, beforeSend?: BeforeSend): Promise<Submitted[]> {
     if (updates.length === 0) throw new AppError("VALIDATION", "no milestones to mark");
     const out: Submitted[] = [];
     for (const u of updates) {
       const change = { status: "completed", evidence: cutText(u.evidence, 500) };
-      const res = await this.client.changeMilestoneStatus({
-        contractId,
-        serviceProvider: this.ops.publicKey(),
-        milestoneIndex: String(u.index),
-        newStatus: change.status,
-        newEvidence: change.evidence,
-      });
-      out.push(await this.signAndSubmit(res.unsignedTransaction, this.ops, { kind: "mark_delivered", source: this.ops.publicKey(), contractId, index: u.index, ...change }));
+      const build = async () => {
+        const res = await this.client.changeMilestoneStatus({
+          contractId,
+          serviceProvider: this.ops.publicKey(),
+          milestoneIndex: String(u.index),
+          newStatus: change.status,
+          newEvidence: change.evidence,
+        });
+        const call: EscrowCall = { kind: "mark_delivered", source: this.ops.publicKey(), contractId, index: u.index, ...change };
+        return { unsignedXdr: res.unsignedTransaction, call };
+      };
+      out.push(await this.serverOp("ops", build, beforeSend));
     }
     return out;
   }
 
-  async approveMilestones(contractId: string, milestoneIndexes: number[]): Promise<Submitted[]> {
+  async approveMilestones(contractId: string, milestoneIndexes: number[], beforeSend?: BeforeSend): Promise<Submitted[]> {
     if (milestoneIndexes.length === 0) throw new AppError("VALIDATION", "no milestones to approve");
     const out: Submitted[] = [];
     for (const i of milestoneIndexes) {
-      const res = await this.client.approveMilestone({ contractId, approver: this.ops.publicKey(), milestoneIndex: String(i) });
-      out.push(await this.signAndSubmit(res.unsignedTransaction, this.ops, { kind: "approve", source: this.ops.publicKey(), contractId, index: i }));
+      const build = async () => {
+        const res = await this.client.approveMilestone({ contractId, approver: this.ops.publicKey(), milestoneIndex: String(i) });
+        const call: EscrowCall = { kind: "approve", source: this.ops.publicKey(), contractId, index: i };
+        return { unsignedXdr: res.unsignedTransaction, call };
+      };
+      out.push(await this.serverOp("ops", build, beforeSend));
     }
     return out;
   }
@@ -305,30 +379,84 @@ export class TrustlessWorkAdapter implements EscrowPort {
   async readOnChain(contractId: string): Promise<OnChainEscrow> {
     const e = await this.chain(contractId);
     if (e.contractId !== contractId) throw new AppError("ESCROW", "the ledger read answered for another escrow", { contractId });
-    this.codes.set(contractId, e.wasmHash);
+    this.known.set(contractId, seenOf(e));
     return e;
   }
 
-  async txSucceeded(txHash: string): Promise<boolean> {
+  async txSucceeded(txHash: string, o?: LandedOptions): Promise<boolean> {
     if (!this.txLanded) throw new AppError("ESCROW", "no transaction reader configured; cannot confirm a transaction landed");
-    return this.txLanded(txHash);
+    return this.txLanded(txHash, o);
   }
 
-  async canReceive(address: string): Promise<boolean> {
+  async txFailed(txHash: string): Promise<boolean> {
+    if (!this.txRead) throw new AppError("ESCROW", "no transaction reader configured; cannot read what became of a transaction");
+    return (await this.txRead(txHash))?.successful === false;
+  }
+
+  async usedNumber(account: string, sequence: string): Promise<UsedNumber | null> {
+    if (!this.numberRead) throw new AppError("ESCROW", "no transaction reader configured; cannot tell which transaction used a sequence number");
+    return this.numberRead(account, sequence);
+  }
+
+  async readCall(contractId: string, txHash: string): Promise<LandedCall | null> {
+    if (!this.txRead) throw new AppError("ESCROW", "no transaction reader configured; cannot read what a transaction did");
+    const tx = await this.txRead(txHash);
+    if (!tx?.successful) return null;
+    const { wasmHash } = this.known.get(contractId) ?? (await this.readOnChain(contractId));
+    const call = readEscrowCall(tx.envelopeXdr, this.passphrase, contractId, wasmHash);
+    return call && { ...call, at: tx.at };
+  }
+
+  async waitUntil(seen: () => Promise<boolean>): Promise<boolean> {
+    const { tries, ms, noneAfterMs } = this.wait;
+    const startedAt = Date.now();
+    for (let asked = 1; ; asked++) {
+      if (await seen()) return true;
+      if (asked >= tries || Date.now() - startedAt + ms >= noneAfterMs) return false;
+      await pause(ms);
+    }
+  }
+
+  async canReceive(address: string, amount: string): Promise<boolean> {
     if (!this.receiverReady) throw new AppError("ESCROW", "no account reader configured; cannot check a receiver");
-    return this.receiverReady(address);
+    return this.receiverReady(address, amount);
+  }
+
+  async signatureGap(signedXdr: string): Promise<SignatureGap | null> {
+    if (!this.accountBody) return null;
+    const tx = TransactionBuilder.fromXDR(signedXdr, this.passphrase);
+    return signatureGap(tx, await this.accountBody(tx instanceof FeeBumpTransaction ? tx.feeSource : tx.source));
   }
 
   /**
-   * A server key signs only what it was asked for: the one call `call`
-   * describes, from its own account, at a bounded fee. The provider builds
-   * the XDR, so it is read before it is signed, never signed blindly.
+   * One transaction from a server account. The key signs only what it was
+   * asked for: the one call `build` describes, from its own account, at a
+   * bounded fee. The provider builds the XDR, so it is read before it is
+   * signed, never signed blindly.
+   *
+   * It is built, signed and sent while no other one is from that account, in
+   * any campaign: two built together carry the same sequence number, and the
+   * network takes only one. A refusal over that number is still possible when
+   * the provider's node is behind; it is built once more.
    */
-  private async signAndSubmit(unsignedXdr: string, signer: Keypair, call: EscrowCall): Promise<Submitted> {
-    if (call.source !== signer.publicKey()) throw new AppError("INTERNAL", "server call described for another key");
-    const tx = signableCall(unsignedXdr, this.passphrase, call, await this.escrowCodeFor(call));
-    tx.sign(signer);
-    return this.submit(tx.toXDR());
+  private async serverOp(key: ServerKey, build: () => Promise<{ unsignedXdr: string; call: EscrowCall }>, beforeSend?: BeforeSend): Promise<Submitted> {
+    const signer = this[key];
+    return this.turns[key](async () => {
+      for (let again = false; ; again = true) {
+        const { unsignedXdr, call } = await build();
+        if (call.source !== signer.publicKey()) throw new AppError("INTERNAL", "server call described for another key");
+        const tx = await this.inspected(unsignedXdr, call);
+        tx.sign(signer);
+        await beforeSend?.(tx.hash().toString("hex"), txMaxTime(unsignedXdr, this.passphrase));
+        try {
+          return await this.submit(tx.toXDR());
+        } catch (e) {
+          if (again || !refusedOverSequence(e)) throw e;
+          log.warn("server transaction refused over its sequence number; building it again", { op: call.kind });
+          await pause(this.retryMs);
+        }
+      }
+    });
   }
 
   private assertPlatformConfig(e: OnChainEscrow): void {
@@ -347,9 +475,14 @@ export class TrustlessWorkAdapter implements EscrowPort {
   }
 }
 
-/** The provider's envelope, parsed and checked by `guardEscrowXdr` as exactly `call` on `escrowCode`, ready for `call.source` to sign. */
-export function signableCall(unsignedXdr: string, passphrase: string, call: EscrowCall, escrowCode: string): Transaction {
-  return guardEscrowXdr(unsignedXdr, passphrase, call, escrowCode);
+/** What `known` keeps of a ledger read. */
+const seenOf = (e: OnChainEscrow) => ({ wasmHash: e.wasmHash, milestones: e.milestones.length });
+
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** The network's bad-sequence refusal, wherever the provider puts it. Such a transaction is not on chain and never will be. */
+function refusedOverSequence(e: unknown): boolean {
+  return isAppError(e) && /bad_?seq/i.test(`${String(e.details?.["body"])} ${String(e.details?.["reason"])}`);
 }
 
 /** USDC amounts in stroops, as the contract receives them. */
@@ -428,8 +561,11 @@ function toTwRoles(r: EscrowState["roles"]): TwRoles {
 
 /**
  * The contract rejects a disputeResolver that also holds another role. We
- * additionally refuse a releaseSigner that is a platform key: money must
- * only move on the funder's signature.
+ * additionally refuse a releaseSigner that is a platform key, so that no
+ * release leaves without the funder's signature. That does not cover a
+ * dispute: a platform key may open one, and the resolver then decides where
+ * the disputed money goes. The two are therefore kept apart, the platform keys
+ * on the server and the resolver key off it (/custody and the README say so).
  */
 function assertRoleSeparation(r: TwRoles): void {
   const others = [r.approver, r.releaseSigner, r.serviceProvider, r.platformAddress];

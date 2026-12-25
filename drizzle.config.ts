@@ -3,7 +3,8 @@ import { defineConfig } from "drizzle-kit";
 // Migrations run as the tables' owner. The app's own DATABASE_URL is the restricted
 // `proofwork_app` role (migration 0024), which cannot alter the schema, so the owner's
 // URL is given separately; DATABASE_URL is the fallback where both are still one role.
-const url = process.env["MIGRATION_DATABASE_URL"] ?? process.env["DATABASE_URL"];
+// The template leaves the owner's line empty, which counts as not set.
+const url = process.env["MIGRATION_DATABASE_URL"]?.trim() || process.env["DATABASE_URL"]?.trim();
 if (!url) throw new Error("MIGRATION_DATABASE_URL or DATABASE_URL is required for drizzle-kit");
 // Host and database only, never the credentials: the last thing printed before a migration is where it goes.
 try {

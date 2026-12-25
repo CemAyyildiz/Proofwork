@@ -179,7 +179,7 @@ describe("custody and fees page", () => {
     expect(html).toContain("250 USDC of open budget");
     expect(html).toContain("Trustless Work protocol fee: 0.3%");
     expect(html).toContain("Proofwork platform fee: 0%");
-    expect(html).toContain("No payout leaves the escrow without your signature");
+    expect(html).toContain("No prize is released without your signature");
     // The sealed-review exception is only told where that mode is switched on.
     expect(html).not.toContain("founder-sealed");
   });

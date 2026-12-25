@@ -1,8 +1,11 @@
 diff --git a/dist/esm/src/utils/ConstantsUtil.js b/dist/esm/src/utils/ConstantsUtil.js
-index b6f6078..73010ec 100644
+index b6f6078..8376709 100644
 --- a/dist/esm/src/utils/ConstantsUtil.js
 +++ b/dist/esm/src/utils/ConstantsUtil.js
-@@ -3,7 +3,7 @@ export const ConstantsUtil = {
+@@ -1,9 +1,10 @@
++// Changed by Proofwork: the wallet list comes from the .com name, which networks that block .org let through.
+ export const ConstantsUtil = {
+     WC_NAME_SUFFIX: '.reown.id',
      WC_NAME_SUFFIX_LEGACY: '.wcn.id',
      BLOCKCHAIN_API_RPC_URL: 'https://rpc.walletconnect.org',
      PULSE_API_URL: 'https://pulse.walletconnect.org',

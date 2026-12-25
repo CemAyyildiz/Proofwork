@@ -12,6 +12,8 @@ interface NavItem {
   icon: ReactNode;
   /** True when this item owns the current pathname. */
   match: (pathname: string) => boolean;
+  /** How many things wait on this wallet there; left out at zero. */
+  waiting?: number;
 }
 
 const iconProps = {
@@ -127,23 +129,25 @@ export interface WorkspaceNavProps {
   admin: boolean;
   /** Metrics, listed after Admin: the `ops` wallet only (a dispute resolver also sees Admin, but metrics would be a 404 for it). */
   metrics?: boolean;
+  /** What waits beside Review and Admin; null when it could not be read. */
+  counts?: { review: number | null; admin: number | null } | undefined;
   /** "side" is the ≥ lg workspace rail with group headings; "top" is the compact row of the public top bar. Below lg the workspace uses `WorkspaceMenu`. */
   variant: "side" | "top";
   /** Include Home in the Public group. Off in the public top bar, where the logo already links home. */
   showPublic?: boolean;
 }
 
-type ItemProps = Pick<WorkspaceNavProps, "campaigns" | "reviewer" | "admin" | "metrics" | "showPublic">;
+type ItemProps = Pick<WorkspaceNavProps, "campaigns" | "reviewer" | "admin" | "metrics" | "counts" | "showPublic">;
 
 /**
  * The items a wallet sees, in the sidebar's two groups. Account leads the
  * Workspace group for any signed-in wallet (`campaigns` is non-null exactly
  * when one is signed in).
  */
-function navGroups({ campaigns, reviewer, admin, metrics = false, showPublic = true }: ItemProps): { workspace: NavItem[]; pub: NavItem[] } {
+function navGroups({ campaigns, reviewer, admin, metrics = false, counts, showPublic = true }: ItemProps): { workspace: NavItem[]; pub: NavItem[] } {
   const campaignsItem = campaigns === "manage" ? CAMPAIGNS : campaigns === "request" ? { ...CAMPAIGNS, label: "Run a campaign" } : null;
   const profile = campaigns !== null ? PROFILE : null;
-  const workspace = [profile, campaignsItem, reviewer ? REVIEW : null, admin ? ADMIN : null, admin && metrics ? METRICS : null].filter((i): i is NavItem => i !== null);
+  const workspace = [profile, campaignsItem, reviewer ? { ...REVIEW, waiting: counts?.review ?? 0 } : null, admin ? { ...ADMIN, waiting: counts?.admin ?? 0 } : null, admin && metrics ? METRICS : null].filter((i): i is NavItem => i !== null);
   return { workspace, pub: showPublic ? [EXPLORE, HOME] : [EXPLORE] };
 }
 
@@ -274,6 +278,16 @@ function GroupHeading({ children }: { children: string }) {
   return <p className="px-3 pb-1.5 pt-5 font-mono text-[10.5px] font-medium uppercase tracking-[0.2em] text-white/60 first:pt-1">{children}</p>;
 }
 
+/** The number beside an item with something waiting. Read out as "3 waiting". */
+function Waiting({ n }: { n: number | undefined }) {
+  if (!n) return null;
+  return (
+    <span className="ml-auto rounded-full bg-accent px-2 py-0.5 font-mono text-[11px] font-semibold leading-none text-accent-ink" style={{ fontVariationSettings: "normal" }}>
+      {n} <span className="sr-only">waiting</span>
+    </span>
+  );
+}
+
 /** Sidebar item: the current page carries the yellow marker. In the phone sheet the items are set in the display face. */
 function SideLink({ item, index, active, tall }: { item: NavItem; index: number; active: boolean; tall: boolean }) {
   return (
@@ -305,6 +319,7 @@ function SideLink({ item, index, active, tall }: { item: NavItem; index: number;
         </span>
       )}
       {item.label}
+      <Waiting n={item.waiting} />
     </Link>
   );
 }

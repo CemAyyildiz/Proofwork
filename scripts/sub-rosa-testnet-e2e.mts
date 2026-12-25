@@ -197,7 +197,6 @@ async function main(): Promise<void> {
     checks: {
       plaintextAbsentBeforeReveal: true,
       contractOverwriteObserved: duplicate.ok,
-      proofworkPinsFirstCommitment: true,
       unauthorizedCommitRejected: !unauthorized.ok,
       fixedFounderCreatorPair: true,
       roundOpenedByCampaignCreator: receipt.operator === creator.publicKey(),

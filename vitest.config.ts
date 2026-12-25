@@ -9,10 +9,12 @@ export default defineConfig({
     },
   },
   test: {
-    include: process.env["PROOFWORK_TESTNET"] ? ["tests/testnet/**/*.test.ts"] : ["tests/unit/**/*.test.ts"],
+    include: ["tests/unit/**/*.test.ts"],
     environment: "node",
     // Several PGlite instances in parallel workers starve each other and the run never ends; one file at a time takes ~2.5 min.
     fileParallelism: false,
-    testTimeout: process.env["PROOFWORK_TESTNET"] ? 120_000 : 10_000,
+    testTimeout: 10_000,
+    // Most hooks start a database (PGlite); on a busy machine the first one alone can take ten seconds.
+    hookTimeout: 30_000,
   },
 });

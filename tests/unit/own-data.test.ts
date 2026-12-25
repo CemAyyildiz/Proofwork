@@ -139,13 +139,14 @@ async function addSubmission(pubkey: string, campaignId: string, fields: Partial
   return id;
 }
 
-async function decide(submissionId: string, outcome: "PASS" | "FAIL"): Promise<string> {
+async function decide(submissionId: string, outcome: "PASS" | "FAIL", appealOf: string | null = null): Promise<string> {
   const id = `dec_${++seq}`;
   await conn.insert(decisions).values({
     id,
     submissionId,
     reviewerPubkey: REVIEWER,
     outcome,
+    appealOf,
     reasonCode: outcome === "PASS" ? "R00_PASS" : "R03_TASK",
     signals: {},
     note: "",
@@ -299,6 +300,33 @@ describe("/profile?tab=submissions", () => {
   });
 });
 
+describe("/profile?tab=submissions after a FAIL", () => {
+  const LINE = "You can ask for one re-review on the campaign page.";
+  const page = async () => text(renderToStaticMarkup((await ProfilePage({ searchParams: Promise.resolve({ tab: "submissions" }) })) as ReactElement));
+
+  it("says where a re-review can be asked, also after the deadline", async () => {
+    const c = await addCampaign(1, { deadlineAt: new Date(Date.now() - 60_000) });
+    await decide(await addSubmission(A, c), "FAIL");
+    as(A);
+    expect(await page()).toContain(LINE);
+  });
+
+  it("says nothing of it once the server would refuse one: closed, already used, sealed, or the post is gone", async () => {
+    await decide(await addSubmission(A, await addCampaign(1, { closedAt: new Date() })), "FAIL");
+    const twice = await addSubmission(A, await addCampaign(2));
+    await decide(twice, "FAIL", await decide(twice, "FAIL"));
+    const sealed = await addCampaign(3);
+    await conn.update(campaigns).set({ founderSealedReview: true }).where(eq(campaigns.id, sealed));
+    await decide(await addSubmission(A, sealed), "FAIL");
+    const gone = await addSubmission(A, await addCampaign(4));
+    await decide(gone, "FAIL");
+    await conn.update(submissions).set({ postRemovedAt: new Date() }).where(eq(submissions.id, gone));
+    as(A);
+    expect(await mySubmissions(A, conn)).toHaveLength(4);
+    expect(await page()).not.toContain(LINE);
+  });
+});
+
 describe("/profile?tab=submissions edited flag", () => {
   const render = async () => renderToStaticMarkup((await ProfilePage({ searchParams: Promise.resolve({ tab: "submissions" }) })) as ReactElement);
 
@@ -341,6 +369,15 @@ describe("own data export", () => {
     expect(JSON.stringify(data.submissions)).not.toContain("secondsTotal");
   });
 
+  it("holds the linked-wallet count the reviewer saw on each decision about the wallet's own posts", async () => {
+    await fillWallet(A, await addCampaign(1));
+    const [about] = (await ownData({ pubkey: A }, "testnet", conn)).submissions[0]!.decisions;
+    expect(about?.sharedFundingCount).toBeNull();
+    await conn.insert(reviewTimes).values({ decisionId: about!.id, secondsTotal: 42, secondsPerSignal: { R01: 7 }, sharedFundingCount: 3 });
+    const after = await ownData({ pubkey: A }, "testnet", conn);
+    expect(after.submissions[0]!.decisions[0]?.sharedFundingCount).toBe(3);
+  });
+
   it("holds wallet A's rows and none keyed to wallet B", async () => {
     const c = await addCampaign(1);
     const subA = await fillWallet(A, c);
@@ -381,6 +418,24 @@ describe("own data export", () => {
     expect(json).not.toContain(`Team ${B.slice(0, 4)}`);
     // The only other wallet is the reviewer that /verify already shows.
     expect(json).toContain(REVIEWER);
+  });
+
+  it("reads each row by the wallet's key, whichever wallet was stored first", async () => {
+    const day = (n: number) => new Date(Date.UTC(2026, 10, n));
+    const wallets = [Keypair.random().publicKey(), Keypair.random().publicKey()];
+    for (const [i, pubkey] of wallets.entries()) {
+      await conn.insert(accounts).values({ pubkey, firstSeenAt: day(i + 1), lastSeenAt: day(i + 1) });
+      await conn.insert(profiles).values({ pubkey, displayName: `wallet ${i}`, telegram: `tg_${i}`, city: `city ${i}` });
+      await conn.insert(xAccounts).values({ pubkey, xUserId: `x_${i}` });
+      await conn.insert(sessionRevocations).values({ pubkey, revokedBefore: day(i + 1) });
+    }
+    for (const [i, pubkey] of wallets.entries()) {
+      const data = await ownData({ pubkey }, "testnet", conn);
+      expect(data.profile).toMatchObject({ displayName: `wallet ${i}`, telegram: `tg_${i}`, city: `city ${i}` });
+      expect(data.account).toMatchObject({ firstSeenAt: day(i + 1) });
+      expect(data.xAccount).toMatchObject({ xUserId: `x_${i}` });
+      expect(data.sessionsRevokedBefore).toEqual(day(i + 1));
+    }
   });
 
   it("keeps only this wallet's X link history, not other wallets that held the same X account", async () => {

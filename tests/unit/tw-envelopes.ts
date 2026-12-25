@@ -1,4 +1,4 @@
-import { Account, Address, nativeToScVal, Networks, Operation, SorobanDataBuilder, TransactionBuilder, xdr } from "@stellar/stellar-sdk";
+import { Account, Address, type Memo, nativeToScVal, Networks, Operation, SorobanDataBuilder, TransactionBuilder, xdr } from "@stellar/stellar-sdk";
 import { ESCROW_CODES, ESCROW_FUNCTIONS, type Distribution, type EscrowCall, type ExpectedEscrow, type ExpectedMilestone, type Stroops } from "@/escrow/xdr-guard";
 
 /**
@@ -123,6 +123,10 @@ export interface Tamper {
   readWrite?: string[];
   /** Unix seconds the envelope expires at; 0 for none. TW sets about two minutes from building. */
   maxTime?: number;
+  minTime?: number;
+  memo?: Memo;
+  /** The source account's last used sequence number when TW builds; the envelope carries the next one. */
+  usedSequence?: string;
 }
 
 export function contractOf(call: EscrowCall): string {
@@ -140,10 +144,11 @@ export function envelopeFor(call: EscrowCall, t: Tamper = {}, token?: string, co
     xdr.LedgerKey.contractData(
       new xdr.LedgerKeyContractData({ contract: new Address(id).toScAddress(), key: xdr.ScVal.scvLedgerKeyContractInstance(), durability: xdr.ContractDataDurability.persistent() }),
     );
-  const b = new TransactionBuilder(new Account(t.source ?? call.source, "0"), { fee: t.fee ?? "100000", networkPassphrase: Networks.TESTNET })
+  const b = new TransactionBuilder(new Account(t.source ?? call.source, t.usedSequence ?? "0"), { fee: t.fee ?? "100000", networkPassphrase: Networks.TESTNET })
     .addOperation(Operation.invokeContractFunction({ contract, function: fn, args, auth, ...(t.opSource ? { source: t.opSource } : {}) }))
     .setSorobanData(new SorobanDataBuilder().setFootprint([instance(contract)], (t.readWrite ?? []).map(instance)).build())
-    .setTimebounds(0, t.maxTime ?? Math.floor(Date.now() / 1000) + 120);
+    .setTimebounds(t.minTime ?? 0, t.maxTime ?? Math.floor(Date.now() / 1000) + 120);
+  if (t.memo) b.addMemo(t.memo);
   if (t.extraOp) b.addOperation(Operation.manageData({ name: "t", value: "v" }));
   return b.build().toXDR();
 }

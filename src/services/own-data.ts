@@ -22,7 +22,7 @@ import { pubkeySchema } from "@/domain/wallet-auth";
 import { AppError } from "@/lib/errors";
 
 /**
- * Everything Proofwork stores keyed to one wallet, for that wallet to
+ * The records Proofwork keeps about one wallet, for that wallet to
  * download. Every read is filtered on the wallet's own key: its profile,
  * account row with any block and its reason, last sign-out, X binding and
  * link history, submissions with their decisions and payouts, funder
@@ -31,8 +31,9 @@ import { AppError } from "@/lib/errors";
  * it made as a reviewer. The only other wallets' data in it is what `/verify`
  * already shows publicly for a decision (the reviewer's wallet, the record
  * and its hash). The operator wallet that decided a request, changed a role
- * or blocked the wallet is left out. Sign-in challenges are not exported. All
- * reads share one read-only snapshot, so the parts agree with each other.
+ * or blocked the wallet is left out. Not exported, and named as such on
+ * `/data`: sign-in challenges, a decision still being written to Stellar, and
+ * the operator's side of a sealed review. All reads share one read-only snapshot, so the parts agree with each other.
  */
 export interface OwnData {
   format: "proofwork-own-data/1";
@@ -142,7 +143,8 @@ export interface OwnSubmission {
     removedAt: Date | null;
     withdrawnAt: Date | null;
   };
-  decisions: ExportedDecision[];
+  /** `sharedFundingCount`: how many other submissions in the campaign the reviewer was told come from wallets the same account created. Null when that was not checked. */
+  decisions: Array<ExportedDecision & { sharedFundingCount: number | null }>;
   payout: {
     id: string;
     place: number | null;
@@ -205,7 +207,14 @@ async function readOwnData(conn: Db, pubkey: string, network: string, now: Date)
     .where(eq(submissions.contributorPubkey, pubkey))
     .orderBy(asc(submissions.submittedAt), asc(submissions.id));
   const ids = subs.map((r) => r.s.id);
-  const ds = ids.length ? await conn.select(decisionColumns).from(decisions).where(inArray(decisions.submissionId, ids)).orderBy(asc(decisions.decidedAt), asc(decisions.id)) : [];
+  const ds = ids.length
+    ? await conn
+        .select({ ...decisionColumns, sharedFundingCount: reviewTimes.sharedFundingCount })
+        .from(decisions)
+        .leftJoin(reviewTimes, eq(reviewTimes.decisionId, decisions.id))
+        .where(inArray(decisions.submissionId, ids))
+        .orderBy(asc(decisions.decidedAt), asc(decisions.id))
+    : [];
   const ps = ids.length ? await conn.select().from(payouts).where(inArray(payouts.submissionId, ids)) : [];
 
   const requests = await conn

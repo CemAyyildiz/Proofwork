@@ -183,7 +183,7 @@ function revealedSubmission(round: Awaited<ReturnType<typeof prepared>>, reviewe
 
 describe("sealed dual review", () => {
   it("keeps founder-sealed submissions out of the ordinary queue and rejects direct decisions", async () => {
-    await expect(reviewQueue(conn, new Set())).resolves.toEqual([]);
+    await expect(reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn, new Set())).resolves.toEqual([]);
     await expect(
       decide(
         {

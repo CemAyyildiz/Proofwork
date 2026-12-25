@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DISCLOSURE } from "./disclosure";
 
 /**
  * The six-signal rubric (SOW Deliverable 2). Each signal is a yes/no answer
@@ -25,7 +26,7 @@ export const SIGNALS = [
     question: "is this a real, established account rather than a throwaway?",
     failsWhen: "Created just before or during the campaign, no post history, default avatar or throwaway handle pattern.",
     v2Guidance:
-      "The app has already checked that the connected X account wrote this post, and that this X account is linked to no other wallet. Judge only whether the account itself is established.",
+      "The app has already checked that the connected X account wrote this post, and that no other wallet is connected to it now. Judge only whether the account itself is established.",
   },
   {
     id: "content_original",
@@ -70,6 +71,14 @@ export const SIGNALS = [
   },
 ] as const;
 
+/**
+ * What the guide says under "Follows the brief" about labelling the post: the
+ * line contributors read, so a labelled post is not taken for spam and a
+ * missing label is not held against a post whose brief never asked for one.
+ * Not part of rubric v2: no signal, question or fail text changes. The README quotes it.
+ */
+export const DISCLOSURE_GUIDANCE = `Contributors are told: "${DISCLOSURE}" A label is no sign of spam. A missing label is a reason to answer no only when the brief asks for one.`;
+
 export type SignalId = (typeof SIGNALS)[number]["id"];
 export type ReasonCode = "R00_PASS" | (typeof SIGNALS)[number]["failCode"];
 export type Outcome = "PASS" | "FAIL";
@@ -80,6 +89,17 @@ export const signalsSchema = z.object(
   Object.fromEntries(SIGNALS.map((s) => [s.id, z.boolean()])) as Record<SignalId, z.ZodBoolean>,
 );
 export type Signals = z.infer<typeof signalsSchema>;
+
+/** A reviewer's answers while they are being given: null until that question is answered. */
+export type Answers = Record<SignalId, boolean | null>;
+
+/** Where every review starts: nothing is answered for the reviewer. */
+export const UNANSWERED: Answers = Object.fromEntries(SIGNALS.map((s) => [s.id, null])) as Answers;
+
+/** The answers as a decision records them, or null while a question is still open. */
+export function completeSignals(answers: Answers): Signals | null {
+  return SIGNALS.every((s) => answers[s.id] !== null) ? (answers as Signals) : null;
+}
 
 /** Longest time one signal can plausibly take on a card: a day. */
 export const MAX_SIGNAL_SECONDS = 24 * 3600;

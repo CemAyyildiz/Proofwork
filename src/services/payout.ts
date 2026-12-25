@@ -1,21 +1,23 @@
 import "server-only";
-import { and, asc, desc, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { campaignIntakeLock } from "@/db/advisory-lock";
+import { and, asc, desc, eq, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { campaignIntakeLock, withAdvisoryLock } from "@/db/advisory-lock";
 import { db, type Db } from "@/db/client";
 import { campaigns, decisions, escrowOps, payouts, sealedReviews, submissions, type Campaign, type Decision, type EscrowOp, type Payout, type Submission } from "@/db/schema";
-import { deadlinePassed } from "@/domain/campaign-status";
+import { deadlinePassed, NO_SUBMISSIONS } from "@/domain/campaign-status";
 import { prizeFor } from "@/domain/prizes";
-import { addAmounts, isTwAmount, toStroops } from "@/escrow/amount";
-import type { EscrowMilestone, EscrowPort } from "@/escrow/port";
+import { canonicalizeSubmissionUrl, postVersionUrl } from "@/domain/submission-url";
+import { addAmounts, fromStroops, isTwAmount, netOfFee, toStroops, twStroops } from "@/escrow/amount";
+import type { AppendCheck, EscrowMilestone, EscrowPort, EscrowState, LandedCall } from "@/escrow/port";
 import { AppError, isAppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import { APPROVE_TIME_BUDGET_MS } from "@/lib/duration";
 import { log } from "@/lib/logger";
-import { blockedContributor, blockState, walletBlocked } from "./moderation";
-import { approveKeyParts, deliverKeyParts } from "./op-keys";
+import { blockedAmong, blockedContributor, walletBlocked } from "./moderation";
+import { approveKeyParts, deliverKeyParts, releaseKeyParts } from "./op-keys";
 import { checkSubmissionPost, postDeleted, postRefusal } from "./post-check";
 import { xPostAuthorReader, type PostAuthorReader } from "./submission";
-import { campaignOwnedBy, campaignRoles, closeInFlight, findOp, opWasSent, prepareOp, recordServerOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
+import { countSubmissionsByCampaign } from "./submission-counts";
+import { assertAppendsSettled, assertNotClosing, beforeSending, campaignOwnedBy, campaignRoles, findOp, OpUnresolved, ownCloseShown, prepareOp, recordOutsideOp, recordOutsideStep, recordOwnStep, recordServerOp, showsClose, stepConflict, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
 
 /**
  * Payout pipeline (architecture §3.1), per approved submission:
@@ -25,8 +27,8 @@ import { campaignOwnedBy, campaignRoles, closeInFlight, findOp, opWasSent, prepa
  *                         →  platform approves milestone  (server key)
  *                         →  funder signs release-milestone-funds  (one wallet signature)
  *
- * Money only moves on the funder's signature; the release is the funder's
- * final approval. The DB mirrors chain state.
+ * The release is the funder's final approval, and no server key can make one.
+ * The DB mirrors chain state.
  */
 export interface FunderSubmissionRow {
   submission: Submission;
@@ -120,12 +122,47 @@ function milestoneOf(milestones: EscrowMilestone[], s: Submission): EscrowMilest
   return milestones.find((m) => m.description.startsWith(`${s.shortId} `) && m.receiver === s.contributorPubkey);
 }
 
+/**
+ * The post as a payout line names it: by its ID alone. The line stays public
+ * on Stellar for good, so the X handle in the submitted link is left out.
+ */
+const postLink = (s: Submission): string => postVersionUrl(s.postId ?? canonicalizeSubmissionUrl(s.workUrl).statusId);
+
+/** Whether a line is marked delivered with this submission's post. Lines written before carry the link as it was submitted. */
+const deliveredWith = (m: EscrowMilestone | undefined, s: Submission): boolean => m !== undefined && [postLink(s), s.workUrl].includes(m.evidence);
+
 async function readMilestone(escrow: EscrowPort, contractId: string, s: Submission): Promise<EscrowMilestone | undefined> {
   return milestoneOf((await escrow.readOnChain(contractId)).milestones, s);
 }
 
-/** Pipeline order; `failed` ranks below every step so any confirmed step supersedes it. */
-const STEP_RANK: Record<Payout["status"], number> = { failed: -1, milestone_added: 0, delivered: 1, approved: 2, released: 3 };
+/** A prize the escrow has and the node that answered does not show: one node of the RPC pool can be some ledgers behind another. */
+const notShownYet = (shortId: string) =>
+  new OpUnresolved(`the payout for ${shortId} is on Stellar, but the escrow does not show it yet. Reload the page in a minute and press again to go on from there`);
+
+/** The same for a release: nothing went out, so it is no step that waits for its transaction. */
+const notApprovedYet = (shortId: string) =>
+  new AppError("ESCROW", `the escrow does not show the approval of ${shortId} yet, so nothing was built. Reload the page in a minute and press Release again`);
+
+const RESOLVED = (shortId: string) => `${shortId} was settled on the escrow by the dispute resolver, so there is nothing left to pay from here`;
+
+/**
+ * Why a submission's milestone can no longer be paid from the app, or null.
+ * The escrow answers to its own roles, not to the app: a winner may dispute
+ * their milestone, the funder may release it from another client, and the
+ * resolver settles what is disputed.
+ */
+function offTheTable(m: EscrowMilestone, shortId: string): string | null {
+  if (m.released) return `${shortId} was already released on the escrow, outside Proofwork; write to @proofworkapp on X to have it recorded here`;
+  if (m.resolved) return RESOLVED(shortId);
+  if (m.disputed) return `${shortId} is in dispute on the escrow contract, so it cannot be paid until the dispute is settled`;
+  return null;
+}
+
+/** Payout states nothing follows: paid, or settled on the escrow without paying the contributor (`failed`, see `recordSettled`). */
+const SETTLED: Array<Payout["status"]> = ["released", "failed"];
+
+/** Pipeline order; a settled payout ranks above every step, so none is written over it. */
+const STEP_RANK: Record<Payout["status"], number> = { milestone_added: 0, delivered: 1, approved: 2, released: 3, failed: 3 };
 
 /** Move a payout to `to` only if it is behind it: the DB never walks back. */
 async function advancePayout(conn: Db, payoutId: string, to: "delivered" | "approved"): Promise<void> {
@@ -154,6 +191,14 @@ const PLACE_IN_DESCRIPTION = /^(\S+) #(\d+) /;
 function placeOf(m: EscrowMilestone): { shortId: string; place: number } | null {
   const match = PLACE_IN_DESCRIPTION.exec(m.description);
   return match?.[1] && match[2] ? { shortId: match[1], place: Number(match[2]) } : null;
+}
+
+/** The place a reward line names, null for a line without one. */
+const placeIn = (m: EscrowMilestone | undefined): number | null => (m && placeOf(m)?.place) ?? null;
+
+/** Refuses a pick that names another place than the one its submission holds already. */
+function assertOwnPlace(s: Submission, held: number | null, asked: number | null): void {
+  if (held !== asked) throw AppError.conflict(`${s.shortId} already holds ${held === null ? "a payout without a place" : `place ${held}`}`);
 }
 
 /**
@@ -244,6 +289,8 @@ interface ApprovalPlan {
   missing: FunderSubmissionRow[];
   /** Why the new picks were left out, thrown once the resumed ones are finished. */
   refusal: AppError | null;
+  /** Refuses when the escrow, as read, has no room for the picks in `missing`. */
+  assertRoom: AppendCheck;
   amountFor: (submissionId: string) => string;
   descriptionFor: (s: Submission) => string;
 }
@@ -270,7 +317,7 @@ async function planApproval(
   if (!c.escrowContractId || !c.fundedAt) throw AppError.conflict("campaign is not funded");
   if (c.closedAt) throw AppError.conflict("campaign is closed");
   // A close on its way to the chain would leave a milestone appended now unreleasable, as createSubmission refuses too.
-  if (await closeInFlight(campaignId, conn)) throw AppError.conflict("campaign is closing");
+  await assertNotClosing(campaignId, conn);
   const contractId = c.escrowContractId;
   const prizes = c.prizes;
   const winners = prizes !== null;
@@ -288,7 +335,7 @@ async function planApproval(
   };
   const descriptionFor = (s: Submission): string => {
     const place = placeOfPick.get(s.id) ?? null;
-    return place === null ? `${s.shortId} ${s.workUrl}` : `${s.shortId} #${place} ${s.workUrl}`;
+    return place === null ? `${s.shortId} ${postLink(s)}` : `${s.shortId} #${place} ${postLink(s)}`;
   };
   for (const id of unique) amountFor(id);
 
@@ -318,11 +365,22 @@ async function planApproval(
   const state = await escrow.readOnChain(contractId);
   if (outOfTime()) return null;
 
+  // Settled or disputed outside the app: approving it again could not get it paid.
+  for (const r of chosen) {
+    const own = milestoneOf(state.milestones, r.submission);
+    const why = own && !own.approved ? offTheTable(own, r.submission.shortId) : r.payout?.status === "failed" ? RESOLVED(r.submission.shortId) : null;
+    if (why) throw AppError.conflict(why);
+  }
+
   // X before any chain write: a post deleted since its PASS cannot win or be paid. An X error refuses with nothing changed.
   // A pick with a payout row or its milestone on chain is resumed as it is: refusing it would strand that milestone.
   // A refused new pick, or a blocked funder with new picks, leaves the new picks out; the resumed ones finish first.
   const isNew = (r: FunderSubmissionRow) => !r.payout && !milestoneOf(state.milestones, r.submission);
-  let refusal: AppError | null = chosen.some(isNew) && (await blockState(actor.pubkey, conn)) ? walletBlocked() : null;
+  let refusal = await blockRefusal(actor.pubkey, chosen.filter(isNew), conn);
+  // A close made here that nobody recorded yet: the funder ended the campaign, so what is left goes back to them.
+  if (!refusal && chosen.some(isNew) && (await ownCloseShown(campaignId, async () => showsClose(state), () => escrow, conn))) {
+    refusal = AppError.conflict("the campaign is already closed on the escrow, so no more prizes can be given. Press Close to record it");
+  }
   // A place given now is gone for a submission still waiting for its review or re-review, so new places wait for those.
   if (!refusal && winners && chosen.some(isNew)) {
     const inReview = await countInReview(campaignId, conn);
@@ -331,51 +389,77 @@ async function planApproval(
   for (const r of chosen) {
     if (refusal) break;
     if (!isNew(r)) continue;
-    refusal = (await blockState(r.submission.contributorPubkey, conn))
-      ? blockedContributor(r.submission.shortId)
-      : (postRefusal(await checkSubmissionPost(r.submission.id, postAuthor, conn), r.submission.shortId) ??
-        (await receiverRefusal(escrow, r.submission)));
+    refusal =
+      postRefusal(await checkSubmissionPost(r.submission.id, postAuthor, conn), r.submission.shortId) ??
+      (await receiverRefusal(escrow, r.submission, amountFor(r.submission.id)));
   }
   const run = refusal ? chosen.filter((r) => !isNew(r)) : chosen;
   const missing = run.filter((r) => !milestoneOf(state.milestones, r.submission));
 
   if (winners) {
-    // One place per submission and one submission per place, by the records and by the chain.
-    const held = heldPlaces(rows, state.milestones);
-    const shortIdOf = new Map(rows.map((r) => [r.submission.id, r.submission.shortId]));
+    // A submission holds one place: the one recorded or on the escrow already.
     for (const r of run) {
       const place = placeOfPick.get(r.submission.id) ?? null;
       const own = milestoneOf(state.milestones, r.submission);
-      const ownPlace = r.payout ? r.payout.place : own ? (placeOf(own)?.place ?? null) : undefined;
-      if (ownPlace !== undefined && ownPlace !== place) {
-        throw AppError.conflict(`${r.submission.shortId} already holds ${ownPlace === null ? "a payout without a place" : `place ${ownPlace}`}`);
-      }
-      const holder = place === null ? undefined : held.get(place);
-      if (holder !== undefined && holder !== r.submission.id) {
-        throw AppError.conflict(`place ${place} is already given to ${shortIdOf.get(holder) ?? "another submission"}`);
-      }
+      if (r.payout || own) assertOwnPlace(r.submission, r.payout ? r.payout.place : placeIn(own), place);
       if (own && !isTwAmount(toStroops(own.amount), amountFor(r.submission.id))) {
         throw AppError.conflict(`the milestone for ${r.submission.shortId} on chain pays ${own.amount}, not the prize for place ${place}`);
       }
     }
   }
 
-  if (missing.length > 0) {
+  const shortIdOf = new Map(rows.map((r) => [r.submission.id, r.submission.shortId]));
+  const assertPlacesFree = ({ milestones }: EscrowState, wanted: readonly FunderSubmissionRow[]) => {
+    const held = heldPlaces(rows, milestones);
+    for (const r of wanted) {
+      const place = placeOfPick.get(r.submission.id) ?? null;
+      const holder = place === null ? undefined : held.get(place);
+      if (holder !== undefined && holder !== r.submission.id) {
+        throw AppError.conflict(`place ${place} is already given to ${shortIdOf.get(holder) ?? "another submission"}`);
+      }
+    }
+  };
+  const assertRoom: AppendCheck = (current) => {
+    assertPlacesFree(current, missing);
+    if (missing.length === 0) return;
     // Budget check against what is actually still in escrow, for the new rewards only.
     // Milestone 0 is the campaign-close milestone (AD-2): it is never released,
     // only disputed at close, so its stroop is not owed to anyone. Counting it
     // left the last reward unpayable whenever the budget was an exact multiple.
-    const committed = state.milestones
+    const committed = current.milestones
       .filter((m, i) => i !== 0 && !m.released && !m.resolved)
-      .reduce((acc, m) => addAmounts(acc, m.amount), "0");
-    const needed = missing.reduce((acc, r) => addAmounts(acc, amountFor(r.submission.id)), "0");
-    // A budget TW floored by a stroop when it funded (`twStroops`) still pays its last prize: TW floors that milestone the same way.
-    const total = addAmounts(committed, needed);
-    if (toStroops(total) > toStroops(state.balance) && !isTwAmount(toStroops(state.balance), total)) {
-      throw AppError.conflict(`escrow balance ${state.balance} cannot cover ${needed} more in rewards`);
+      .reduce((acc, m) => acc + toStroops(m.amount), 0n);
+    const wanted = missing.map((r) => amountFor(r.submission.id));
+    // TW may write a prize one stroop short, and then the budget came one short too (`paysAllCut`): the least it can be is what has to fit.
+    const least = wanted.reduce((acc, amount) => acc + twStroops(amount).reduce((a, b) => (a < b ? a : b)), committed);
+    if (least > toStroops(current.balance)) {
+      throw AppError.conflict(`escrow balance ${current.balance} cannot cover ${wanted.reduce(addAmounts, "0")} more in rewards`);
     }
-  }
-  return { c, contractId, run, missing, refusal, amountFor, descriptionFor };
+  };
+  if (winners) assertPlacesFree(state, run);
+  assertRoom(state);
+  return { c, contractId, run, missing, refusal, assertRoom, amountFor, descriptionFor };
+}
+
+/** Why none of these new picks can be given a payout: the funder's wallet is blocked, or a contributor's. */
+async function blockRefusal(funder: string, picks: readonly FunderSubmissionRow[], conn: Db): Promise<AppError | null> {
+  if (picks.length === 0) return null;
+  const blocked = await blockedAmong([funder, ...picks.map((r) => r.submission.contributorPubkey)], conn);
+  if (blocked.has(funder)) return walletBlocked();
+  const theirs = picks.find((r) => blocked.has(r.submission.contributorPubkey));
+  return theirs ? blockedContributor(theirs.submission.shortId) : null;
+}
+
+/**
+ * What a delivery or an approval that did not go through says. Whatever
+ * stopped it, the prize was put on the escrow before it and its place is
+ * given: pressing again finds out how far it got and goes on from there.
+ */
+function halfApproved(e: unknown, shortId: string): unknown {
+  if (!isAppError(e)) return e;
+  const stands = `the payout for ${shortId} is on the escrow, but the next step of its approval`;
+  if (e instanceof OpUnresolved) return new OpUnresolved(`${stands} is not confirmed yet. Reload the page in a minute and press again to go on from there`, e.details);
+  return new AppError(e.code, `${stands} did not go through. Press again to go on from there`, e.details, { cause: e });
 }
 
 /** `e` with the ids of the picks this request finished on chain, so the page can say what landed. */
@@ -400,7 +484,8 @@ function withFinished(e: unknown, finished: readonly string[]): unknown {
  * whole approval. A pick that already has a payout row or its milestone on
  * chain is a resumed run: it is not re-checked, because refusing it would leave
  * that milestone unreleasable and the campaign unclosable. A new pick is also
- * refused when the funder or its contributor is blocked. A refused new pick
+ * refused when the funder or its contributor is blocked, which is asked once
+ * more right before the append is sent. A refused new pick
  * leaves every new pick out of the run: the resumed picks still finish, and
  * the refusal is thrown after them. A thrown error carries the ids of the
  * picks this request finished (`details.finished`).
@@ -443,18 +528,19 @@ async function approvePicks(
       log.warn("approve run stopped at its time budget", { campaignId, done: 0, remaining: all.length });
       return { appended: 0, txHash: "", remaining: all };
     }
-    const { c, contractId, run, missing, refusal, amountFor, descriptionFor } = plan;
+    const { c, contractId, run, missing, refusal, assertRoom, amountFor, descriptionFor } = plan;
     const placeOfPick = new Map(picks.map((p) => [p.submissionId, p.place]));
 
     let txHash = "";
     if (missing.length > 0) {
       await renew();
+      let size = 0;
       const res = await recordServerOp(
         {
           campaignId,
           kind: "append_milestones",
           keyParts: ["append", campaignId, ...missing.map((r) => r.submission.id).sort()],
-          run: () =>
+          run: (beforeSend) =>
             escrow.appendMilestones(
               contractId,
               missing.map((r) => ({
@@ -463,16 +549,24 @@ async function approvePicks(
                 receiver: r.submission.contributorPubkey,
               })),
               campaignRoles(c),
+              async (txHash, maxTime) => {
+                // X's answers and the wait for the platform's account take their time: a wallet can have been blocked since the picks were looked at.
+                const blocked = await blockRefusal(actor.pubkey, missing, conn);
+                if (blocked) throw blocked;
+                await beforeSend(txHash, maxTime, size);
+              },
+              (current) => {
+                assertRoom(current);
+                size = current.milestones.length + missing.length;
+              },
             ),
-          // Each milestone landed as asked: this submission's, paying its contributor (milestoneOf) exactly its amount.
+          // Each submission has its milestone. Whether that is the place and the prize asked for now is looked at below: an earlier try may have named others.
           verify: async () => {
             const { milestones } = await escrow.readOnChain(contractId);
-            return missing.every((r) => {
-              const m = milestoneOf(milestones, r.submission);
-              return m !== undefined && m.receiver === r.submission.contributorPubkey && isTwAmount(toStroops(m.amount), amountFor(r.submission.id));
-            });
+            return missing.every((r) => milestoneOf(milestones, r.submission) !== undefined);
           },
         },
+        escrow,
         conn,
       );
       txHash = res.txHash;
@@ -482,13 +576,18 @@ async function approvePicks(
     await renew();
     const after = await escrow.readOnChain(contractId);
     const plans: Array<{ row: FunderSubmissionRow; milestone: EscrowMilestone; payoutId: string }> = [];
-    for (const r of run) {
+    const own = run.map((r) => {
       const m = milestoneOf(after.milestones, r.submission);
-      if (!m) throw new AppError("ESCROW", `milestone for ${r.submission.shortId} not visible on chain`);
-      // A payout is recorded only against a milestone that pays exactly its amount.
+      // The escrow showed it a moment ago, to this run or to an earlier one.
+      if (!m) throw notShownYet(r.submission.shortId);
+      // A payout is recorded only against a milestone that names its place and pays exactly its amount.
+      if (c.prizes !== null) assertOwnPlace(r.submission, placeIn(m), placeOfPick.get(r.submission.id) ?? null);
       if (!isTwAmount(toStroops(m.amount), amountFor(r.submission.id))) {
         throw new AppError("ESCROW", `the milestone for ${r.submission.shortId} on chain pays ${m.amount}, not ${amountFor(r.submission.id)}`);
       }
+      return { r, m };
+    });
+    for (const { r, m } of own) {
       const [p] = await conn
         .insert(payouts)
         .values({
@@ -499,7 +598,7 @@ async function approvePicks(
           amount: amountFor(r.submission.id),
           status: "milestone_added",
         })
-        .onConflictDoUpdate({ target: payouts.submissionId, set: { milestoneIndex: m.index }, setWhere: ne(payouts.status, "released") })
+        .onConflictDoUpdate({ target: payouts.submissionId, set: { milestoneIndex: m.index }, setWhere: notInArray(payouts.status, SETTLED) })
         .returning({ id: payouts.id });
       if (!p) throw AppError.conflict(`${r.submission.shortId} is already paid`);
       plans.push({ row: r, milestone: m, payoutId: p.id });
@@ -521,25 +620,26 @@ async function approvePicks(
         }
         await renew();
         try {
-          if (!m.approved && m.evidence !== s.workUrl) {
+          if (!m.approved && !deliveredWith(m, s)) {
             await recordServerOp(
               {
                 campaignId,
                 kind: "mark_delivered",
                 keyParts: deliverKeyParts(campaignId, s.id),
-                run: async () => {
-                  const [sub] = await escrow.markDelivered(contractId, [{ index: m.index, evidence: s.workUrl }]);
+                run: async (beforeSend) => {
+                  const [sub] = await escrow.markDelivered(contractId, [{ index: m.index, evidence: postLink(s) }], beforeSend);
                   if (!sub) throw new AppError("ESCROW", "provider returned no transaction");
                   return sub;
                 },
-                verify: async () => (await readMilestone(escrow, contractId, s))?.evidence === s.workUrl,
+                verify: async () => deliveredWith(await readMilestone(escrow, contractId, s), s),
               },
+              escrow,
               conn,
             );
           }
           await advancePayout(conn, payoutId, "delivered");
         } catch (error) {
-          failures.push({ shortId: s.shortId, error });
+          failures.push({ shortId: s.shortId, error: halfApproved(error, s.shortId) });
           continue;
         }
 
@@ -555,20 +655,21 @@ async function approvePicks(
                 campaignId,
                 kind: "approve",
                 keyParts: approveKeyParts(campaignId, s.id),
-                run: async () => {
-                  const [sub] = await escrow.approveMilestones(contractId, [m.index]);
+                run: async (beforeSend) => {
+                  const [sub] = await escrow.approveMilestones(contractId, [m.index], beforeSend);
                   if (!sub) throw new AppError("ESCROW", "provider returned no transaction");
                   return sub;
                 },
                 verify: async () => (await readMilestone(escrow, contractId, s))?.approved === true,
               },
+              escrow,
               conn,
             );
           }
           await advancePayout(conn, payoutId, "approved");
           finished.push(s.id);
         } catch (error) {
-          failures.push({ shortId: s.shortId, error });
+          failures.push({ shortId: s.shortId, error: halfApproved(error, s.shortId) });
         }
       }
     } catch (e) {
@@ -590,44 +691,67 @@ async function approvePicks(
   });
 }
 
-/** A release is visible once the milestone reads back as released and the op's own transaction landed. */
+/** A release is visible once the milestone reads back as released. */
 function releaseVisible(escrow: EscrowPort, contractId: string, idx: number): Verify {
-  return async (res) => (await escrow.readOnChain(contractId)).milestones[idx]?.released === true && (await escrow.txSucceeded(res.txHash));
+  return async () => (await escrow.readOnChain(contractId)).milestones[idx]?.released === true;
 }
 
-/** A close is visible once the close milestone (index 0) reads back as disputed. */
 async function closeOnChain(escrow: EscrowPort, contractId: string): Promise<boolean> {
-  return (await escrow.readOnChain(contractId)).milestones[0]?.disputed === true;
+  return showsClose(await escrow.readOnChain(contractId));
 }
 
-/** A close is confirmed only under the hash of its own transaction, once that landed. */
-function closeVisible(escrow: EscrowPort, contractId: string): Verify {
-  return async (res) => (await closeOnChain(escrow, contractId)) && (await escrow.txSucceeded(res.txHash));
+/**
+ * What the escrow holds once it shows the close, or null when it cannot be
+ * read, or only by a node that is behind the last payment on record. Every
+ * prize is settled by then and only the return takes money out after it, so
+ * this is what goes back to the funder: money that was never part of the
+ * budget too. The close stands without it.
+ *
+ * An escrow that holds less than its prizes left of the budget was emptied, or
+ * begun to be, before the close was recorded here. What they left is then what
+ * went back.
+ */
+async function heldAtClose(escrow: EscrowPort, contractId: string, c: Campaign, conn: Db): Promise<string | null> {
+  try {
+    const state = await escrow.readOnChain(contractId);
+    const over = state.milestones.filter((m) => m.index !== 0 && (m.released || m.resolved));
+    const recorded = (await submissionsForFunder(c.id, conn)).flatMap(({ payout: p }) => (p && SETTLED.includes(p.status) ? [p.milestoneIndex] : []));
+    if (!showsClose(state) || recorded.some((i) => i !== null && !over.some((m) => m.index === i))) return null;
+    // What the prizes took: what the records say, and all of one whose end they do not know.
+    const { paidAmount, escrow: facts } = (await countSubmissionsByCampaign([c.id], conn)).get(c.id) ?? NO_SUBMISSIONS;
+    const taken = [paidAmount, facts.elsewhere, ...over.filter((m) => !recorded.includes(m.index)).map((m) => m.amount)].reduce(addAmounts, "0");
+    const left = c.fundedAt === null ? 0n : toStroops(c.budget) - toStroops(taken);
+    return left > toStroops(state.balance) ? fromStroops(left) : state.balance;
+  } catch (e) {
+    log.warn("escrow not readable right after its close; its balance is not kept", { contractId, err: e instanceof Error ? e.message : String(e) });
+    return null;
+  }
 }
 
-/** Mark the released milestone's payout (still `approved`) released with the op's tx hash. */
+/** Mark the released milestone's payout (still `approved`) released with the op's tx hash, and its submission paid. */
 function releaseConfirmed(campaignId: string, conn: Db): OnConfirmed {
-  return async (op: EscrowOp) => {
-    const idx = (op.payload as { milestoneIndex?: number | null }).milestoneIndex;
-    if (idx === null || idx === undefined) throw new AppError("INTERNAL", "operation has no milestone index");
-    const row = (
-      await conn
-        .select({ p: payouts })
-        .from(payouts)
-        .innerJoin(submissions, eq(submissions.id, payouts.submissionId))
-        .where(and(eq(submissions.campaignId, campaignId), eq(payouts.milestoneIndex, idx)))
-        .limit(1)
-    )[0];
-    if (!row) throw AppError.notFound("payout");
-    const moved = await conn
-      .update(payouts)
-      .set({ status: "released", releaseTxHash: op.txHash, releasedAt: new Date() })
-      .where(and(eq(payouts.id, row.p.id), eq(payouts.status, "approved")))
-      .returning({ id: payouts.id });
-    if (moved.length === 1 || row.p.status === "released") {
-      await conn.update(submissions).set({ status: "paid" }).where(eq(submissions.id, row.p.submissionId));
-    }
-  };
+  return (op: EscrowOp) =>
+    conn.transaction(async (tx) => {
+      const idx = (op.payload as { milestoneIndex?: number | null }).milestoneIndex;
+      if (idx === null || idx === undefined) throw new AppError("INTERNAL", "operation has no milestone index");
+      const row = (
+        await tx
+          .select({ p: payouts })
+          .from(payouts)
+          .innerJoin(submissions, eq(submissions.id, payouts.submissionId))
+          .where(and(eq(submissions.campaignId, campaignId), eq(payouts.milestoneIndex, idx)))
+          .limit(1)
+      )[0];
+      if (!row) throw AppError.notFound("payout");
+      const moved = await tx
+        .update(payouts)
+        .set({ status: "released", releaseTxHash: op.txHash, releasedAt: new Date() })
+        .where(and(eq(payouts.id, row.p.id), eq(payouts.status, "approved")))
+        .returning({ id: payouts.id });
+      if (moved.length === 1 || row.p.status === "released") {
+        await tx.update(submissions).set({ status: "paid" }).where(eq(submissions.id, row.p.submissionId));
+      }
+    });
 }
 
 /**
@@ -636,46 +760,64 @@ function releaseConfirmed(campaignId: string, conn: Db): OnConfirmed {
  * while closeInFlight, and prepareClose/confirmClose refuse while any
  * submission is pending or appealed (R1b2).
  */
-function closeConfirmed(campaignId: string, conn: Db): OnConfirmed {
-  return async () => {
-    await conn.update(campaigns).set({ closedAt: new Date() }).where(and(eq(campaigns.id, campaignId), isNull(campaigns.closedAt)));
-    await conn
-      .update(submissions)
-      .set({ status: "rejected" })
-      .where(and(eq(submissions.campaignId, campaignId), inArray(submissions.status, ["pending", "appealed"])));
+async function writeClose(campaignId: string, tx: Db): Promise<void> {
+  await tx.update(campaigns).set({ closedAt: new Date() }).where(and(eq(campaigns.id, campaignId), isNull(campaigns.closedAt)));
+  await tx
+    .update(submissions)
+    .set({ status: "rejected" })
+    .where(and(eq(submissions.campaignId, campaignId), inArray(submissions.status, ["pending", "appealed"])));
+}
+
+/**
+ * Close the campaign and keep on the close what the escrow held then
+ * (`escrowFacts`), once. Under the lock a post and a re-review are stored
+ * under: one of them is rejected here or finds the campaign closed.
+ */
+function closeConfirmed(c: Campaign, contractId: string, escrow: EscrowPort, conn: Db): OnConfirmed {
+  return async (op) => {
+    const held = await heldAtClose(escrow, contractId, c, conn);
+    await withAdvisoryLock(conn, campaignIntakeLock(c.id), async (tx) => {
+      await writeClose(c.id, tx);
+      if (held === null) return;
+      await tx
+        .update(escrowOps)
+        .set({ payload: sql`${escrowOps.payload} || ${JSON.stringify({ held })}::jsonb` })
+        .where(and(eq(escrowOps.id, op.id), sql`${escrowOps.payload}->'held' is null`));
+    });
   };
 }
 
 /**
- * Why `s`'s contributor cannot be paid now, or null. The trustline was checked
- * when the post was submitted, but a wallet can drop it or be merged away
- * since: its release would fail on chain, and a milestone that cannot be
- * released keeps the campaign from closing. A read that fails refuses too,
- * with nothing changed.
+ * Why `s`'s contributor cannot be paid `amount` now, or null. The wallet was
+ * checked when the post was submitted, but it can drop its trustline, fill it
+ * up or be merged away since: its release would fail on chain, and a milestone
+ * that cannot be released keeps the campaign from closing. A read that fails
+ * refuses too, with nothing changed.
  */
-async function receiverRefusal(escrow: EscrowPort, s: Submission): Promise<AppError | null> {
+async function receiverRefusal(escrow: EscrowPort, s: Submission, amount: string): Promise<AppError | null> {
   let ready: boolean;
   try {
-    ready = await escrow.canReceive(s.contributorPubkey);
+    ready = await escrow.canReceive(s.contributorPubkey, amount);
   } catch (e) {
     log.warn("receiver check failed", { shortId: s.shortId, err: e instanceof Error ? e.message : String(e) });
     return new AppError("LEDGER", `${s.shortId}: couldn't check the contributor's wallet on Stellar, try again`, undefined, { cause: e });
   }
-  return ready ? null : AppError.conflict(`${s.shortId}: the contributor's wallet has no USDC trustline now, so it cannot be paid`);
+  return ready ? null : AppError.conflict(`${s.shortId}: the contributor's wallet cannot take this payout now: it has no USDC trustline, or the trustline has no room for it`);
 }
 
 /**
  * A release goes by milestone index, so before one is built the escrow is
  * read on chain and the milestone at that index must be this submission's:
  * its description starts `<shortId> `, it pays the submission's contributor
- * and exactly the payout's amount. Anything else is refused and nothing is
- * built.
+ * and exactly the payout's amount, and it can still be released. Anything
+ * else is refused and nothing is built.
  */
-async function assertReleaseTarget(escrow: EscrowPort, contractId: string, idx: number, s: Submission, amount: string): Promise<void> {
+async function assertReleaseTarget(escrow: EscrowPort, contractId: string, idx: number, s: Submission, amount: string, unlessOurs: () => void): Promise<EscrowMilestone> {
   const m = (await escrow.readOnChain(contractId)).milestones[idx];
-  const wrong = !m
-    ? "missing"
-    : m.receiver !== s.contributorPubkey
+  // No milestone is ever taken off an escrow, and the approval saw this one.
+  if (!m) throw notApprovedYet(s.shortId);
+  const wrong =
+    m.receiver !== s.contributorPubkey
       ? "receiver"
       : !isTwAmount(toStroops(m.amount), amount)
         ? "amount"
@@ -686,6 +828,15 @@ async function assertReleaseTarget(escrow: EscrowPort, contractId: string, idx: 
     log.error("release refused: milestone on chain is not the payout's", { contractId, milestoneIndex: idx, shortId: s.shortId, check: wrong });
     throw new AppError("ESCROW", `milestone ${idx} on chain is not the payout for ${s.shortId}; nothing was built`);
   }
+  if (m.released) unlessOurs();
+  const settled = offTheTable(m, s.shortId);
+  if (settled) throw AppError.conflict(settled);
+  return m;
+}
+
+/** `e` with the post it is about in front: the provider names neither the post nor the milestone. */
+function aboutPost(e: unknown, shortId: string): unknown {
+  return isAppError(e) ? new AppError(e.code, `${shortId}: ${e.message}`, e.details, { cause: e }) : e;
 }
 
 /**
@@ -727,13 +878,21 @@ export async function prepareReleaseOp(
         {
           campaignId,
           kind,
-          keyParts: [kind, campaignId, idx],
-          build: async () => {
-            await assertReleaseTarget(escrow, contractId, idx, s, p.amount);
-            // A release to a wallet that lost its trustline fails on chain: refuse before the funder signs it.
-            const cannotPay = await receiverRefusal(escrow, s);
-            if (cannotPay) throw cannotPay;
-            const built = await escrow.buildRelease(contractId, c.releaseSignerPubkey ?? c.funderPubkey, [idx]);
+          keyParts: releaseKeyParts(campaignId, idx),
+          build: async (unlessOurs) => {
+            let m: EscrowMilestone;
+            try {
+              m = await assertReleaseTarget(escrow, contractId, idx, s, p.amount, unlessOurs);
+              // A release to a wallet that cannot take it fails on chain: refuse before the funder signs it.
+              const cannotPay = await receiverRefusal(escrow, s, netOfFee(p.amount));
+              if (cannotPay) throw cannotPay;
+            } catch (e) {
+              // One payout that cannot be made holds up the others of the selection. One that only waits does not need to be left out.
+              throw selected.length > 1 && isAppError(e) && e.code === "CONFLICT" && !(e instanceof OpUnresolved) ? AppError.conflict(`${e.message}; untick it to release the others`) : e;
+            }
+            const built = await escrow.buildRelease(contractId, c.releaseSignerPubkey ?? c.funderPubkey, [idx]).catch((e: unknown) => {
+              throw m.approved ? aboutPost(e, s.shortId) : notApprovedYet(s.shortId);
+            });
             const u = built[0];
             if (!u) throw new AppError("ESCROW", "provider returned no transaction");
             return { unsignedXdr: u.unsignedXdr, milestoneIndex: idx };
@@ -741,6 +900,7 @@ export async function prepareReleaseOp(
           verify: releaseVisible(escrow, contractId, idx),
           onConfirmed: releaseConfirmed(campaignId, conn),
         },
+        escrow,
         conn,
       ),
     );
@@ -765,23 +925,17 @@ export async function confirmReleaseOp(
   return { txHash: res.txHash, milestoneIndex: idx };
 }
 
+/** The posts the pages count as in review: a sealed one that can no longer be reviewed holds nothing up. */
+async function countInReview(campaignId: string, conn: Db): Promise<number> {
+  return (await countSubmissionsByCampaign([campaignId], conn)).get(campaignId)?.inReview ?? 0;
+}
+
 /**
  * Why a close cannot start yet, or null. An approve run between its append and
  * its payout upsert leaves reward milestones on chain that no payout row shows
  * yet; its lease covers that gap. Unselected PASS submissions (`decided`, no
  * payout) do not block: the remainder comes back to the funder.
  */
-async function countInReview(campaignId: string, conn: Db): Promise<number> {
-  return (
-    (
-      await conn
-        .select({ n: sql<number>`count(*)::int` })
-        .from(submissions)
-        .where(and(eq(submissions.campaignId, campaignId), inArray(submissions.status, ["pending", "appealed"])))
-    )[0]?.n ?? 0
-  );
-}
-
 async function closeBlocker(c: Campaign, conn: Db): Promise<string | null> {
   if (leaseLive(c)) return "payout run in progress";
   const inReview = await countInReview(c.id, conn);
@@ -801,59 +955,107 @@ function leaseLive(c: Campaign): boolean {
   return c.payoutLockUntil !== null && c.payoutLockUntil.getTime() > Date.now();
 }
 
-/** Refuses while unreleased payouts exist. */
-async function assertPayoutsSettled(c: Campaign, conn: Db): Promise<void> {
-  const open = await conn
-    .select({ id: payouts.id })
+/**
+ * Refuses while a payout is still to be made. Where the records say one is,
+ * the escrow decides: a milestone released or settled by the resolver outside
+ * the app has nothing left to release, and must not hold the close up until
+ * its transaction is recorded (`recordSettled`). A release of the app's own
+ * whose answer was lost is recorded here: once the campaign is closed no page
+ * offers Release any more. A prize in dispute does hold the close up: the
+ * remainder's sweep would take it along.
+ */
+async function assertPayoutsSettled(c: Campaign, contractId: string, escrow: EscrowPort, conn: Db): Promise<void> {
+  const recorded = await conn
+    .select({ s: submissions, status: payouts.status, idx: payouts.milestoneIndex })
     .from(payouts)
     .innerJoin(submissions, eq(submissions.id, payouts.submissionId))
-    .where(and(eq(submissions.campaignId, c.id), inArray(payouts.status, ["milestone_added", "delivered", "approved"])));
-  if (open.length > 0) throw AppError.conflict(`${open.length} payout(s) still unreleased; release or resolve them first`);
+    .where(and(eq(submissions.campaignId, c.id), notInArray(payouts.status, SETTLED)))
+    .orderBy(asc(payouts.milestoneIndex));
+  if (recorded.length === 0) return;
+  const { milestones } = await escrow.readOnChain(contractId);
+  const own = recorded.map(({ s, status, idx }) => ({ shortId: s.shortId, status, idx, m: milestoneOf(milestones, s) }));
+  const open = own.filter(({ m }) => !m?.released && !m?.resolved);
+  const disputed = open.filter(({ m }) => m?.disputed).map((o) => o.shortId);
+  if (disputed.length > 0) {
+    throw AppError.conflict(`${disputed.join(", ")} ${disputed.length === 1 ? "is" : "are"} in dispute on the escrow contract; the campaign can close once that is settled`);
+  }
+  // Its approval stopped half way: nothing can be released yet.
+  const started = open.filter((o) => o.status !== "approved").map((o) => o.shortId);
+  if (started.length > 0) {
+    const [are, them] = started.length === 1 ? ["is", "it"] : ["are", "them"];
+    throw AppError.conflict(`${started.join(", ")} ${are} on the escrow and not approved yet; approve ${them} again and release ${them}, then close`);
+  }
+  if (open.length > 0) throw AppError.conflict(`${open.length} approved payout(s) still unreleased; release them first`);
+  const outside: string[] = [];
+  for (const { shortId, idx, m } of own) {
+    const ours =
+      idx !== null &&
+      m?.released === true &&
+      (await recordOwnStep({ keyParts: releaseKeyParts(c.id, idx), verify: releaseVisible(escrow, contractId, idx), onConfirmed: releaseConfirmed(c.id, conn) }, escrow, conn).catch((e: unknown) => {
+        throw aboutPost(e, shortId);
+      }));
+    if (!ours) outside.push(shortId);
+  }
+  if (outside.length > 0) log.warn("payouts settled outside the app are not recorded", { campaignId: c.id, shortIds: outside });
+}
+
+/**
+ * The payout row of a reward milestone that is on chain without one: an
+ * approve run died between its append and its rows. The prize was won and is
+ * owed, even when its post was removed since.
+ */
+async function addMissingPayout(c: Campaign, m: EscrowMilestone, s: Submission, tx: Db): Promise<void> {
+  const place = placeOf(m)?.place ?? null;
+  const asked = c.prizes === null ? c.rewardAmount : place === null ? null : prizeFor(c.prizes, place);
+  const added = await tx
+    .insert(payouts)
+    .values({
+      id: newId("pay"),
+      submissionId: s.id,
+      milestoneIndex: m.index,
+      place: c.prizes === null ? null : place,
+      amount: asked !== null && isTwAmount(toStroops(m.amount), asked) ? asked : m.amount,
+      status: "milestone_added",
+    })
+    .onConflictDoNothing()
+    .returning({ id: payouts.id });
+  if (added.length === 0) return;
+  // As a row that had its payout when the post was removed: the removal is recorded, the pass stands.
+  await tx.update(submissions).set({ status: "decided" }).where(and(eq(submissions.id, s.id), eq(submissions.status, "rejected")));
+  log.warn("reward milestone on chain had no payout; recorded", { campaignId: c.id, shortId: s.shortId, milestoneIndex: m.index });
+}
+
+/** The submission a reward milestone belongs to: one that passed, or already has its payout. */
+function rewardedBy(m: EscrowMilestone, rows: readonly FunderSubmissionRow[]): FunderSubmissionRow | undefined {
+  const row = rows.find((r) => milestoneOf([m], r.submission));
+  return row && (row.payout || row.latest?.outcome === "PASS") ? row : undefined;
 }
 
 /**
  * Refuses while a reward milestone is open on chain, whatever the records
  * say: a close would leave the escrow with a milestone nobody can release and
- * a remainder nobody can return. An approve run that died between its append
- * and its payout rows leaves such a milestone. Its payout row is written here,
- * so the funder's page shows it as started and approving it again finishes it,
- * even when its post was removed since: it was won and is owed.
+ * a remainder nobody can return. A milestone without its payout row gets one
+ * here, so the funder's page shows it as started and approving it again
+ * finishes it.
  */
 async function assertRewardsSettled(c: Campaign, contractId: string, escrow: EscrowPort, conn: Db): Promise<void> {
-  const open = (await escrow.readOnChain(contractId)).milestones.filter((m, i) => i !== 0 && !m.released && !m.resolved && !m.disputed);
+  const { milestones } = await escrow.readOnChain(contractId);
+  await assertAppendsSettled(c.id, milestones.length, escrow, conn);
+  const open = milestones.filter((m, i) => i !== 0 && !m.released && !m.resolved);
   if (open.length === 0) return;
   const rows = await submissionsForFunder(c.id, conn);
   const unknown: number[] = [];
   for (const m of open) {
-    const row = rows.find((r) => milestoneOf([m], r.submission));
-    if (!row || (!row.payout && row.latest?.outcome !== "PASS")) {
-      unknown.push(m.index);
-      continue;
-    }
-    if (row.payout) continue;
-    const place = placeOf(m)?.place ?? null;
-    const asked = c.prizes === null ? c.rewardAmount : place === null ? null : prizeFor(c.prizes, place);
-    await conn.transaction(async (tx) => {
-      const added = await tx
-        .insert(payouts)
-        .values({
-          id: newId("pay"),
-          submissionId: row.submission.id,
-          milestoneIndex: m.index,
-          place: c.prizes === null ? null : place,
-          amount: asked !== null && isTwAmount(toStroops(m.amount), asked) ? asked : m.amount,
-          status: "milestone_added",
-        })
-        .onConflictDoNothing()
-        .returning({ id: payouts.id });
-      // As a row that had its payout when the post was removed: the removal is recorded, the pass stands.
-      if (added.length === 1) await tx.update(submissions).set({ status: "decided" }).where(and(eq(submissions.id, row.submission.id), eq(submissions.status, "rejected")));
-    });
-    log.warn("reward milestone on chain had no payout; recorded", { campaignId: c.id, shortId: row.submission.shortId, milestoneIndex: m.index });
+    const row = rewardedBy(m, rows);
+    // A second line for a post whose payout is settled at another one: no button here reaches it, however long one waits.
+    const second = row?.payout && SETTLED.includes(row.payout.status) && row.payout.milestoneIndex !== m.index;
+    if (!row || second) unknown.push(m.index);
+    else if (!row.payout) await conn.transaction((tx) => addMissingPayout(c, m, row.submission, tx));
   }
-  await assertPayoutsSettled(c, conn);
-  const which = unknown.length > 0 ? unknown : open.map((m) => m.index);
-  throw AppError.conflict(`milestone(s) ${which.join(", ")} still open in the escrow and not paid; contact the operator`);
+  await assertPayoutsSettled(c, contractId, escrow, conn);
+  if (unknown.length > 0) throw AppError.conflict(`milestone(s) ${unknown.join(", ")} still open in the escrow and not paid; contact the operator`);
+  // Each of them is settled by the records: the node that answered is behind the last payment.
+  throw new OpUnresolved("the escrow does not show the last payment yet. Reload the page in a minute and press again; nothing is signed until then");
 }
 
 /**
@@ -872,10 +1074,23 @@ async function assertWinnerDeadline(c: Campaign, conn: Db): Promise<void> {
   if (any.length > 0) throw AppError.conflict("a winner campaign with submissions closes after its deadline");
 }
 
-/** A close dispute that may have reached the chain. */
-async function priorClose(campaignId: string, conn: Db): Promise<boolean> {
-  const rows = await conn.select().from(escrowOps).where(and(eq(escrowOps.campaignId, campaignId), eq(escrowOps.kind, "dispute")));
-  return rows.some(opWasSent);
+const closeKeyParts = (campaignId: string) => ["dispute-close", campaignId];
+
+/**
+ * The funder closed the campaign with another client: the close milestone is
+ * in dispute on the escrow, and a second dispute of it would be refused there.
+ * Nothing is signed; the campaign is closed here under the lock a close is
+ * sent under. Which transaction did it is not known.
+ */
+async function recordOutsideClose(c: Campaign, held: string | null, conn: Db): Promise<void> {
+  await withAdvisoryLock(conn, campaignIntakeLock(c.id), async (tx) => {
+    await assertWinnerDeadline(c, tx);
+    const late = await closeBlocker(await campaignOwnedBy(c.id, c.funderPubkey, tx), tx);
+    if (late) throw AppError.conflict(late);
+    await recordOutsideStep({ campaignId: c.id, kind: "dispute", keyParts: closeKeyParts(c.id), payload: { milestoneIndex: 0, ...(held === null ? {} : { held }) } }, tx);
+    await writeClose(c.id, tx);
+  });
+  log.warn("campaign closed on the escrow outside the app; recorded", { campaignId: c.id });
 }
 
 /** Funder closes the campaign: disputes the close milestone so the resolver can sweep the remainder. */
@@ -883,32 +1098,45 @@ export async function prepareClose(campaignId: string, actor: { pubkey: string }
   const c = await campaignOwnedBy(campaignId, actor.pubkey, conn);
   if (!c.escrowContractId) throw AppError.conflict("campaign is not funded");
   if (c.closedAt) throw AppError.conflict("campaign already closed");
-  await assertWinnerDeadline(c, conn);
   const contractId = c.escrowContractId;
-  const blocker = await closeBlocker(c, conn);
-  // A close already on chain must still reconcile, even if review reopened
-  // while it was in flight; the confirmed close rejects what is still open.
-  if (blocker && !((await priorClose(campaignId, conn)) && (await closeLanded(escrow, contractId)))) {
-    throw AppError.conflict(blocker);
+  // A close the escrow shows already is only recorded. The app's own is, whatever came in or was reopened since: it
+  // rejects what is still open. One made with another client has to meet these rules too (`recordOutsideClose`).
+  if (!(await closeLanded(escrow, contractId))) {
+    await assertWinnerDeadline(c, conn);
+    const blocker = await closeBlocker(c, conn);
+    if (blocker) throw AppError.conflict(blocker);
   }
-  await assertPayoutsSettled(c, conn);
-  return prepareOp(
+  await assertPayoutsSettled(c, contractId, escrow, conn);
+  const prepared = await prepareOp(
     {
       campaignId,
       kind: "dispute",
-      keyParts: ["dispute-close", campaignId],
-      build: async () => {
+      keyParts: closeKeyParts(campaignId),
+      build: async (unlessOurs) => {
         // Here, after a close already sent was reconciled: that one is recorded whatever is open.
         await assertRewardsSettled(c, contractId, escrow, conn);
+        if (await closeLanded(escrow, contractId)) {
+          unlessOurs();
+          await recordOutsideClose(c, await heldAtClose(escrow, contractId, c, conn), conn);
+          throw stepConflict("confirmed", "the campaign was already closed on the escrow contract, outside Proofwork; it is recorded here now");
+        }
         const u = (await escrow.buildDispute(contractId, c.funderPubkey, [0]))[0];
         if (!u) throw new AppError("ESCROW", "provider returned no transaction");
         return { unsignedXdr: u.unsignedXdr, milestoneIndex: 0 };
       },
-      verify: closeVisible(escrow, contractId),
-      onConfirmed: closeConfirmed(campaignId, conn),
+      verify: () => closeOnChain(escrow, contractId),
+      onConfirmed: closeConfirmed(c, contractId, escrow, conn),
     },
+    escrow,
     conn,
   );
+  // A post, a re-review or an approval that began while this was built looks for the row written just now, under this
+  // lock or after its own claim, so one of the two sees the other. A wallet that sends what it signs would close over it.
+  await withAdvisoryLock(conn, campaignIntakeLock(campaignId), async (tx) => {
+    const late = await closeBlocker(await campaignOwnedBy(campaignId, actor.pubkey, tx), tx);
+    if (late) throw AppError.conflict(late);
+  });
+  return prepared;
 }
 
 export async function confirmClose(
@@ -919,14 +1147,17 @@ export async function confirmClose(
 ): Promise<{ txHash: string }> {
   const c = await campaignOwnedBy(input.campaignId, actor.pubkey, conn);
   if (!c.escrowContractId) throw AppError.conflict("campaign is not funded");
+  const contractId = c.escrowContractId;
   const op = await findOp(input.opId, input.campaignId, conn);
   if (op.kind !== "dispute") throw AppError.validation(`operation is a ${op.kind}, not a dispute`);
-  await assertWinnerDeadline(c, conn);
-  // An approve run or a submission may have started after the close was prepared.
-  const blocker = await closeBlocker(c, conn);
-  if (blocker) throw AppError.conflict(blocker);
-  await assertPayoutsSettled(c, conn);
-  if (op.status === "intent") await assertRewardsSettled(c, c.escrowContractId, escrow, conn);
+  await beforeSending(op, async () => {
+    await assertWinnerDeadline(c, conn);
+    // An approve run or a submission may have started after the close was prepared.
+    const blocker = await closeBlocker(c, conn);
+    if (blocker) throw AppError.conflict(blocker);
+    await assertPayoutsSettled(c, contractId, escrow, conn);
+    if (op.status === "intent") await assertRewardsSettled(c, contractId, escrow, conn);
+  });
   // Checked again with the claim, under the intake lock createSubmission and requestAppeal take: nothing to review lands between.
   const claimGuard = {
     lock: campaignIntakeLock(c.id),
@@ -936,9 +1167,68 @@ export async function confirmClose(
       if (late) throw AppError.conflict(late);
     },
   };
-  const res = await submitOp({ ...input, expectedKind: "dispute", verify: closeVisible(escrow, c.escrowContractId), claimGuard }, escrow, conn);
-  await closeConfirmed(input.campaignId, conn)(res.op);
+  const res = await submitOp({ ...input, expectedKind: "dispute", verify: () => closeOnChain(escrow, contractId), claimGuard }, escrow, conn);
+  await closeConfirmed(c, contractId, escrow, conn)(res.op);
   return { txHash: res.txHash };
+}
+
+/** A settlement as `recordSettled` takes it: the call a transaction made on the escrow, its hash and its ledger's time. */
+export type Settlement = Extract<LandedCall, { kind: "release" | "resolve" }> & { txHash: string };
+
+/** What `recordSettled` found or wrote. `paid` is what the contributor got, before the escrow's fee. */
+export interface SettledPayout {
+  shortId: string;
+  paid: string;
+  /** False when the payout already carried this outcome. */
+  written: boolean;
+}
+
+/**
+ * Record a payout that was settled on the escrow outside the app, from the
+ * transaction that did it: a release sent by another client, or the dispute
+ * resolver's resolution of a disputed milestone. The caller has read `call`
+ * from the network, so nothing here rests on somebody's word; the escrow has
+ * to show the outcome too.
+ *
+ * What the contributor received is what was paid: the whole prize, a part of
+ * it after a dispute, or nothing. A payout that brought them nothing becomes
+ * `failed`, which is final: its milestone cannot be paid any more. What went
+ * to anybody else is kept on the op (`escrowFacts`): it left the escrow too.
+ * A settlement may give out less than the prize; the rest stays in the escrow.
+ */
+export async function recordSettled(c: Campaign, call: Settlement, escrow: EscrowPort, conn: Db = db): Promise<SettledPayout> {
+  if (!c.escrowContractId) throw AppError.conflict("campaign has no escrow");
+  if (call.index === 0) throw AppError.conflict("milestone 0 is the campaign's close, not a payout; there is nothing to record for it");
+  const m = (await escrow.readOnChain(c.escrowContractId)).milestones[call.index];
+  if (!m || !(call.kind === "release" ? m.released : m.resolved)) throw AppError.conflict(`the escrow does not show it yet: milestone ${call.index} is not ${call.kind}d there; try again in a minute`);
+  const row = rewardedBy(m, await submissionsForFunder(c.id, conn));
+  if (!row) throw AppError.conflict(`milestone ${call.index} belongs to no submission of this campaign that won a payout`);
+  const s = row.submission;
+  const sum = (ds: ReadonlyArray<{ amount: string }>) => ds.reduce((total, d) => addAmounts(total, d.amount), "0");
+  const share = call.kind === "release" ? m.amount : sum(call.distributions.filter((d) => d.address === s.contributorPubkey));
+  const elsewhere = call.kind === "release" ? "0" : sum(call.distributions.filter((d) => d.address !== s.contributorPubkey));
+  const nothing = toStroops(share) === 0n;
+
+  return conn.transaction(async (tx) => {
+    if (!row.payout) await addMissingPayout(c, m, s, tx);
+    const p = (await tx.select().from(payouts).where(eq(payouts.submissionId, s.id)).for("update"))[0];
+    if (!p) throw AppError.notFound("payout");
+    if (p.status === "released" && p.releaseTxHash !== call.txHash) {
+      throw AppError.conflict(`${s.shortId} is already recorded as paid with another transaction (${p.releaseTxHash ?? "no hash"})`);
+    }
+    if (p.status === "released" || p.status === "failed") return { shortId: s.shortId, paid: p.status === "released" ? p.amount : "0", written: false };
+    // The prize as the campaign names it, unless less than the whole of it went out.
+    const amount = isTwAmount(toStroops(share), p.amount) ? p.amount : share;
+    if (nothing) {
+      await tx.update(payouts).set({ status: "failed" }).where(eq(payouts.id, p.id));
+    } else {
+      await tx.update(payouts).set({ status: "released", amount, releaseTxHash: call.txHash, releasedAt: call.at }).where(eq(payouts.id, p.id));
+      await tx.update(submissions).set({ status: "paid" }).where(eq(submissions.id, s.id));
+    }
+    await recordOutsideOp({ campaignId: c.id, kind: call.kind, txHash: call.txHash, payload: { milestoneIndex: call.index, ...(toStroops(elsewhere) === 0n ? {} : { elsewhere }) } }, tx);
+    log.warn("payout settled outside the app recorded", { campaignId: c.id, shortId: s.shortId, kind: call.kind, txHash: call.txHash, paid: nothing ? "0" : amount });
+    return { shortId: s.shortId, paid: nothing ? "0" : amount, written: true };
+  });
 }
 
 /**
@@ -952,7 +1242,8 @@ export async function campaignForEscrow(contractId: string, conn: Db = db): Prom
   return row;
 }
 
-const TX_HASH = /^[0-9a-f]{64}$/;
+/** A transaction hash as Stellar writes it. */
+export const TX_HASH = /^[0-9a-f]{64}$/;
 
 /**
  * Record the resolver's remainder sweep on its campaign. The sweep is done

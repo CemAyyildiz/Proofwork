@@ -1,4 +1,4 @@
-import { Account, Address, Asset, FeeBumpTransaction, Keypair, nativeToScVal, Networks, Operation, StrKey, TransactionBuilder, xdr } from "@stellar/stellar-sdk";
+import { Account, Address, Asset, FeeBumpTransaction, Keypair, Memo, nativeToScVal, Networks, Operation, StrKey, TransactionBuilder, xdr } from "@stellar/stellar-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ESCROW_FUNCTIONS, type EscrowCall, type ExpectedEscrow, guardEscrowXdr, REFUSED_MESSAGE } from "@/escrow/xdr-guard";
 import { argsFor, contractOf, envelopeFor, escrowVal, invocation, MAINNET_CODE, sourceAuth, struct, type Tamper, TESTNET_CODE } from "./tw-envelopes";
@@ -80,9 +80,12 @@ describe("guardEscrowXdr", () => {
     expect(guard(calls[kind], { contract: OTHER })).toThrow(expect.objectContaining(refused));
   });
 
-  it.each(kinds)("%s: refuses another function", (kind) => {
+  it.each(kinds)("%s: refuses another function, also when no authorization names it", (kind) => {
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     const fn = kind === "release" ? "withdraw_remaining_funds" : "release_milestone_funds";
     expect(guard(calls[kind], { fn })).toThrow(expect.objectContaining(refused));
+    expect(guard(calls[kind], { fn, auth: () => [] })).toThrow(expect.objectContaining(refused));
+    expect(loggedCheck(spy)).toBe("function");
   });
 
   it.each(kinds)("%s: refuses a second operation", (kind) => {
@@ -94,9 +97,58 @@ describe("guardEscrowXdr", () => {
     expect(guard(calls[kind], { opSource: Keypair.random().publicKey() })).toThrow(expect.objectContaining(refused));
   });
 
-  it.each(kinds)("%s: refuses a fee over the 2 XLM cap, and takes one at it", (kind) => {
-    expect(guard(calls[kind], { fee: "20000001" })).toThrow(expect.objectContaining(refused));
-    expect(guard(calls[kind], { fee: "20000000" })).not.toThrow();
+  it("the fee cap grows with the milestones of the escrow, and a fee over it gets its own message", () => {
+    const at = (call: EscrowCall, lines: number, fee: string) => () =>
+      guardEscrowXdr(envelopeFor(call, { fee }, USDC), Networks.TESTNET, call, TESTNET_CODE, { lines });
+    // 2 XLM and 0.2 more for each milestone: a release that must restore an archived escrow of ten bids about 2.5.
+    expect(at(calls.release, 10, "40000000")).not.toThrow();
+    expect(at(calls.release, 10, "40000001")).toThrow(
+      expect.objectContaining({ code: "ESCROW", message: "the network fee of this transaction would be up to 4.0000001 XLM, more than the 4 XLM this app accepts. Nothing was signed or sent." }),
+    );
+    expect(at(calls.release, 1, "25000000")).toThrow(expect.objectContaining({ message: expect.stringMatching(/more than the 2.2 XLM/) }));
+    // A deploy or an append says itself how many milestones the escrow will hold.
+    const long: EscrowCall = {
+      ...calls.append_milestones,
+      escrow: { ...appended, milestones: [...appended.milestones, ...Array.from({ length: 48 }, (_, i) => ({ description: `s${i + 2} x`, amount: 1n, receiver: contributor, flags: {} }))] },
+    } as EscrowCall;
+    expect(guard(long, { fee: "120000000" })).not.toThrow();
+    expect(guard(long, { fee: "120000001" })).toThrow(expect.objectContaining({ code: "ESCROW" }));
+    expect(guard(calls.deploy, { fee: "22000001" })).toThrow(expect.objectContaining({ code: "ESCROW" }));
+  });
+
+  it.each(kinds)("%s: refuses a fee over the cap for one milestone, and takes one at it", (kind) => {
+    const lines = kind === "append_milestones" ? 2n : 1n;
+    const cap = 20_000_000n + 2_000_000n * lines;
+    expect(guard(calls[kind], { fee: String(cap + 1n) })).toThrow(expect.objectContaining({ code: "ESCROW" }));
+    expect(guard(calls[kind], { fee: String(cap) })).not.toThrow();
+  });
+
+  /** The approve envelope with CAP-21 conditions beside its time bounds; every one not named is empty. */
+  function conditioned(change: Partial<ConstructorParameters<typeof xdr.PreconditionsV2>[0]>): string {
+    const envelope = TransactionBuilder.fromXDR(envelopeFor(calls.approve), Networks.TESTNET).toEnvelope();
+    const tx = envelope.v1().tx();
+    const empty = { ledgerBounds: null, minSeqNum: null, minSeqAge: xdr.Uint64.fromString("0"), minSeqLedgerGap: 0, extraSigners: [] };
+    tx.cond(xdr.Preconditions.precondV2(new xdr.PreconditionsV2({ timeBounds: tx.cond().timeBounds(), ...empty, ...change })));
+    return envelope.toXDR("base64");
+  }
+
+  it.each([
+    // CAP-21: with a minimum sequence number any higher number is taken, and one at the top ends the account's use as a source.
+    ["a minimum sequence number", () => conditioned({ minSeqNum: xdr.Int64.fromString("0") }), "sequence condition"],
+    ["a minimum sequence age", () => conditioned({ minSeqAge: xdr.Uint64.fromString("60") }), "sequence condition"],
+    ["a minimum sequence ledger gap", () => conditioned({ minSeqLedgerGap: 1 }), "sequence condition"],
+    ["ledger bounds", () => conditioned({ ledgerBounds: new xdr.LedgerBounds({ minLedger: 0, maxLedger: 1_000_000 }) }), "ledger bounds"],
+    ["an extra signer", () => conditioned({ extraSigners: [xdr.SignerKey.signerKeyTypeHashX(Buffer.alloc(32, 7))] }), "extra signers"],
+    ["a memo", () => envelopeFor(calls.approve, { memo: Memo.text("x") }), "memo"],
+    ["a start time", () => envelopeFor(calls.approve, { minTime: 1 }), "start time"],
+  ] as const)("refuses an envelope with %s", (_name, envelope, what) => {
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    expect(() => guardEscrowXdr(envelope(), Networks.TESTNET, calls.approve, TESTNET_CODE)).toThrow(expect.objectContaining(refused));
+    expect(loggedCheck(spy)).toBe(what);
+  });
+
+  it("takes an envelope whose extra conditions are all empty", () => {
+    expect(() => guardEscrowXdr(conditioned({}), Networks.TESTNET, calls.approve, TESTNET_CODE)).not.toThrow();
   });
 
   it.each(kinds)("%s: refuses an envelope that never expires or stays valid past 15 minutes", (kind) => {
@@ -131,12 +183,16 @@ describe("guardEscrowXdr", () => {
     expect(() => guardEscrowXdr(envelopeFor(calls.deploy), Networks.TESTNET, calls.deploy, MAINNET_CODE)).toThrow(expect.objectContaining(refused));
   });
 
-  it("logs the op kind and the failed check, never the XDR", () => {
+  it("names the op kind and the failed check in the log and in the error's details, never the XDR", () => {
     const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     const xdrText = envelopeFor(calls.release, { contract: OTHER });
-    expect(() => guardEscrowXdr(xdrText, Networks.TESTNET, calls.release, TESTNET_CODE)).toThrow(expect.objectContaining({ details: { op: "release" } }));
+    expect(() => guardEscrowXdr(xdrText, Networks.TESTNET, calls.release, TESTNET_CODE)).toThrow(expect.objectContaining({ details: { op: "release", check: "contract" } }));
     expect(loggedCheck(spy)).toBe("contract");
     expect(spy.mock.calls.map((c) => String(c[0])).join("")).not.toContain(xdrText.slice(0, 40));
+  });
+
+  it("says that nothing was signed or sent", () => {
+    expect(REFUSED_MESSAGE).toMatch(/Nothing was signed or sent\.$/);
   });
 
   it("refuses an unreadable envelope and a fee-bump envelope", () => {

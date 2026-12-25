@@ -1,9 +1,8 @@
 import Link from "next/link";
 import { cx } from "@/components/ui/cx";
 import type { Campaign } from "@/db/schema";
-import { campaignStage, deadlinePassed, nextStep, type CampaignStage, type NextStep, type SubmissionCounts } from "@/domain/campaign-status";
-import { fromStroops, toStroops } from "@/escrow/amount";
-import { dateLine, describeStep, foundersStep, stageLabel, StagePill, stepOwner } from "./campaign-phase";
+import { campaignStage, deadlinePassed, leftOver, nextStep, placesFree, tooLateToFund, type CampaignStage, type NextStep, type SubmissionCounts } from "@/domain/campaign-status";
+import { budgetLine, dateLine, describeStep, foundersStep, stageLabel, StagePill, stepOwner } from "./campaign-phase";
 import { ax, figure, figureAxes, isZero, Label, Pieces, SlotLegend, SlotMeter, slotCount, type Slots } from "./kit";
 import { CountUp, Reveal } from "./motion-bits";
 
@@ -53,12 +52,6 @@ export function mostUrgent(items: readonly CampaignListItem[], now: Date): strin
   return best?.id ?? null;
 }
 
-/** Budget less what was released, never below zero. Decimal strings in, decimal string out. */
-export function leftOf(budget: string, paid: string): string {
-  const left = toStroops(budget) - toStroops(paid);
-  return fromStroops(left > 0n ? left : 0n);
-}
-
 /**
  * The meter's stretches for one campaign, from its submission counts. Given
  * `now`, a campaign past its deadline or closed calls its empty slots unused:
@@ -73,19 +66,21 @@ export function slotParts(
   if (c.prizes) {
     // One slot per place. Passes take no place until the funder gives one, so review and eligible passes are not drawn.
     const total = c.prizes.length;
-    const taken = counts.paid + counts.awaitingSignature + counts.unfinished;
+    const left = placesFree(c.prizes, counts);
     return {
       total,
       parts: [
         { key: "paid", n: counts.paid, label: "paid" },
         { key: "signature", n: counts.awaitingSignature, label: "to release" },
         { key: "ready", n: counts.unfinished, label: "to approve" },
-        { key: "left", n: Math.max(0, total - taken), label: ended ? "places not given" : "places open" },
+        { key: "lost", n: counts.lost, label: "not paid" },
+        { key: "unrecorded", n: counts.unrecorded, label: "not recorded" },
+        { key: "left", n: left, label: `${left === 1 ? "place" : "places"} ${ended ? "not given" : "open"}` },
       ],
     };
   }
   const total = slotCount(c.budget, c.rewardAmount);
-  const taken = counts.paid + counts.awaitingSignature + counts.readyToPay + counts.inReview;
+  const taken = counts.paid + counts.awaitingSignature + counts.readyToPay + counts.inReview + counts.lost + counts.unrecorded;
   return {
     total,
     parts: [
@@ -93,9 +88,41 @@ export function slotParts(
       { key: "signature", n: counts.awaitingSignature, label: "to release" },
       { key: "ready", n: counts.readyToPay, label: "to approve" },
       { key: "review", n: counts.inReview, label: "in review" },
+      { key: "lost", n: counts.lost, label: "not paid" },
+      { key: "unrecorded", n: counts.unrecorded, label: "not recorded" },
       { key: "left", n: Math.max(0, total - taken), label: ended ? "unused" : "free" },
     ],
   };
+}
+
+/**
+ * Every submission of a campaign in one line, by what became of it. A winner
+ * campaign's passes are eligible until the funder gives the places, and not
+ * selected once none can be given any more; the figure of what is ready to
+ * pay stands beside this line, held to the places there are.
+ */
+export function tallyOf(c: Pick<Campaign, "prizes">, counts: SubmissionCounts): string {
+  const settled = counts.inReview + counts.awaitingSignature + counts.unfinished + counts.paid + counts.rejected + counts.unpaid + counts.unrecorded + counts.unreviewed + counts.blocked;
+  const passes = c.prizes ? counts.total - settled : counts.readyToPay;
+  // A winner whose prize was settled without paying was selected all the same.
+  const passedOver = c.prizes ? counts.unpaid - counts.lost : 0;
+  const notPaid = counts.unpaid - passedOver;
+  return [
+    `${counts.total} ${counts.total === 1 ? "submission" : "submissions"}`,
+    counts.inReview > 0 ? `${counts.inReview} in review` : null,
+    c.prizes && counts.unfinished > 0 ? `${counts.unfinished} to approve` : null,
+    passes > 0 ? `${passes} ${c.prizes ? "eligible" : "ready to pay"}` : null,
+    counts.awaitingSignature > 0 ? `${counts.awaitingSignature} awaiting your signature` : null,
+    counts.paid > 0 ? `${counts.paid} paid` : null,
+    passedOver > 0 ? `${passedOver} not selected` : null,
+    notPaid > 0 ? `${notPaid} not paid` : null,
+    counts.unrecorded > 0 ? `${counts.unrecorded} not recorded` : null,
+    counts.blocked > 0 ? `${counts.blocked} not payable` : null,
+    counts.unreviewed > 0 ? `${counts.unreviewed} not reviewed` : null,
+    counts.rejected > 0 ? `${counts.rejected} rejected` : null,
+  ]
+    .filter((s): s is string => s !== null)
+    .join(" · ");
 }
 
 /**
@@ -130,20 +157,12 @@ function CampaignRow({ item, stage, now, urgent, viewer }: { item: CampaignListI
   const yours = viewer !== null && owner !== null && owner.wallet === viewer;
   const { title } = describeStep(step, c);
   const funded = c.fundedAt !== null;
-  const tally = [
-    `${counts.total} ${counts.total === 1 ? "submission" : "submissions"}`,
-    counts.inReview > 0 ? `${counts.inReview} in review` : null,
-    counts.readyToPay > 0 ? `${counts.readyToPay} ready to pay` : null,
-    counts.awaitingSignature > 0 ? `${counts.awaitingSignature} awaiting your signature` : null,
-    counts.paid > 0 ? `${counts.paid} paid` : null,
-    counts.rejected > 0 ? `${counts.rejected} rejected` : null,
-  ].filter((s): s is string => s !== null);
-  const toPay = counts.readyToPay + counts.awaitingSignature;
+  const toPay = counts.payable;
   const main = !funded
-    ? { value: figure(c.budget), label: "USDC budget, not in escrow yet" }
+    ? { value: figure(c.budget), label: `USDC budget, ${budgetLine(c, counts, now)}` }
     : c.closedAt
       ? { value: figure(counts.paidAmount), label: "USDC paid out" }
-      : { value: figure(leftOf(c.budget, counts.paidAmount)), label: `USDC left of ${figure(c.budget)}` };
+      : { value: figure(leftOver(c, counts)), label: `USDC left of ${figure(c.budget)}` };
   const meter = slotParts(c, counts, now);
 
   return (
@@ -206,11 +225,11 @@ function CampaignRow({ item, stage, now, urgent, viewer }: { item: CampaignListI
             ))}
           </div>
         )}
-        {funded ? <SlotLegend parts={meter.parts} className="mt-2.5" /> : <p className="mt-2.5 font-mono text-[11px] uppercase tracking-[0.12em] text-white/55">{`${meter.total} rewards once funded`}</p>}
+        {funded ? <SlotLegend parts={meter.parts} className="mt-2.5" /> : <p className="mt-2.5 font-mono text-[11px] uppercase tracking-[0.12em] text-white/55">{`${meter.total} ${c.prizes ? (meter.total === 1 ? "prize" : "prizes") : meter.total === 1 ? "reward" : "rewards"}${tooLateToFund(c, counts, now) ? "" : " once funded"}`}</p>}
       </div>
 
       <div className="mt-5 flex flex-wrap items-center justify-between gap-x-6 gap-y-3 border-t border-white/[0.06] pt-4">
-        <p className="min-w-0 text-[13px] text-white/60">{funded ? tally.join(" · ") : null}</p>
+        <p className="min-w-0 text-[13px] text-white/60">{funded ? tallyOf(c, counts) : null}</p>
         {/* Read in order as "Next: Release 2 · Funder"; shown as the button with whose step it is in small print beside it. */}
         <p className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <span className="sr-only">Next:</span>

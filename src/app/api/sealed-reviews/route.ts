@@ -1,4 +1,3 @@
-import { z } from "zod";
 import { sealedDualReviewEnabled } from "@/config/env";
 import { getLedger } from "@/escrow";
 import { requireUser } from "@/lib/current-user";
@@ -13,26 +12,14 @@ import {
   recordSealedReveal,
   registerSealedReview,
   sealedReviewActionSchema,
-  sealedReviewList,
 } from "@/services/sealed-review";
 
 export const runtime = "nodejs";
 /** The most Vercel Hobby allows; see MONEY_ROUTE_MAX_DURATION_S in src/lib/duration.ts. */
 export const maxDuration = 300;
 
-function enabled(): void {
-  if (!sealedDualReviewEnabled()) throw AppError.notFound("sealed dual review");
-}
-
-export const GET = jsonRoute(z.object({}), async () => {
-  enabled();
-  const user = await requireUser();
-  await enforce(limiters.admin, `sealed-review-list:${user.pubkey}`);
-  return sealedReviewList(user);
-});
-
 export const POST = jsonRoute(sealedReviewActionSchema, async (input) => {
-  enabled();
+  if (!sealedDualReviewEnabled()) throw AppError.notFound("sealed dual review");
   const user = await requireUser();
   await enforce(limiters.review, `sealed-review:${user.pubkey}`);
   switch (input.action) {

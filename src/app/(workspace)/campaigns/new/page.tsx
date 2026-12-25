@@ -3,17 +3,20 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { CampaignForm } from "@/components/campaign-form";
 import { PageHeader } from "@/components/workspace/page-header";
-import { funderLimits, pinnedDisputeResolver, sealedDualReviewEnabled } from "@/config/env";
+import { funderLimits, pinnedDisputeResolver } from "@/config/env";
+import { db } from "@/db/client";
 import { requestNow } from "@/lib/clock";
 import { currentUser } from "@/lib/current-user";
 import { funderUsage } from "@/services/campaign";
+import { blockState } from "@/services/moderation";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "New campaign" };
 
 export default async function NewCampaignPage() {
   const user = await currentUser();
-  if (!user?.roles.has("funder")) redirect("/campaigns");
+  // The list says why: no access yet, or a blocked wallet.
+  if (!user?.roles.has("funder") || (await blockState(user.pubkey, db))) redirect("/campaigns");
   const now = requestNow();
   // Shown before the form is filled in; the service checks the same numbers again on save and on deploy.
   const limits = { ...funderLimits(), ...(await funderUsage(user.pubkey)) };
@@ -41,7 +44,6 @@ export default async function NewCampaignPage() {
         pinnedDisputeResolver={pinnedDisputeResolver()}
         now={now}
         limits={limits}
-        sealedReviewAvailable={sealedDualReviewEnabled()}
       />
     </div>
   );

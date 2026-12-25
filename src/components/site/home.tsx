@@ -6,14 +6,14 @@ import { useEffect, useRef, useState } from "react";
 import { axes, clamp, ease, FONT, PAPER, seg, useClock, useSeen, useTrack, Y } from "@/components/e/motion";
 import { BountyCard, type BountyCardData } from "./bounty-card";
 import { MoneyFlow } from "./money-flow";
-import { amount, netOfFee } from "./amount";
+import { amount } from "./amount";
 import { Odometer } from "./odometer";
 import type { LandingEvidence } from "@/components/landing/evidence";
 import { RubricPlayground } from "@/components/landing/rubric-playground";
 import { VerifyPlayground } from "@/components/landing/verify-playground";
 import { canHoverFine, useMediaQuery, useReducedMotion } from "@/components/use-reduced-motion";
 import { PASS_THRESHOLD, SIGNALS } from "@/domain/rubric";
-import { fromStroops, toStroops } from "@/escrow/amount";
+import { fromStroops, netOfFee, toStroops } from "@/escrow/amount";
 import { truncateMiddle } from "@/lib/format";
 
 export interface HomePayout {
@@ -32,9 +32,10 @@ export interface HomeData {
   /** The record and transactions the landing lets anyone check, from this network only; null hides that part. */
   evidence: LandingEvidence | null;
   /** Null when the totals could not be read: the ledger is left out rather than showing zeros. */
-  totals: { paid: string; payouts: number; decisions: number; campaigns: number; registered: number; xVerified: number; paidContributors: number } | null;
+  totals: { paid: string; payouts: number; decisions: number; campaigns: number; registered: number; xVerified: number; paidContributors: number; /** Whose money these figures count, or null when it is not known. */ fundedBy: string | null } | null;
   payouts: HomePayout[];
-  bounties: BountyCardData[];
+  /** Null when the list could not be read, which is not the same as no bounty. */
+  bounties: BountyCardData[] | null;
   /** The hero and closing action, by role: campaigns for a funder, the queue for a reviewer, the bounty list otherwise. */
   cta: { href: string; label: string };
 }
@@ -123,8 +124,9 @@ function Hero({ data }: { data: HomeData }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reduced]);
 
+  // The extra height is the scroll the receipts fly through. With less motion asked for nothing flies, so there is nothing to scroll past.
   return (
-    <section ref={track} aria-label="Proofwork" className="relative h-[230vh] bg-canvas text-white">
+    <section ref={track} aria-label="Proofwork" className="relative h-[230vh] bg-canvas text-white motion-reduce:h-screen">
       <div className="sticky top-0 h-screen overflow-hidden">
         <div ref={stage} aria-hidden="true" className="absolute inset-0 [perspective:900px] [transform-style:preserve-3d]">
           {fly.map((f, i) => (
@@ -168,7 +170,7 @@ function Hero({ data }: { data: HomeData }) {
           {/* Its own dark pool: whatever card flies past, the copy and buttons sit on black. */}
           <div className="relative isolate mt-10 flex animate-reveal flex-col items-center gap-6 [animation-delay:700ms] before:pointer-events-none before:absolute before:-inset-x-[40vw] before:-inset-y-10 before:-z-10 before:bg-[radial-gradient(closest-side,#070707_55%,rgba(7,7,7,0.85)_75%,transparent)] md:before:-inset-x-48">
             <p className="max-w-md text-balance text-[15px] leading-relaxed text-white/65">
-              Teams post bounties. You post the work on X. A person reviews it, and the escrow pays you on Stellar.
+              Teams post bounties. You post the work on X, a person reviews it, and after the deadline the team pays the winners from escrow on Stellar.
               {data.payouts.length > 0 ? " Every receipt here is a real transaction." : ""}
             </p>
             <div className="flex flex-wrap items-center justify-center gap-3">
@@ -245,10 +247,10 @@ function feeSplit(display: string): { fee: string; net: string } | null {
 
 const STEPS = [
   { t: "Post it on X.", d: "Pick a bounty, do the work, and post about it from your own account. Paste the link into the bounty." },
-  { t: "Machines check the boring part.", d: "A public x.com status link, written by the X account you connected, never submitted before, and sent while the bounty is open." },
-  { t: "A person reads it.", d: `A reviewer answers six yes/no questions about the post. ${PASS_THRESHOLD} yeses pass it, and the funding team gives the final approval.` },
-  { t: "The decision goes on chain.", d: "The answers and the reason are recorded on Stellar before a single cent moves. Disagree? You can ask for one re-review." },
-  { t: "Escrow pays you.", d: "The reward leaves the bounty’s escrow contract for your wallet. The transaction is your receipt." },
+  { t: "Machines check the boring part.", d: "A public x.com status link, written by the X account you connected, never entered before, and submitted while the bounty is open." },
+  { t: "A person reads it.", d: `A reviewer answers six yes/no questions about the post. ${PASS_THRESHOLD} yeses pass it, and a pass makes the post eligible for a prize.` },
+  { t: "The decision goes on chain.", d: "The result and the reason code go on Stellar with a hash of all six answers, before a single cent moves. Disagree? You can ask for one re-review." },
+  { t: "Escrow pays the winners.", d: "After the deadline the team picks the winners among the passes and releases each prize from escrow to the winner’s wallet. Not every pass wins. The transaction is the receipt." },
 ];
 /* What submission.ts and the X client actually check before a post is accepted. */
 const CHECKS = ["Public x.com status link", "Written by your connected X account", "Not submitted before", "Bounty open when you submit"];
@@ -273,7 +275,7 @@ function Story({ data }: { data: HomeData }) {
 
   // The post and the receipt it ends in belong to the same bounty.
   const first = data.payouts[0];
-  const bounty = first?.campaign ?? data.bounties[0]?.title ?? "a bounty";
+  const bounty = first?.campaign ?? data.bounties?.[0]?.title ?? "a bounty";
   const post = `Wrote up how a Soroban escrow actually releases funds, step by step, with the real transactions linked. For the “${bounty}” bounty.`;
   // The count-up target only: the figure shown at rest is the payout's own string. No payout, no receipt side at all.
   const reward = first ? Number(first.amount.replace(/,/g, "")) : 0;
@@ -588,7 +590,7 @@ function Ledger({ data, totals }: { data: HomeData; totals: NonNullable<HomeData
               [totals.decisions, "decisions on chain"],
               [totals.campaigns, "bounties funded"],
               [totals.registered, "wallets registered"],
-              [totals.xVerified, "X accounts verified"],
+              [totals.xVerified, "X accounts connected"],
               [totals.paidContributors, "contributors paid"],
             ] as const
           ).map(([n, l]) => (
@@ -600,6 +602,7 @@ function Ledger({ data, totals }: { data: HomeData; totals: NonNullable<HomeData
             </div>
           ))}
         </dl>
+        {totals.fundedBy ? <p className="mt-6 max-w-3xl text-sm font-semibold text-black/75">{totals.fundedBy}</p> : null}
       </div>
       {rows.length > 0 ? (
         <>
@@ -656,13 +659,14 @@ function Ledger({ data, totals }: { data: HomeData; totals: NonNullable<HomeData
 function OpenRun({ data }: { data: HomeData }) {
   const wide = useMediaQuery("(min-width: 768px)");
   const reduced = useReducedMotion();
-  const list = [...data.bounties].sort((a, b) => Number(b.open) - Number(a.open));
+  const list = [...(data.bounties ?? [])].sort((a, b) => Number(b.open) - Number(a.open));
   const pin = wide && !reduced && list.length > 2;
   const now = useClock();
   const track = useRef<HTMLElement>(null);
   const rail = useRef<HTMLDivElement>(null);
   const bar = useRef<HTMLSpanElement>(null);
   const open = list.filter((b) => b.open).length;
+  const unread = data.bounties === null;
 
   // Tabbing to a card the pinned rail has not slid in yet: scroll the page to where the rail shows it.
   // A frame later, because the browser's own scroll-into-view runs after the focus event.
@@ -704,21 +708,30 @@ function OpenRun({ data }: { data: HomeData }) {
       <div className={pin ? "sticky top-0 flex h-screen flex-col justify-center overflow-clip pt-16" : "py-24"}>
         <div className="mx-auto mb-8 flex w-full max-w-6xl flex-wrap items-end justify-between gap-6 px-6">
           <h2 id="open-title" className={`text-[clamp(3.2rem,8vw,7rem)] leading-[0.85] ${FONT}`} style={{ fontVariationSettings: axes(70, 900) }}>
-            {/* Only "open now" when every card here is open; ended ones sit at the end of the run. */}
-            {open === list.length ? "Open now" : "Bounties"}
+            {/* Only "open now" when every card here is open; the others sit at the end of the run. */}
+            {!unread && open === list.length ? "Open now" : "Bounties"}
             <span className="text-accent">.</span>
           </h2>
           <div className="mb-2 flex max-w-[18rem] flex-col items-start gap-3 text-sm text-white/60 md:items-end md:text-right">
-            <p>
-              {open === list.length ? `${open} open.` : `${open} open, ${list.length - open} ended.`} On an open card, the slots are the posts its escrow
-              can still pay for.
-            </p>
+            {unread ? null : (
+              <p>
+                {open === list.length ? `${open} open.` : `${open} open, ${list.length - open} not taking posts.`} The budget of an open one is in escrow. A pass makes a
+                post eligible; the team picks the winners after the deadline.
+              </p>
+            )}
             <Link href="/explore" className="inline-flex items-center gap-1.5 font-semibold text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">
               All bounties <ArrowRight className="size-3.5" />
             </Link>
           </div>
         </div>
-        {list.length === 0 ? (
+        {unread ? (
+          <p className="mx-auto w-full max-w-6xl px-6 text-lg text-white/60">
+            Bounties could not be read just now.{" "}
+            <Link href="/explore" className="font-semibold text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">
+              Open the full list
+            </Link>
+          </p>
+        ) : list.length === 0 ? (
           <p className="mx-auto w-full max-w-6xl px-6 text-lg text-white/60">No bounty is live yet. The first one shows up here as soon as its budget is in escrow.</p>
         ) : (
           <div
@@ -754,7 +767,7 @@ function CheckIt({ network, latest, evidence }: { network: string; latest: strin
         <p className="mt-5 max-w-xl text-black/70">
           {evidence ? (
             <>
-              Both run the real thing: the same pass rule the reviewer uses, and a live <span className="whitespace-nowrap">SHA-256</span> over a decision record that is actually on Stellar.
+              Both run the real thing: the same pass rule the reviewer uses, and a live <span className="whitespace-nowrap">SHA-256</span> over a real decision record, compared with its transaction on Stellar.
             </>
           ) : (
             "It runs the real thing: the same pass rule the reviewer uses."
@@ -773,7 +786,7 @@ function CheckIt({ network, latest, evidence }: { network: string; latest: strin
             <h3 className={`text-2xl ${FONT}`} style={{ fontVariationSettings: axes(90, 800) }}>
               Six questions, {PASS_THRESHOLD} to pass
             </h3>
-            <p className="mb-6 mt-2 max-w-md text-[15px] text-black/65">Flip any answer. A person makes this call for every post, and the outcome and the reason go on chain.</p>
+            <p className="mb-6 mt-2 max-w-md text-[15px] text-black/65">Flip any answer. A person makes this call for every post, and the result and the reason code go on Stellar with a hash of the answers.</p>
             <RubricPlayground />
           </div>
           {evidence ? (
@@ -828,13 +841,13 @@ function Custody() {
             <h2 id="custody-title" className={`mt-3 text-[clamp(2.8rem,7vw,6.5rem)] leading-[0.88] ${FONT}`} style={{ fontVariationSettings: axes(76, 900) }}>
               Who can move the money?
               <br />
-              <span className="text-accent">Not Proofwork.</span>
+              <span className="text-accent">The funder signs.</span>
             </h2>
           </div>
           <div className="max-w-sm">
             <p className="text-white/65">
-              Roles are fixed on the escrow contract when it is deployed. Proofwork&rsquo;s keys can add and approve milestones. They cannot send funds
-              anywhere.
+              The funder signs every release. Nothing on Proofwork&rsquo;s server can release or withdraw a budget. What is left at the end is returned
+              with a key Proofwork keeps in a wallet.
             </p>
             <Link href="/custody" className="mt-4 inline-flex min-h-11 items-center gap-1.5 rounded-sm text-sm font-semibold underline decoration-white/30 underline-offset-4 hover:decoration-white">
               Custody and fees <ArrowRight className="size-3.5" aria-hidden="true" />
@@ -843,8 +856,8 @@ function Custody() {
         </div>
         <MoneyFlow className="mt-14" />
         <p className="mt-10 max-w-3xl text-[clamp(1.15rem,1.8vw,1.4rem)] leading-snug text-white/75">
-          {SIGNALS.length} questions per post, {PASS_THRESHOLD} yeses to pass, one re-review per rejection while the bounty is open, and{" "}
-          <span className="font-semibold text-white">no funds held by Proofwork</span>, ever.
+          {SIGNALS.length} questions per post, {PASS_THRESHOLD} yeses to pass, one re-review per post until the funder closes the campaign, and{" "}
+          <span className="font-semibold text-white">no prize released without the funder&rsquo;s signature</span>.
         </p>
       </div>
     </section>
@@ -909,7 +922,7 @@ function Close({ data }: { data: HomeData }) {
             </p>
           ))}
         </div>
-        <p className="mt-10 max-w-md text-lg text-white/60">Run a campaign where every payout can be checked, or pick one and get paid for the work.</p>
+        <p className="mt-10 max-w-md text-lg text-white/60">Run a campaign where every payout can be checked, or pick one, do the work and compete for its prizes.</p>
         <div className="mt-8 flex flex-wrap items-center gap-3">
           <Link href={data.cta.href} className="inline-flex items-center gap-2 rounded-full px-7 py-4 text-base font-semibold text-black transition-transform hover:scale-[1.03]" style={{ background: Y }}>
             {data.cta.label} <ArrowRight className="size-4" />

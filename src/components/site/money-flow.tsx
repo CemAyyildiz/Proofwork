@@ -3,9 +3,10 @@ import { cx } from "@/components/ui/cx";
 
 /*
  * Who can move a campaign's money, drawn: the funder's wallet, the escrow
- * contract, the contributors' wallets, and the two keys that cannot pay
- * anyone. Shared by the home page and /custody; `you` words it for the
- * funder reading /custody, otherwise for anyone.
+ * contract, the contributors' wallets, and the keys Proofwork holds: those on
+ * its server, which can neither release nor withdraw, and the resolver key,
+ * which returns what is left. Shared by the home page and /custody; `you`
+ * words it for the funder reading /custody, otherwise for anyone.
  */
 
 /** Dashes running from one box to the next: the direction money can move. Static under reduced motion. */
@@ -22,8 +23,8 @@ function Flow({ label, vertical = false }: { label: string; vertical?: boolean }
   return (
     <div className={cx("relative flex items-center justify-center", vertical ? "h-20 w-full" : "min-w-[9.5rem] flex-1")}>
       {vertical ? <div className="w-20 rotate-90">{strip}</div> : strip}
-      {/* Between lg and xl the gap is narrow: a long label breaks onto two lines rather than run over a box. */}
-      <span className="absolute max-w-full whitespace-nowrap rounded-full bg-canvas text-center lg:whitespace-normal xl:whitespace-nowrap px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.16em] text-white/65">{label}</span>
+      {/* From lg up the gap between two boxes stays narrow: a long label breaks onto two lines rather than run over a box. */}
+      <span className="absolute max-w-full whitespace-nowrap text-balance rounded-full bg-canvas text-center lg:whitespace-normal px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.16em] text-white/65">{label}</span>
     </div>
   );
 }
@@ -65,18 +66,23 @@ export function MoneyFlow({ you = false, className }: { you?: boolean; className
         <Both label="Fund" />
         <Node tone="yellow" kicker="Trustless Work escrow" title="The contract" body="Holds the budget. Its balance is read from the chain, not from our database." />
         <Both label={you ? "Release, you sign" : "Release, funder signs"} />
-        <Node kicker="Contributors" title="Their wallets" body="Paid one release per approved post, to the wallet the release names." />
+        <Node kicker="Contributors" title="Their wallets" body="Paid after the deadline, one release per winner, to the wallet on that payout line." />
       </div>
       <div className="mt-4 grid gap-4 md:grid-cols-2">
         <div className="rounded-[26px] border border-dashed border-white/20 p-6">
-          <p className="font-mono text-[10.5px] uppercase tracking-[0.18em] text-white/55">Proofwork keys</p>
-          <p className="mt-2 text-white/75">Add a payout line for a passed post and write each decision to Stellar.</p>
-          <p className="mt-2 font-semibold text-white">Cannot release, withdraw or move any amount.</p>
+          <p className="font-mono text-[10.5px] uppercase tracking-[0.18em] text-white/55">Keys on Proofwork&apos;s server</p>
+          <p className="mt-2 text-white/75">Add a payout line for a winning post and write each decision to Stellar.</p>
+          <p className="mt-2 font-semibold text-white">Nothing on the server can release or withdraw a budget.</p>
         </div>
         <div className="rounded-[26px] border border-dashed border-white/20 p-6">
-          <p className="font-mono text-[10.5px] uppercase tracking-[0.18em] text-white/55">Dispute resolver</p>
-          <p className="mt-2 text-white/75">{you ? "After you close, signs the return of what is left." : "After the funder closes, signs the return of what is left."}</p>
-          <p className="mt-2 font-semibold text-white">{you ? "Only to your wallet." : "Only to the funder's wallet."}</p>
+          <p className="font-mono text-[10.5px] uppercase tracking-[0.18em] text-white/55">Dispute resolver · Proofwork&apos;s key</p>
+          <p className="mt-2 text-white/75">Kept in a wallet, not on the server. {you ? "After you close, it" : "After the funder closes, it"} signs the return of what is left.</p>
+          <p className="mt-2 font-semibold text-white">{you ? "The return goes to your wallet." : "The return goes to the funder's wallet."}</p>
+          <p className="mt-2 text-sm leading-relaxed text-white/65">
+            The contract does not demand that. After the close, the resolver key alone could send what is left somewhere else; before the close it needs
+            a server key too. Every such step would be public on Stellar. Proofwork uses it to return money to the funder and to settle a prize in
+            dispute.
+          </p>
         </div>
       </div>
     </figure>

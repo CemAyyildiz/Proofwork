@@ -1,4 +1,4 @@
-import { funderLimits, pinnedDisputeResolver, sealedDualReviewEnabled, sealedReviewAdminPubkey } from "@/config/env";
+import { funderLimits, pinnedDisputeResolver } from "@/config/env";
 import { getEscrow, getPlatformKeys } from "@/escrow";
 import { requireUserRole } from "@/lib/current-user";
 import { jsonRoute } from "@/lib/http";
@@ -13,17 +13,9 @@ export const POST = jsonRoute(createCampaignSchema, async (input) => {
   await enforce(limiters.campaign, `campaign:${user.pubkey}`);
   getEscrow(); // fail here on misconfiguration, not at first signing
   const keys = getPlatformKeys();
-  const sealedEnabled = sealedDualReviewEnabled();
   const c = await createCampaign(
     input,
-    {
-      pubkey: user.pubkey,
-      platformAdmin: keys.admin,
-      platformOps: keys.ops,
-      sealedReviewAdmin: sealedEnabled ? sealedReviewAdminPubkey() : null,
-      sealedReviewEnabled: sealedEnabled,
-      pinnedDisputeResolver: pinnedDisputeResolver(),
-    },
+    { pubkey: user.pubkey, platformAdmin: keys.admin, platformOps: keys.ops, pinnedDisputeResolver: pinnedDisputeResolver() },
     funderLimits(),
   );
   return { id: c.id, slug: c.slug };

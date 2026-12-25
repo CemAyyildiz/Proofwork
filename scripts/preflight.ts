@@ -1,10 +1,14 @@
-import { readFileSync } from "node:fs";
-import { sql } from "drizzle-orm";
+import { and, count, isNotNull, isNull } from "drizzle-orm";
 import { env, funderLimits, xConfig } from "../src/config/env";
+import { NETWORKS } from "../src/config/network";
 import { db } from "../src/db/client";
+import journal from "../src/db/migrations/meta/_journal.json";
+import { campaigns } from "../src/db/schema";
 import { preflight } from "../src/domain/preflight";
-import { getPlatformKeys } from "../src/escrow";
+import { getEscrow, getPlatformKeys } from "../src/escrow";
 import { TrustlessWorkClient } from "../src/escrow/trustless-work/client";
+import { appliedMigration } from "../src/services/health";
+import { probeSorobanRpc } from "../src/services/soroban-rpc";
 import { readFunderAccount } from "../src/wallet/onboarding";
 
 /**
@@ -15,8 +19,9 @@ import { readFunderAccount } from "../src/wallet/onboarding";
  * Reads the same environment the app reads (`.env` here; on a host, run it
  * with that host's values). It signs nothing and writes nothing: it reads the
  * server accounts on Horizon, asks Trustless Work whether the API key is
- * accepted, and counts the migrations and campaigns in the database. The checks are
- * `preflight` in src/domain/preflight.ts.
+ * accepted, asks the Soroban RPC which network it serves, compares the database's
+ * migrations with this checkout, and reads the keys written into the escrow of every
+ * unclosed campaign. The checks are `preflight` in src/domain/preflight.ts.
  *
  * Exit codes: 0 every check passed (WARN lines included) · 1 at least one
  * failed · 2 the environment itself was refused.
@@ -29,7 +34,7 @@ async function main(): Promise<number> {
     process.stderr.write(`preflight: ${e instanceof Error ? e.message : String(e)}\n`);
     return 2;
   }
-  const journal = JSON.parse(readFileSync(new URL("../src/db/migrations/meta/_journal.json", import.meta.url), "utf8")) as { entries: unknown[] };
+  const network = NETWORKS[env.STELLAR_NETWORK];
   const lines = await preflight({
     network: env.STELLAR_NETWORK,
     serverAccounts: keys,
@@ -42,19 +47,29 @@ async function main(): Promise<number> {
       const a = await readFunderAccount(pubkey, { horizonUrl: env.HORIZON_URL, usdcIssuer: env.USDC_ISSUER });
       return a.kind === "account" ? a.xlm.spendable : null;
     },
+    ownKeyWeight: async (pubkey) => {
+      const a = await readFunderAccount(pubkey, { horizonUrl: env.HORIZON_URL, usdcIssuer: env.USDC_ISSUER });
+      if (a.kind !== "account" || !a.signing) throw new Error("Horizon named no signers");
+      return a.signing;
+    },
     hasUsdcTrustline: async (pubkey) => {
       const a = await readFunderAccount(pubkey, { horizonUrl: env.HORIZON_URL, usdcIssuer: env.USDC_ISSUER });
       return a.kind === "account" && a.usdc !== null;
     },
     trustlessWork: () => new TrustlessWorkClient(env.TW_BASE_URL, env.TW_API_KEY).checkKey(keys.admin),
-    migrations: async () => {
-      const rows = await db.execute(sql`select count(*)::int as n from drizzle.__drizzle_migrations`);
-      return { applied: Number((rows[0] as { n: number } | undefined)?.n ?? 0), expected: journal.entries.length };
+    sorobanRpc: () => probeSorobanRpc(env.SOROBAN_RPC_URL, network.passphrase, { signal: AbortSignal.timeout(10_000) }),
+    sorobanRpcIsPublicDefault: new URL(env.SOROBAN_RPC_URL).host === new URL(network.sorobanRpcUrl).host,
+    appliedMigration: () => appliedMigration(db),
+    journal: journal.entries,
+    campaignCount: async () => (await db.select({ n: count() }).from(campaigns))[0]?.n ?? 0,
+    openEscrows: async () => {
+      const rows = await db
+        .select({ slug: campaigns.slug, contractId: campaigns.escrowContractId })
+        .from(campaigns)
+        .where(and(isNotNull(campaigns.escrowContractId), isNull(campaigns.closedAt)));
+      return rows.flatMap(({ slug, contractId }) => (contractId === null ? [] : [{ slug, contractId }]));
     },
-    campaignCount: async () => {
-      const rows = await db.execute(sql`select count(*)::int as n from campaign`);
-      return Number((rows[0] as { n: number } | undefined)?.n ?? 0);
-    },
+    escrowRoles: async (contractId) => (await getEscrow().readOnChain(contractId)).roles,
   });
   for (const line of lines) process.stdout.write(`${!line.ok ? "FAIL" : line.warn ? "WARN" : "ok  "}  ${line.text}\n`);
   return lines.every((l) => l.ok) ? 0 : 1;

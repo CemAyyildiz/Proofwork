@@ -140,7 +140,7 @@ async function submit(wallet: string, source: string | null | Error, campaign = 
 }
 
 async function shown(publicSources: ReadonlySet<string> = PUBLIC): Promise<Map<string, number | null>> {
-  return new Map((await reviewQueue(conn, publicSources)).map((q) => [q.submissionId, q.sharedFundingCount]));
+  return new Map((await reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn, publicSources)).map((q) => [q.submissionId, q.sharedFundingCount]));
 }
 
 /**
@@ -185,7 +185,7 @@ describe("review queue and decision", () => {
     vi.stubEnv("SESSION_SECRET", "s".repeat(43));
     if (publicFundingSources !== undefined) vi.stubEnv("PUBLIC_FUNDING_SOURCES", publicFundingSources);
     const fresh = await import("@/services/review");
-    return new Map((await fresh.reviewQueue(conn)).map((q) => [q.submissionId, q.sharedFundingCount]));
+    return new Map((await fresh.reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn)).map((q) => [q.submissionId, q.sharedFundingCount]));
   }
 
   it("default public sources: Friendbot-created wallets are not linked, a private creator still is", async () => {
@@ -298,15 +298,18 @@ describe("review queue and decision", () => {
     await submit(A, FRIENDBOT);
     await submit(B, A);
     await submit(C, A);
-    const queue = await reviewQueue(conn, PUBLIC);
+    const queue = await reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn, PUBLIC);
     expect(queue.map((q) => q.sharedFundingCount)).toEqual([2, 2, 2]);
     for (const q of queue) {
       expect(Object.keys(q).sort()).toEqual([
         "campaign",
+        "funderCreatedWallet",
         "postHiddenSince",
         "postLatestId",
         "postMissingSince",
+        "postedAt",
         "priorDecision",
+        "removedPaidPosts",
         "sharedFundingCount",
         "shortId",
         "status",
@@ -468,7 +471,7 @@ describe("Month 1 rows after the migration", () => {
 
       // A Month 1 row has no stored source: not checked, and not counted even for a new wallet that its wallet created.
       await conn.insert(submissions).values({ id: "sub_new", shortId: "m2cccccc", campaignId: "cmp_m1", contributorPubkey: D, workUrl: "https://x.com/c/status/3", fundingSource: C });
-      const queue = await reviewQueue(conn, PUBLIC);
+      const queue = await reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn, PUBLIC);
       expect(Object.fromEntries(queue.map((q) => [q.submissionId, q.sharedFundingCount]))).toEqual({ sub_m2: null, sub_new: 0 });
       expect((await conn.select().from(decisions)).map((d) => d.decisionHash)).toEqual([hash]);
     } finally {
@@ -493,9 +496,12 @@ describe("review card", () => {
           workUrl: "https://x.com/a/status/1",
           submittedAt: "2026-10-12T10:00:00.000Z",
           status: "pending",
-          campaign: { id: "cmp_1", slug: "camp-1", title: "Campaign", brief: "A brief long enough to pass validation.", deadlineAt: "2026-10-20T18:00:00.000Z" },
+          postedAt: "2026-10-12T09:00:00.000Z",
+          campaign: { id: "cmp_1", slug: "camp-1", title: "Campaign", brief: "A brief long enough to pass validation.", deadlineAt: "2026-10-20T18:00:00.000Z", createdAt: "2026-10-10T10:00:00.000Z" },
           priorDecision: null,
           sharedFundingCount,
+          funderCreatedWallet: false,
+          removedPaidPosts: 0,
           postMissingSince,
           postHiddenSince: null,
           postLatestId,
@@ -523,9 +529,9 @@ describe("review card", () => {
     const html = card(0, undefined, null, 0, "1841200000000000009");
     expect(text(html)).toContain("Edited after submission.");
     expect(html).toContain('href="https://x.com/i/status/1841200000000000009"');
-    expect(html).toContain('href="https://x.com/a/status/1"');
+    expect(html).toContain('href="https://x.com/i/status/1"');
     expect(text(card(0))).not.toContain("Edited after submission");
-    expect(card(0)).not.toContain("/i/status/");
+    expect(card(0)).not.toContain("1841200000000000009");
   });
 
   it("a linked card warns with the count and no wallet address", () => {
@@ -536,13 +542,14 @@ describe("review card", () => {
     expect(html).not.toContain("not checked");
   });
 
-  it("a linked card starts with all six signals on pass, exactly as an unlinked one", () => {
+  it("a linked card starts with no question answered, exactly as an unlinked one", () => {
     const [linked, unlinked] = [card(2), card(0)];
     expect(radios(linked)).toHaveLength(12);
-    expect(checkedValues(linked)).toEqual(Array.from({ length: 6 }, () => "pass"));
+    expect(checkedValues(linked)).toEqual([]);
     expect(radios(linked)).toEqual(radios(unlinked));
-    expect(text(linked)).toContain("6 / 6");
-    expect(text(linked)).toContain("Record PASS on-chain");
+    expect(text(linked)).toContain("0 / 6");
+    expect(text(linked)).toContain("6 questions still to answer.");
+    expect(text(linked)).not.toContain("Record PASS on-chain");
   });
 
   it("reads Closes before the deadline and Deadline passed after it", () => {

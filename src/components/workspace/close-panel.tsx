@@ -1,53 +1,67 @@
 "use client";
 
-import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { SIGN_WITHIN, TxExpiredError } from "@/components/tx-window";
+import { useId, useState, useTransition } from "react";
+import { payoutsCall } from "@/components/money-call";
+import { SIGN_WITHIN } from "@/components/tx-window";
 import { Button } from "@/components/ui/button";
+import { useFocusNext } from "@/components/use-focus-next";
+import { useSaid } from "@/components/use-form-error";
+import { describeStop, isStale, type Notice, type PreparedStep, type StepEnd, walletStep } from "@/components/wallet-step";
 import type { CloseBlocker } from "@/domain/campaign-status";
 import { signTransaction } from "@/wallet/kit";
-import { isSignatureRejection, walletErrorMessage } from "@/wallet/onboarding";
-import { describeBlocker } from "./campaign-phase";
-import { payoutsCall } from "./funder-api";
+import { CLOSE_SENT, describeBlocker, STUCK_RELEASE } from "./campaign-phase";
 
-type Notice = { tone: "muted" | "fail"; text: string };
-
-const message = (e: unknown) => (e instanceof Error ? e.message : walletErrorMessage(e));
-
-/** The line for a close submit the server did not confirm: an expired one was never sent, anything else may be on chain. */
-export function closeSubmitNotice(e: unknown): Notice {
-  if (e instanceof TxExpiredError) return { tone: "fail", text: `${e.message.replace(/\.$/, "")}. Nothing was sent.` };
-  return { tone: "fail", text: `The close may have reached the chain; refresh to see (${message(e)}).` };
+/** The line under the panel once a close ended. One that was on chain already is as closed as one signed now. */
+export function closeNotice(end: StepEnd<unknown>): Notice {
+  if (end.kind === "nothing") return { tone: "muted", text: "Nothing to sign." };
+  if (end.kind === "done" || end.kind === "recorded") {
+    return { tone: "muted", text: "Campaign closed. Anything left in the escrow goes back to the funder when the dispute resolver returns it." };
+  }
+  return describeStop(end, "close");
 }
 
 /**
- * Close campaign: the one irreversible funder action, so it asks once more
- * before the wallet does. Every blocker is listed, and the button's title
- * carries them too. A blocker arriving with a refresh takes the confirmation
- * back down. The server checks the same conditions again.
+ * Close campaign. It ends the campaign for good, so it asks once more before
+ * the wallet does. Every blocker is listed, and the button's title carries
+ * them too. A blocker arriving with a refresh takes the confirmation back
+ * down. The server checks the same conditions again. A close that was sent
+ * already (`sent`) was confirmed then: the button looks it up at once.
  */
 export function ClosePanel({
   campaignId,
   funderPubkey,
   blockers,
-  unpaidPasses,
+  unpaid,
+  reReviews = null,
   ended,
-  reviewer,
+  unfunded,
+  sent = false,
 }: {
   campaignId: string;
   funderPubkey: string;
   blockers: CloseBlocker[];
-  /** Passed submissions the funder has not approved; closing leaves them unpaid. */
-  unpaidPasses: number;
+  /** What closing now would leave unpaid (`unpaidLine`), or null. */
+  unpaid: string | null;
+  /** Who loses the right to a re-review by it (`reReviewLine`), or null. */
+  reReviews?: string | null;
   /** The deadline has passed: submissions are already shut. */
   ended: boolean;
-  reviewer: boolean;
+  /** For a campaign that was never funded and whose escrow holds money all the same: why it can be closed. */
+  unfunded?: string;
+  /** A close went out and is not recorded here (`NextStep.sent`). */
+  sent?: boolean;
 }) {
   const router = useRouter();
   const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<Notice | null>(null);
+  const [working, setWorking] = useState(false);
+  const [signing, setSigning] = useState(false);
+  // Busy until the refreshed page is here, so a close that went through is not offered again.
+  const [refreshing, startRefresh] = useTransition();
+  const busy = working || refreshing;
+  const [notice, setNotice] = useSaid<Notice>();
+  const focusNext = useFocusNext();
+  const id = useId();
   const reasons = blockers.map(describeBlocker);
   const blocked = reasons.length > 0;
   const blockKey = reasons.join("|");
@@ -60,41 +74,21 @@ export function ClosePanel({
   }
 
   async function close() {
-    setBusy(true);
+    setWorking(true);
     setNotice(null);
-    let op: { opId: string; unsignedXdr: string } | undefined;
-    try {
-      op = (await payoutsCall<{ ops: Array<{ opId: string; unsignedXdr: string }> }>(campaignId, { action: "prepare", kind: "close" })).ops[0];
-    } catch (e) {
-      setNotice({ tone: "fail", text: `Close refused: ${message(e)}. Nothing was sent.` });
-      setBusy(false);
-      router.refresh();
-      return;
-    }
-    if (!op) {
-      setNotice({ tone: "muted", text: "Nothing to sign." });
-      setBusy(false);
-      router.refresh();
-      return;
-    }
-    let signedXdr: string;
-    try {
-      signedXdr = await signTransaction(funderPubkey, op.unsignedXdr);
-    } catch (e) {
-      setNotice(isSignatureRejection(e) ? { tone: "muted", text: "Signature cancelled in your wallet. Nothing was sent." } : { tone: "fail", text: `${message(e)}. Nothing was sent.` });
-      setBusy(false);
-      return;
-    }
-    try {
-      await payoutsCall(campaignId, { action: "submit", kind: "close", opId: op.opId, signedXdr });
-      setConfirming(false);
-      setNotice({ tone: "muted", text: "Campaign closed. The dispute resolver can now return the remainder." });
-    } catch (e) {
-      setNotice(closeSubmitNotice(e));
-    } finally {
-      setBusy(false);
-      router.refresh();
-    }
+    const end = await walletStep({
+      prepare: async () => (await payoutsCall<{ ops: PreparedStep[] }>(campaignId, { action: "prepare", kind: "close" })).ops[0] ?? null,
+      sign: (xdr) => {
+        setSigning(true);
+        return signTransaction(funderPubkey, xdr);
+      },
+      submit: (op) => payoutsCall(campaignId, { action: "submit", kind: "close", ...op }),
+    });
+    setSigning(false);
+    setNotice(closeNotice(end));
+    if (end.kind === "done" || end.kind === "recorded") setConfirming(false);
+    setWorking(false);
+    if (isStale(end)) startRefresh(() => router.refresh());
   }
 
   return (
@@ -105,12 +99,26 @@ export function ClosePanel({
             Close campaign
           </h3>
           <p className="mt-3 text-sm leading-relaxed text-white/60">
-            {ended ? "Submissions are shut. " : "Closing now stops new submissions before the deadline. "}
-            Closing records the end on Stellar; the dispute resolver then returns what is left in escrow to the funder&apos;s wallet.
+            {sent ? CLOSE_SENT : (unfunded ?? `${ended ? "Submissions are shut." : "Closing now stops new submissions before the deadline."} Closing records the end on Stellar; the dispute resolver then returns anything left in the escrow to the funder's wallet.`)}
           </p>
+          {reReviews && !sent ? <p className="mt-2 text-sm leading-relaxed text-white/75">{reReviews}</p> : null}
         </div>
-        {!confirming ? (
-          <Button variant="danger" size="sm" disabled={blocked || busy} title={blocked ? reasons.join("; ") : undefined} onClick={() => setConfirming(true)}>
+        {sent ? (
+          <Button size="sm" busy={busy} busyLabel={signing ? SIGN_WITHIN : "Looking it up…"} onClick={() => void close()}>
+            Finish the close
+          </Button>
+        ) : !confirming ? (
+          <Button
+            id={`${id}-close`}
+            variant="danger"
+            size="sm"
+            disabled={blocked || busy}
+            title={blocked ? reasons.join("; ") : undefined}
+            onClick={() => {
+              focusNext(`${id}-keep`);
+              setConfirming(true);
+            }}
+          >
             Close campaign
           </Button>
         ) : null}
@@ -127,28 +135,34 @@ export function ClosePanel({
               </li>
             ))}
           </ul>
-          {reviewer && blockers.some((b) => b.kind === "review") ? (
-            <Link href="/review" className="mt-3 inline-flex min-h-9 items-center rounded-full border border-white/15 px-4 text-[13px] font-semibold text-text transition-colors hover:border-white/40">
-              Open the review queue →
-            </Link>
-          ) : null}
         </div>
       ) : null}
+      {blockers.some((b) => b.kind === "release") ? <p className="mt-3 text-[13px] leading-relaxed text-white/60">{STUCK_RELEASE}</p> : null}
 
-      {confirming && !blocked ? (
+      {confirming && !blocked && !sent ? (
         <div className="mt-5 rounded-[20px] border border-fail-line bg-fail-soft p-5">
-          <p className="text-[15px] font-semibold text-text">This cannot be undone.</p>
-          <p className="mt-1.5 text-[13.5px] leading-relaxed text-white/70">
-            The campaign takes no new submissions or payouts after this.
-            {unpaidPasses > 0
-              ? ` ${unpaidPasses} passed ${unpaidPasses === 1 ? "submission stays" : "submissions stay"} unpaid; approve and release ${unpaidPasses === 1 ? "it" : "them"} first if you mean to pay.`
-              : ""}
-          </p>
+          <div id={`${id}-asked`}>
+            <p className="text-[15px] font-semibold text-text">This cannot be undone.</p>
+            <p className="mt-1.5 text-[13.5px] leading-relaxed text-white/70">
+              The campaign takes no new submissions or payouts after this.
+              {unpaid ? ` ${unpaid}` : ""}
+            </p>
+          </div>
           <div className="mt-4 flex flex-wrap gap-3">
             <Button variant="danger" size="sm" busy={busy} busyLabel={SIGN_WITHIN} onClick={() => void close()}>
               Sign and close
             </Button>
-            <Button variant="secondary" size="sm" disabled={busy} onClick={() => setConfirming(false)}>
+            <Button
+              id={`${id}-keep`}
+              aria-describedby={`${id}-asked`}
+              variant="secondary"
+              size="sm"
+              disabled={busy}
+              onClick={() => {
+                focusNext(`${id}-close`);
+                setConfirming(false);
+              }}
+            >
               Keep it open
             </Button>
           </div>

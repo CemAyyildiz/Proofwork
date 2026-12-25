@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
  * key prefix carries the network so testnet and mainnet, which share one
  * Redis, never share a count. The Upstash clients are swapped for recorders.
  */
-const made = vi.hoisted(() => ({ limiters: [] as Array<{ prefix: unknown }>, redis: [] as Array<{ url: unknown }>, answer: { success: true } as { success: boolean; reason?: string }, error: null as Error | null }));
+const made = vi.hoisted(() => ({ limiters: [] as Array<{ prefix: unknown }>, redis: [] as Array<{ url: unknown }>, asked: [] as unknown[][], answer: { success: true } as { success: boolean; reason?: string }, error: null as Error | null }));
 
 vi.mock("@upstash/redis", () => ({
   Redis: class {
@@ -21,7 +21,8 @@ vi.mock("@upstash/ratelimit", () => ({
       constructor(opts: { prefix: unknown }) {
         made.limiters.push(opts);
       }
-      async limit() {
+      async limit(...args: unknown[]) {
+        made.asked.push(args);
         if (made.error) throw made.error;
         return made.answer;
       }
@@ -35,6 +36,7 @@ async function limitersFor(over: Record<string, string>) {
   vi.unstubAllEnvs();
   made.limiters = [];
   made.redis = [];
+  made.asked = [];
   made.answer = { success: true };
   made.error = null;
   vi.stubEnv("DATABASE_URL", "postgres://u:p@localhost/db");
@@ -67,6 +69,17 @@ describe("rate limiter in production", () => {
     await expect(enforce(limiters.auth, "verify:203.0.113.9:GABC")).rejects.toMatchObject({ code: "UNAVAILABLE" });
     expect(error).toHaveBeenCalledWith("ratelimit unavailable", { limiter: "auth", err: "ERR max daily request limit exceeded" });
     error.mockRestore();
+  });
+
+  it("counts a request by what it asks for", async () => {
+    const limiters = await limitersFor({ STELLAR_NETWORK: "testnet", NEXT_PUBLIC_STELLAR_NETWORK: "testnet", UPSTASH_REDIS_REST_URL: "https://r.example", UPSTASH_REDIS_REST_TOKEN: "t" });
+    const { enforce } = await import("@/lib/ratelimit");
+    await enforce(limiters.payout, "payout:G");
+    await enforce(limiters.payoutPosts, "payout-posts:G", undefined, 10);
+    expect(made.asked).toEqual([
+      ["payout:G", { rate: 1 }],
+      ["payout-posts:G", { rate: 10 }],
+    ]);
   });
 
   it("refuses to run without Upstash instead of counting in memory", async () => {

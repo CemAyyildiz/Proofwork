@@ -1,13 +1,16 @@
 import "server-only";
 import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
-import { PLAIN, PLAIN_LINES, PLAIN_TEXT } from "@/domain/plain-text";
+import { NO_SUBMISSIONS } from "@/domain/campaign-status";
+import { plainLines, plainText } from "@/domain/plain-text";
 import { db, type Db } from "@/db/client";
 import { campaigns, payouts, profiles, submissions, xAccounts } from "@/db/schema";
-import { submissionState, type SubmissionState } from "@/domain/submission-state";
+import { holdOf, submissionState, type SubmissionState, type SubmissionStateInput } from "@/domain/submission-state";
 import { isCountryCode, PROFILE_LIMITS, TELEGRAM_PATTERN } from "@/domain/profile";
 import { pubkeySchema } from "@/domain/wallet-auth";
 import { AppError } from "@/lib/errors";
+import { closesInFlight } from "./escrow-ops";
+import { assertNotBlocked, blockedAmong, blockState } from "./moderation";
 import { placesGiven } from "./my-submissions";
 import { contributorPayouts, type RecentPayout } from "./public-directory";
 import { countSubmissionsByCampaign } from "./submission-counts";
@@ -26,14 +29,8 @@ function optional<T extends z.ZodType>(inner: T) {
 
 /** The body of a save. It has no pubkey: the row is always the session wallet's. Unknown keys are dropped. */
 export const profileSchema = z.object({
-  displayName: z.string().trim().min(1).max(PROFILE_LIMITS.displayName).regex(PLAIN_TEXT, PLAIN),
-  // Windows and old Mac line breaks become plain newlines before the checks.
-  bio: optional(
-    z.preprocess(
-      (v) => (typeof v === "string" ? v.replace(/\r\n?/g, "\n") : v),
-      z.string().trim().max(PROFILE_LIMITS.bio).regex(PLAIN_LINES, PLAIN),
-    ),
-  ),
+  displayName: plainText(1, PROFILE_LIMITS.displayName),
+  bio: optional(plainLines(0, PROFILE_LIMITS.bio)),
   telegram: optional(
     z
       .string()
@@ -42,7 +39,7 @@ export const profileSchema = z.object({
       .transform((v) => v.replace(/^@/, "")),
   ),
   country: optional(z.string().refine(isCountryCode, "an ISO 3166-1 alpha-2 country code")),
-  city: optional(z.string().trim().max(PROFILE_LIMITS.city).regex(PLAIN_TEXT, PLAIN)),
+  city: optional(plainText(0, PROFILE_LIMITS.city)),
 });
 
 /** What a caller hands `saveProfile`; the schema decides what is kept. */
@@ -77,9 +74,13 @@ function ownerOf(actor: { pubkey: string }): string {
   return pk.data;
 }
 
-/** Saves the actor's own profile; the row is keyed by the actor alone, whatever the input carries. */
+/**
+ * Saves the actor's own profile; the row is keyed by the actor alone, whatever
+ * the input carries. Refused for a blocked wallet, which can still erase it.
+ */
 export async function saveProfile(input: ProfileInput, actor: { pubkey: string }, conn: Db = db): Promise<OwnProfile> {
   const pubkey = ownerOf(actor);
+  await assertNotBlocked(pubkey, conn);
   const parsed = profileSchema.safeParse(input);
   if (!parsed.success) {
     throw AppError.validation("invalid profile", { issues: parsed.error.issues.map((i) => ({ path: i.path, message: i.message })) });
@@ -130,19 +131,22 @@ export interface ApprovedSubmission {
   submittedAt: Date;
   /** Null until the payout is released on chain. */
   payout: WorkPayout | null;
-  /** What follows from the pass: paid, a payout on its way, a chance at a prize, or none of them. */
-  standing: "paid" | "waiting" | "eligible" | "no-prize" | "unpaid";
+  /** What follows from the pass: paid, a payout on its way, a chance at a prize, nothing while a block lasts (`held`), or none of them (`settled`: its payout was disputed and the prize went elsewhere). */
+  standing: "paid" | "waiting" | "eligible" | "held" | "no-prize" | "unpaid" | "settled" | "unrecorded";
 }
 
 function standingOf(state: SubmissionState): ApprovedSubmission["standing"] {
   switch (state.kind) {
     case "paid":
     case "eligible":
+    case "unrecorded":
       return state.kind;
     case "not-selected":
       return "no-prize";
     case "closed-unpaid":
       return "unpaid";
+    case "not-paid":
+      return "settled";
     default:
       return "waiting";
   }
@@ -160,6 +164,10 @@ export interface FundedCampaign {
   deadlineAt: Date;
   /** Payouts released from its escrow so far. */
   paid: number;
+  /** Payouts that are over on the escrow, by the close or one on its way, without a transaction recorded here (`payoutOver`). */
+  unrecorded: number;
+  /** The wallet is blocked or its close is on its way, so the campaign takes no posts before the deadline either. */
+  paused: boolean;
 }
 
 /**
@@ -237,6 +245,7 @@ export async function profileView(pubkey: string, conn: Db = db): Promise<Profil
       submittedAt: submissions.submittedAt,
       campaignId: campaigns.id,
       prizes: campaigns.prizes,
+      funder: campaigns.funderPubkey,
       closedAt: campaigns.closedAt,
       deadlineAt: campaigns.deadlineAt,
       postRemovedAt: submissions.postRemovedAt,
@@ -254,6 +263,7 @@ export async function profileView(pubkey: string, conn: Db = db): Promise<Profil
     .orderBy(desc(submissions.submittedAt))
     .limit(LIST_LIMIT);
   const given = await placesGiven(approved.filter((s) => s.prizes !== null).map((s) => s.campaignId), conn);
+  const blocked = await blockedAmong([pubkey, ...approved.map((s) => s.funder)], conn);
   const [approvedTotal] = await conn
     .select({ n: sql<number>`count(*)::int` })
     .from(submissions)
@@ -290,31 +300,36 @@ export async function profileView(pubkey: string, conn: Db = db): Promise<Profil
     fundedRows.map((c) => c.id),
     conn,
   );
+  const closing = await closesInFlight([...approved.map((s) => s.campaignId), ...fundedRows.map((c) => c.id)], conn);
 
   return {
     pubkey,
     displayName: row?.displayName ?? null,
     bio: row?.bio ?? null,
     xUrl: x ? xProfileUrl(x.xUserId) : null,
-    submissions: approved.map(({ workUrl, campaignTitle, campaignSlug, submittedAt, amount, releaseTxHash, releasedAt, ...s }) => ({
-      workUrl,
-      campaignTitle,
-      campaignSlug,
-      submittedAt,
-      payout: s.payoutStatus === "released" && amount !== null && releaseTxHash !== null && releasedAt !== null ? { amount, releaseTxHash, releasedAt } : null,
-      standing: standingOf(
-        submissionState({
-          status: s.status,
-          postRemovedAt: s.postRemovedAt,
-          // Every row here is approved, so its latest decision is a pass.
-          decisions: [{ outcome: "PASS", txHash: "recorded" }],
-          payout: s.payoutStatus !== null && amount !== null ? { status: s.payoutStatus, place: s.place, amount, releaseTxHash } : null,
-          campaign: { winners: s.prizes !== null, closedAt: s.closedAt, deadlineAt: s.deadlineAt, placesLeft: s.prizes ? s.prizes.length - (given.get(s.campaignId) ?? 0) : 0 },
-        }),
-      ),
-    })),
+    submissions: approved.map(({ workUrl, campaignTitle, campaignSlug, submittedAt, amount, releaseTxHash, releasedAt, ...s }) => {
+      const post: SubmissionStateInput = {
+        status: s.status,
+        postRemovedAt: s.postRemovedAt,
+        // Every row here is approved, so its latest decision is a pass.
+        decisions: [{ outcome: "PASS", txHash: "recorded" }],
+        payout: s.payoutStatus !== null && amount !== null ? { status: s.payoutStatus, place: s.place, amount, releaseTxHash } : null,
+        campaign: { winners: s.prizes !== null, closedAt: s.closedAt, deadlineAt: s.deadlineAt, placesLeft: s.prizes ? s.prizes.length - (given.get(s.campaignId) ?? 0) : 0, closing: closing.has(s.campaignId) },
+      };
+      return {
+        workUrl,
+        campaignTitle,
+        campaignSlug,
+        submittedAt,
+        payout: s.payoutStatus === "released" && amount !== null && releaseTxHash !== null && releasedAt !== null ? { amount, releaseTxHash, releasedAt } : null,
+        standing: holdOf(post, { wallet: blocked.has(pubkey), funder: blocked.has(s.funder) }) ? "held" : standingOf(submissionState(post)),
+      };
+    }),
     payouts: await contributorPayouts(pubkey, LIST_LIMIT, conn),
-    funded: fundedRows.map(({ id, ...c }) => ({ ...c, paid: counts.get(id)?.paid ?? 0 })),
+    funded: fundedRows.map(({ id, ...c }) => {
+      const n = counts.get(id) ?? NO_SUBMISSIONS;
+      return { ...c, paid: n.paid, unrecorded: c.closedAt || closing.has(id) ? n.unrecorded + n.awaitingSignature + n.unfinished : 0, paused: blocked.has(pubkey) || closing.has(id) };
+    }),
     approvedCount: approvedTotal?.n ?? 0,
     payoutCount: paid?.n ?? 0,
     fundedCount: fundedTotal?.n ?? 0,
@@ -322,11 +337,15 @@ export async function profileView(pubkey: string, conn: Db = db): Promise<Profil
   };
 }
 
-/** What `/u/<pubkey>` shows, or null when the wallet never saved a display name. No contact field is read. */
+/**
+ * What `/u/<pubkey>` shows, or null when the wallet never saved a display name
+ * or is blocked: a name and a bio are the wallet's own words, and a block takes
+ * them off the site. No contact field is read.
+ */
 export async function publicProfile(pubkey: string, conn: Db = db): Promise<PublicProfile | null> {
   // A wallet without a name is not read any further.
   const [named] = await conn.select({ n: profiles.displayName }).from(profiles).where(and(eq(profiles.pubkey, pubkey), isNotNull(profiles.displayName))).limit(1);
-  if (!named) return null;
+  if (!named || (await blockState(pubkey, conn))) return null;
   const view = await profileView(pubkey, conn);
   const { displayName } = view;
   return displayName ? { ...view, displayName } : null;

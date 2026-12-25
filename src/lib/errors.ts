@@ -20,6 +20,13 @@ export type ErrorCode =
 export const EXPIRED_MESSAGE =
   "The transaction expired before it was sent: a wallet has about 2 minutes to sign. Press the button again and sign right away.";
 
+/** What a form shows after a server fault: the write may have been recorded before it failed. */
+export const INTERNAL_MESSAGE = "Proofwork hit an error. Reload the page to see whether it went through, then try again.";
+
+export const RATE_LIMITED_MESSAGE = "Too many tries. Wait a few minutes and try again.";
+/** For the limits that count over an hour. */
+export const RATE_LIMITED_HOUR_MESSAGE = "Too many tries. Wait an hour and try again.";
+
 export class AppError extends Error {
   constructor(
     readonly code: ErrorCode,
@@ -34,7 +41,8 @@ export class AppError extends Error {
   static validation(message: string, details?: Record<string, unknown>): AppError {
     return new AppError("VALIDATION", message, details);
   }
-  static unauthenticated(message = "authentication required"): AppError {
+  /** The default is what a form shows when the 24-hour sign-in ended under an open page. */
+  static unauthenticated(message = "Your sign-in has ended. Connect your wallet again."): AppError {
     return new AppError("UNAUTHENTICATED", message);
   }
   static forbidden(message = "not allowed"): AppError {

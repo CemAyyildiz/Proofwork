@@ -1,7 +1,11 @@
 import { max, sql } from "drizzle-orm";
 import { bigint, pgSchema, serial, text } from "drizzle-orm/pg-core";
+import { z } from "zod";
 import type { Db } from "@/db/client";
+import { schemaVersion, type Migration } from "@/domain/schema-version";
 import { log } from "@/lib/logger";
+import type { JobRun } from "./job-run";
+import type { SorobanRpcState } from "./soroban-rpc";
 
 /**
  * What `/api/health` checks, read without writing anything. Every probe is
@@ -10,8 +14,8 @@ import { log } from "@/lib/logger";
  * stops); one the deployment does not use is `skipped`.
  *
  * Two scopes: `checkCore` (database and schema) is all the public answer
- * runs; `checkHealth` adds the providers, balances and the sweep, for the
- * bearer of the secret only.
+ * runs; `checkHealth` adds the providers, balances, the sweep, the escrow guard
+ * and X, for the bearer of the secret only.
  *
  * `detail` is for the operator behind the bearer secret only: it may name a
  * migration or a balance, never a host, a key or an error from a provider
@@ -44,10 +48,8 @@ export interface CoreProbes {
   database: () => Promise<void>;
   /** `created_at` of the newest migration the database has applied, or null when it has none. */
   appliedMigration: () => Promise<number | null>;
-  /** The newest migration bundled with this build (`_journal.json`). */
-  expectedMigration: { when: number; tag: string };
-  /** Tags of the bundled migrations by `when`, to name what the database has. */
-  migrationTags: ReadonlyMap<number, string>;
+  /** The migrations bundled with this build (`_journal.json`): the database must be at the last one or later. */
+  journal: readonly Migration[];
   now: () => Date;
   /** Each probe gives up after this long. */
   timeoutMs?: number;
@@ -58,6 +60,8 @@ export interface HealthProbes extends CoreProbes {
   redis: ((signal: AbortSignal) => Promise<void>) | null;
   /** Resolves when Horizon answers. */
   horizon: (signal: AbortSignal) => Promise<void>;
+  /** Every money step reads the escrow there. "other-network" when it serves another network; throws when it is down or behind. */
+  sorobanRpc: (signal: AbortSignal) => Promise<SorobanRpcState>;
   /** "rate-limited" when Trustless Work is up but its quota is spent; throws when it refuses or does not answer. */
   trustlessWork: (signal: AbortSignal) => Promise<"ok" | "rate-limited">;
   /** The server accounts that pay network fees. */
@@ -66,6 +70,10 @@ export interface HealthProbes extends CoreProbes {
   spendableXlm: (pubkey: string, signal: AbortSignal) => Promise<string | null>;
   /** When the post sweep last finished; null as a probe when the deployment runs no sweep. */
   lastSweep: (() => Promise<Date | null>) | null;
+  /** The last transaction built by Trustless Work that the guard refused ("escrow-refused" in `job_run`), or null when there is none. */
+  lastRefusal: () => Promise<JobRun | null>;
+  /** What X last answered ("x-lookup" in `job_run`), or null when nothing was recorded; null as a probe without X credentials. X is never asked here: it bills each look-up. */
+  lastXAnswer: (() => Promise<JobRun | null>) | null;
 }
 
 /**
@@ -75,6 +83,22 @@ export interface HealthProbes extends CoreProbes {
  * hours still counts as down; an external scheduler would let this come back down.
  */
 export const SWEEP_MAX_AGE_MS = 8 * 60 * 60_000;
+
+/**
+ * A refused provider transaction means Trustless Work moved to other contract code, or
+ * something is changing its answers. It counts as down for this long, so the uptime
+ * check mails the operator even when nobody tries again.
+ */
+export const REFUSAL_ALARM_MS = 24 * 60 * 60_000;
+const refusalSummary = z.object({ op: z.string().max(40), check: z.string().max(200) });
+
+/** `failure` is left out once X has answered again. */
+const xSummary = z.object({ failedAt: z.coerce.date(), failure: z.string().max(40) });
+/** Token revoked, credit used up, app suspended: X says no until the operator acts. */
+const X_REFUSALS: readonly string[] = ["status 401", "status 402", "status 403"];
+
+/** Whole minutes since `at`. A clock a little ahead on the database side is not a negative age. */
+const minutesSince = (at: Date, now: Date) => Math.floor(Math.max(0, now.getTime() - at.getTime()) / 60_000);
 const DEFAULT_TIMEOUT_MS = 5_000;
 
 class ProbeTimeout extends Error {
@@ -101,8 +125,6 @@ async function within<T>(ms: number, run: (signal: AbortSignal) => Promise<T>): 
     clearTimeout(timer);
   }
 }
-
-const short = (pubkey: string) => `${pubkey.slice(0, 4)}…${pubkey.slice(-4)}`;
 
 /**
  * Runs `check` for one component. A throw is logged with its message and
@@ -131,13 +153,8 @@ function coreComponents(p: CoreProbes): Promise<Component>[] {
       return { status: "ok", detail: "answers queries" };
     }),
     component("schema", ms, async () => {
-      const applied = await p.appliedMigration();
-      const want = p.expectedMigration;
-      if (applied === want.when) return { status: "ok", detail: `at ${want.tag}` };
-      // A newer migration is applied before its code is deployed: expected during a release, and the old code still runs.
-      if (applied !== null && applied > want.when) return { status: "ok", detail: "database ahead of build" };
-      const have = applied === null ? "no migration" : (p.migrationTags.get(applied) ?? "a migration this build does not know");
-      return { status: "down", detail: `database has ${have}, this build expects ${want.tag}` };
+      const { state, detail } = schemaVersion(await p.appliedMigration(), p.journal);
+      return { status: state === "behind" ? "down" : "ok", detail };
     }),
   ];
 }
@@ -163,27 +180,46 @@ export async function checkHealth(p: HealthProbes): Promise<HealthReport> {
       await p.horizon(signal);
       return { status: "ok", detail: "answers" };
     }),
+    component("soroban-rpc", ms, async (signal) =>
+      (await p.sorobanRpc(signal)) === "ok" ? { status: "ok", detail: "healthy, on this network" } : { status: "down", detail: "serves another network than this deployment" },
+    ),
     component("trustless-work", ms, async (signal) =>
       (await p.trustlessWork(signal)) === "ok" ? { status: "ok", detail: "accepts the API key" } : { status: "ok", detail: "rate limited" },
     ),
     ...p.accounts.map((a) =>
       component(`balance:${a.label}`, ms, async (signal) => {
         const xlm = await p.spendableXlm(a.pubkey, signal);
-        if (xlm === null) return { status: "down", detail: `${short(a.pubkey)} does not exist on the network` };
+        // The address in full: it is where the operator has to send the XLM.
+        if (xlm === null) return { status: "down", detail: `${a.pubkey} does not exist on the network` };
         const enough = Number(xlm) >= a.minXlm;
-        return { status: enough ? "ok" : "down", detail: `${short(a.pubkey)} has ${xlm} XLM free, threshold ${a.minXlm}` };
+        return { status: enough ? "ok" : "down", detail: `${a.pubkey} has ${xlm} XLM free, threshold ${a.minXlm}` };
       }),
     ),
     component("post-sweep", ms, async () => {
       if (p.lastSweep === null) return { status: "skipped", detail: "no sweep configured (CRON_SECRET unset)" };
       const last = await p.lastSweep();
       if (last === null) return { status: "down", detail: "has never finished" };
-      // A clock a little ahead on the database side is not a negative age.
-      const age = Math.max(0, now.getTime() - last.getTime());
-      const ageMin = Math.floor(age / 60_000);
-      return age < SWEEP_MAX_AGE_MS
+      const ageMin = minutesSince(last, now);
+      return now.getTime() - last.getTime() < SWEEP_MAX_AGE_MS
         ? { status: "ok", detail: `last finished ${ageMin} min ago` }
         : { status: "down", detail: `last finished ${ageMin} min ago, limit ${SWEEP_MAX_AGE_MS / 60_000}` };
+    }),
+    component("escrow-guard", ms, async () => {
+      const last = await p.lastRefusal();
+      if (last === null || now.getTime() - last.at.getTime() >= REFUSAL_ALARM_MS) return { status: "ok", detail: "nothing refused in the last day" };
+      const what = refusalSummary.safeParse(last.summary);
+      return { status: "down", detail: `refused a transaction ${minutesSince(last.at, now)} min ago${what.success ? `: ${what.data.op}, ${what.data.check}` : ""}` };
+    }),
+    component("x", ms, async () => {
+      if (p.lastXAnswer === null) return { status: "skipped", detail: "no X credentials set" };
+      const last = await p.lastXAnswer();
+      if (last === null) return { status: "ok", detail: "no look-up recorded yet" };
+      const failed = xSummary.safeParse(last.summary);
+      if (!failed.success) return { status: "ok", detail: `last answered ${minutesSince(last.at, now)} min ago` };
+      const { failedAt, failure } = failed.data;
+      const ago = `${minutesSince(failedAt, now)} min ago (${failure})`;
+      // Busy or briefly away is not down: the next look-up may work, and a sweep that keeps failing shows in "post-sweep".
+      return X_REFUSALS.includes(failure) ? { status: "down", detail: `X refused the last look-up ${ago}` } : { status: "ok", detail: `no answer ${ago}, not a refusal` };
     }),
   ]);
   return report(now, components);

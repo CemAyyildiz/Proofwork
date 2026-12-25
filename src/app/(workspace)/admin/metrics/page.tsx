@@ -39,9 +39,9 @@ export default async function MetricsPage() {
       <PageHeader
         eyebrow="Operator"
         title="Metrics"
-        description={`Counted from this deployment's database on ${publicEnv.networkName}, at ${formatTimestamp(o.generatedAt)}. No page views are tracked.`}
+        description={`Counted from this deployment's database on ${publicEnv.networkName}, at ${formatTimestamp(o.generatedAt)}. Page views are counted by Vercel, not here.`}
         action={
-          <a href="/api/admin/metrics" download className={buttonClasses("secondary", "sm")}>
+          <a href="/api/admin/metrics" className={buttonClasses("secondary", "sm")}>
             Download CSV
           </a>
         }

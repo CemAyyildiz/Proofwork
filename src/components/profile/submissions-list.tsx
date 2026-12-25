@@ -3,7 +3,7 @@ import { cx } from "@/components/ui/cx";
 import { HashChip } from "@/components/ui/hash-chip";
 import { ax, Label } from "@/components/workspace/kit";
 import { publicEnv } from "@/config/public-env";
-import { submissionStateLabel, type SubmissionState } from "@/domain/submission-state";
+import { holdNote, NO_RE_REVIEW_NOW, submissionStateLabel, UNRECORDED_PAYOUT, type SubmissionState } from "@/domain/submission-state";
 import { postVersionUrl } from "@/domain/submission-url";
 import { formatDateShort, formatDay } from "@/lib/format";
 import type { MySubmissionRow } from "@/services/my-submissions";
@@ -15,10 +15,11 @@ type Tone = "accent" | "fail" | "wait";
 const TONES: Record<SubmissionState["kind"], Tone> = {
   paid: "accent",
   won: "accent",
+  unrecorded: "accent",
   passed: "accent",
   eligible: "accent",
   "closed-unpaid": "wait",
-  "payment-failed": "fail",
+  "not-paid": "fail",
   "not-passed": "fail",
   removed: "fail",
   "closed-unreviewed": "wait",
@@ -53,6 +54,7 @@ export function SubmissionsList({ rows }: { rows: MySubmissionRow[] }) {
               <Link href={`/c/${r.campaign.slug}`} className="mt-2.5 inline-block rounded-sm font-display text-[1.35rem] leading-[1.05] [overflow-wrap:anywhere] hover:underline" style={{ fontVariationSettings: ax(90, 780) }}>
                 {r.campaign.title}
               </Link>
+              {r.hiddenNote ? <p className="mt-1.5 text-[13px] text-white/55">{r.hiddenNote}</p> : null}
               {(r.postRemoved && r.state.kind !== "removed") || r.postLatestId ? (
                 <p className="mt-1.5 text-[13px] text-white/55">
                   {r.postRemoved && r.state.kind !== "removed" ? "Post removed from X" : null}
@@ -77,12 +79,22 @@ export function SubmissionsList({ rows }: { rows: MySubmissionRow[] }) {
                   <NetAmount gross={r.state.amount} />
                   <HashChip value={r.state.releaseTxHash} href={publicEnv.explorerTxUrl(r.state.releaseTxHash)} />
                 </div>
+              ) : r.hold ? (
+                <p className="text-[13px] text-white/55">{holdNote(r.hold, r.state.kind === "eligible")}</p>
               ) : r.state.kind === "won" || r.state.kind === "passed" ? (
                 <p className="text-[13px] text-white/55">Payout not released yet</p>
+              ) : r.state.kind === "unrecorded" ? (
+                <p className="text-[13px] text-white/55">{UNRECORDED_PAYOUT}</p>
               ) : r.state.kind === "eligible" ? (
                 <p className="text-[13px] text-white/55">Eligible for a prize. The funder picks the winners after the deadline.</p>
               ) : r.state.kind === "closed-unpaid" ? (
                 <p className="text-[13px] text-white/55">The campaign closed without paying this post.</p>
+              ) : r.state.kind === "not-paid" ? (
+                <p className="text-[13px] text-white/55">Its payout was disputed on the escrow contract and settled without paying this wallet.</p>
+              ) : r.canAskReReview ? (
+                <p className="text-[13px] text-white/55">You can ask for one re-review on the campaign page.</p>
+              ) : r.reReviewShut ? (
+                <p className="text-[13px] text-white/55">{NO_RE_REVIEW_NOW}</p>
               ) : null}
             </div>
           </li>

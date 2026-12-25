@@ -5,22 +5,6 @@ import { Button } from "@/components/ui/button";
 
 const bar = "rounded-2xl bg-white/[0.06]";
 
-/** Instant placeholder while a dynamic page renders on the server. */
-export function PageSkeleton() {
-  return (
-    <div className="mx-auto max-w-[1180px] animate-pulse pb-24 pt-4 md:pt-6" aria-busy="true" aria-live="polite">
-      <span className="sr-only">Loading…</span>
-      <div className={`h-4 w-32 ${bar}`} />
-      <div className={`mt-5 h-16 w-3/4 max-w-[640px] ${bar}`} />
-      <div className={`mt-6 h-5 w-1/2 max-w-[420px] ${bar}`} />
-      <div className="mt-10 grid gap-4 md:grid-cols-2">
-        <div className="h-48 rounded-[28px] bg-white/[0.04]" />
-        <div className="h-48 rounded-[28px] bg-white/[0.04]" />
-      </div>
-    </div>
-  );
-}
-
 /** The bounty page while it renders: the hero's title, the yellow reward and the slot row, then the paper section. */
 export function BountySkeleton() {
   return (
@@ -73,8 +57,8 @@ export function DirectorySkeleton() {
   );
 }
 
-/** Route error fallback: a way back instead of a blank screen. */
-export function RouteError({ error, retry }: { error: Error & { digest?: string }; retry: () => void }) {
+/** Route error fallback: a way back instead of a blank screen. `note` replaces the line that says why. */
+export function RouteError({ error, retry, note }: { error: Error & { digest?: string }; retry: () => void; note?: string }) {
   return (
     <div className="mx-auto max-w-[620px] pb-24 pt-10">
       <div className="rounded-[30px] border border-white/10 bg-[#111] p-8 text-center sm:p-10">
@@ -82,7 +66,7 @@ export function RouteError({ error, retry }: { error: Error & { digest?: string 
         <p className="mt-4 font-display text-[clamp(2.2rem,6vw,3.4rem)] leading-[0.92]" style={{ fontVariationSettings: '"wdth" 82, "wght" 850' }}>
           This page didn&apos;t load.
         </p>
-        <p className="mt-4 text-sm text-white/60">Usually a slow network or a Stellar hiccup. Try again in a moment.</p>
+        <p className="mt-4 text-sm text-white/60">{note ?? "Usually a slow network or a Stellar hiccup. Try again in a moment."}</p>
         {error.digest ? <p className="mt-3 font-mono text-[12px] text-white/55">ref {error.digest}</p> : null}
         <div className="mt-8 flex flex-wrap justify-center gap-3">
           <Button onClick={() => retry()}>Try again</Button>

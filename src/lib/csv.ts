@@ -1,17 +1,21 @@
 /**
- * Minimal RFC 4180 CSV writer. Cells that a spreadsheet would read as a
- * formula (leading `=`, `+`, `-`, `@`, tab or CR) are prefixed with `'`, so an
- * exported note or URL can never execute when the file is opened.
+ * Minimal RFC 4180 CSV writer. Text that a spreadsheet would read as a
+ * formula (`=`, `+`, `-`, `@`, tab or CR at the start of a cell) gets a `'`
+ * before it, so an exported note or URL can never execute when the file is
+ * opened. Where the system's list separator is a semicolon (Turkish, German,
+ * French and others), Excel splits the file there and at line breaks, quotes
+ * or not, so the same holds after each of those inside a text. Quotes in
+ * between only open the new cell: `""=1+1` is read as `=1+1`.
  */
 export type CsvCell = string | number | boolean | null;
 
-const FORMULA_START = /^[=+\-@\t\r]/;
+const FORMULA_START = /^(?=[=+\-@\t\r])|(?<=[;\t\r\n][\s"]*)(?=[=+\-@])/g;
 const NEEDS_QUOTES = /[",\r\n]/;
 
 export function csvCell(value: CsvCell): string {
   if (value === null) return "";
   if (typeof value !== "string") return String(value);
-  const safe = FORMULA_START.test(value) ? `'${value}` : value;
+  const safe = value.replace(FORMULA_START, "'");
   return NEEDS_QUOTES.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 

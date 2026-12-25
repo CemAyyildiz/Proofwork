@@ -2,26 +2,30 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { createContext, useContext, useId, useState, type ReactNode } from "react";
+import { createContext, useContext, useId, useState, useTransition, type ReactNode } from "react";
 import { APPROVE_CHUNK, approveInChunks, ApproveStopped, type ApproveChunkResult } from "@/components/approve-flow";
+import { finishedOf, payoutsCall } from "@/components/money-call";
 import { X_CHECK_FAILED } from "@/components/review-state";
 import { describeRelease, releaseSelected, type PreparedRelease, type ReleasedPayout, type ReleaseResult } from "@/components/release-flow";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 import { HashChip } from "@/components/ui/hash-chip";
 import { Pill, type PillTone } from "@/components/ui/pill";
+import { useSaid } from "@/components/use-form-error";
+import { isStale } from "@/components/wallet-step";
 import { publicEnv } from "@/config/public-env";
-import type { Payout, Submission } from "@/db/schema";
-import { isReadyToPay, type SubmissionCounts } from "@/domain/campaign-status";
+import type { Submission } from "@/db/schema";
+import { isInReview, isReadyToPay, unrecordedLine, type PayoutState, type SubmissionCounts } from "@/domain/campaign-status";
 import { POST_HIDDEN } from "@/domain/post-state";
 import { ordinal } from "@/domain/prizes";
 import { reasonLabel } from "@/domain/rubric";
 import { postVersionUrl } from "@/domain/submission-url";
-import { formatUsdc } from "@/lib/format";
+import { capital, formatUsdc } from "@/lib/format";
+import { makesStale } from "@/lib/send-json";
 import { signTransaction } from "@/wallet/kit";
 import { plural } from "./campaign-phase";
-import { PayoutsError, payoutsCall } from "./funder-api";
-import { freeSlots } from "./kit";
+import { freeSlots, Label } from "./kit";
+import { approvable, FINAL_PICKS, pickLines, placeOf, shownPicks, type PickLine } from "./winner-picks";
 
 export interface BoardRow {
   submissionId: string;
@@ -35,7 +39,13 @@ export interface BoardRow {
   reasonCode: string | null;
   note: string | null;
   decisionId: string | null;
-  payoutStatus: Payout["status"] | null;
+  /** The Yes answers of the latest decision; null when it is missing or an answer in it is unknown. */
+  score: { yes: number; of: number } | null;
+  /** The questions the latest decision answered No, by name. */
+  failedSignals: string[];
+  /** Nobody can review it any more: its sealed review lapsed. */
+  unreviewed: boolean;
+  payoutStatus: PayoutState | null;
   releaseTxHash: string | null;
   /** The payout's milestone on chain, once one is appended. */
   milestoneIndex: number | null;
@@ -49,6 +59,16 @@ export interface BoardRow {
   postHidden: boolean;
   /** The post's newest version when X last found it edited after submission; null when it was not. */
   postLatestId: string | null;
+  /** The day the post was written, when that was before the campaign was created; null otherwise, or when its ID does not tell. */
+  postedBefore: string | null;
+  /** Other submissions of this campaign whose wallets share a funding account with this one's; null when it was not checked. */
+  sharedFunding: number | null;
+  /** How many other wallets this submission's X account was ever connected to. */
+  xOtherWallets: number;
+  /** The operator blocked the contributor's wallet: it can be given no new prize, and what it was given is still paid. */
+  blocked: boolean;
+  /** It has no payout and can be given none while a block lasts, the contributor's or the funder's own. */
+  barred: boolean;
 }
 
 /**
@@ -66,10 +86,13 @@ export interface WinnerBoard {
 
 type Tab = "all" | "review" | "ready" | "signature" | "paid" | "rejected";
 
+/** What the "Ready to pay" filter holds on a closed campaign: the passes left over, and what a dispute left unpaid. */
+const leftUnpaid = (r: BoardRow) => (isReadyToPay(r) && r.outcome === "PASS") || r.payoutStatus === "failed";
+
 const TABS: Array<{ id: Tab; label: string; count: (c: SubmissionCounts) => number; match: (r: BoardRow) => boolean }> = [
   { id: "all", label: "All", count: (c) => c.total, match: () => true },
-  { id: "review", label: "In review", count: (c) => c.inReview, match: (r) => r.status === "pending" || r.status === "appealed" },
-  { id: "ready", label: "Ready to pay", count: (c) => c.readyToPay, match: (r) => isReadyToPay(r) },
+  { id: "review", label: "In review", count: (c) => c.inReview, match: (r) => isInReview({ status: r.status, reviewLapsed: r.unreviewed }) },
+  { id: "ready", label: "Ready to pay", count: (c) => c.readyToPay, match: approvable },
   { id: "signature", label: "Awaiting signature", count: (c) => c.awaitingSignature, match: (r) => r.payoutStatus === "approved" },
   { id: "paid", label: "Paid", count: (c) => c.paid, match: (r) => r.payoutStatus === "released" },
   { id: "rejected", label: "Rejected", count: (c) => c.rejected, match: (r) => r.status === "rejected" },
@@ -91,14 +114,14 @@ export interface EscrowShape {
 
 /**
  * The rows the bar can act on: passes to approve and approved payouts to
- * release. Nothing once the campaign is closed, and nothing for a viewer the
+ * release. Nothing once the campaign is closed, nothing for a viewer the
  * payouts route would refuse (`locked`: a founder-sealed campaign seen by
- * anyone but its founder wallet).
+ * anyone but its founder wallet), and no new prize where a block forbids it.
  */
 function actionable(rows: readonly BoardRow[], closed: boolean, locked: boolean): { eligible: BoardRow[]; releasable: BoardRow[] } {
-  // A stuck or failed payout can be selected again: the server resumes it from chain state.
+  // A payout that stopped before its approval can be selected again: the server resumes it from chain state.
   if (closed || locked) return { eligible: [], releasable: [] };
-  return { eligible: rows.filter((r) => isReadyToPay(r) && r.outcome === "PASS"), releasable: rows.filter((r) => r.payoutStatus === "approved") };
+  return { eligible: rows.filter(approvable), releasable: rows.filter((r) => r.payoutStatus === "approved") };
 }
 
 /** A pass that needs a new milestone on chain: no payout run has started for it. */
@@ -129,6 +152,8 @@ interface Selection {
   releasable: string[];
   /** A winner campaign: approve means giving places on the board, not ticking rows. */
   winners: boolean;
+  /** Some passes still have no payout; on a winner campaign those need a place. */
+  unplaced: boolean;
 }
 
 const SelectionContext = createContext<Selection | null>(null);
@@ -174,6 +199,7 @@ export function BoardSelection({
         free,
         releasable: releasable.map((r) => r.submissionId),
         winners: winners !== null,
+        unplaced: eligible.some(needsMilestone),
       }}
     >
       {children}
@@ -201,7 +227,7 @@ export function SelectForStep({ kind }: { kind: "approve" | "release" }) {
         }}
         aria-controls={BOARD_ID}
       >
-        Pick winners on the board ↓
+        {ctx.unplaced ? "Pick winners on the board ↓" : "Go to the board ↓"}
       </Button>
     );
   }
@@ -254,41 +280,56 @@ function cappedNote(resumed: number, free: number): string {
  * A winner campaign's payout chip: the place in front of the payout's state,
  * and for a pass without one, whether a place can still be given.
  */
-function winnerPill(r: BoardRow, closed: boolean, picking: boolean, placesLeft: number): { tone: PillTone; label: string } | null {
+function winnerPill(r: BoardRow, closed: boolean, picking: boolean, placesLeft: number, waiting: boolean): { tone: PillTone; label: string } | null {
   if (r.payoutStatus === null) {
     if (r.status !== "decided" || r.outcome !== "PASS") return null;
     if (closed) return { tone: "wait", label: "Not selected" };
+    if (placesLeft <= 0) return { tone: "wait", label: "No places left" };
+    if (r.barred) return NOT_PAYABLE;
     if (!picking) return { tone: "wait", label: "Eligible" };
-    return { tone: "wait", label: placesLeft > 0 ? "Eligible · give a place" : "No places left" };
+    return { tone: "wait", label: waiting ? "Eligible" : "Eligible · give a place" };
   }
-  const pill = payoutPill(r);
+  const pill = payoutPill(r, closed);
   return pill && r.place !== null ? { ...pill, label: `${ordinal(r.place)} · ${pill.label}` } : pill;
 }
 
-function payoutPill(r: BoardRow): { tone: PillTone; label: string } | null {
+/** No prize can be given to this pass while a block lasts. */
+const NOT_PAYABLE = { tone: "wait", label: "Not payable" } as const;
+
+/**
+ * `closed`: nothing is approved any more, so what was not paid by then says so and asks for nothing.
+ * The words stay at 18 letters or fewer, so that with a place in front the column fits the board at its narrowest.
+ */
+function payoutPill(r: BoardRow, closed: boolean): { tone: PillTone; label: string } | null {
   switch (r.payoutStatus) {
     case "released":
       return { tone: "chain", label: "Paid" };
     case "approved":
       // Approved on chain, not paid yet: yellow is kept for money that moved.
-      return { tone: "wait", label: "Awaiting your signature" };
+      return { tone: "wait", label: "Awaiting signature" };
     case "milestone_added":
     case "delivered":
-      return { tone: "wait", label: "Started · approve again" };
+      return { tone: "wait", label: "Approve again" };
     case "failed":
-      return { tone: "fail", label: "Failed · approve again" };
+      // Disputed and settled on the escrow, with nothing for the contributor.
+      return { tone: "wait", label: "Not paid" };
+    case "unrecorded":
+      return { tone: "wait", label: "Not recorded" };
     case null:
-      return r.status === "decided" ? { tone: "wait", label: "Ready to pay" } : null;
+      if (r.status !== "decided") return null;
+      return r.barred && !closed ? NOT_PAYABLE : { tone: "wait", label: closed ? "Not paid" : "Ready to pay" };
   }
 }
 
 function reviewPill(r: BoardRow): { tone: PillTone; label: string } {
-  if (r.postRemoved) return { tone: "fail", label: "Post removed from X" };
+  if (r.postRemoved) return { tone: "fail", label: "Post removed" };
+  if (r.unreviewed) return { tone: "wait", label: "Not reviewed" };
   if (r.status === "pending") return { tone: "wait", label: "In review" };
   if (r.status === "appealed") return { tone: "wait", label: "Re-review" };
   // Rejected by the close without a decision: no reviewer ever scored it.
   if (r.status === "rejected" && r.outcome === null) return { tone: "wait", label: "Closed unreviewed" };
-  return r.outcome === "PASS" ? { tone: "pass", label: "PASS" } : { tone: "fail", label: "FAIL" };
+  const score = r.score ? ` ${r.score.yes}/${r.score.of}` : "";
+  return r.outcome === "PASS" ? { tone: "pass", label: `PASS${score}` } : { tone: "fail", label: `FAIL${score}` };
 }
 
 /**
@@ -303,6 +344,7 @@ export function SubmissionsBoard({
   rows,
   counts,
   closed,
+  ended = false,
   escrow,
   payLock = null,
   winners = null,
@@ -311,7 +353,10 @@ export function SubmissionsBoard({
   funderPubkey: string;
   rows: BoardRow[];
   counts: SubmissionCounts;
+  /** Closed, or its close was sent: nothing is approved any more. */
   closed: boolean;
+  /** The deadline has passed: no post can come in any more. */
+  ended?: boolean;
   escrow: EscrowShape;
   /** Set on a founder-sealed campaign the viewer may not pay out: the rows are read-only and the bar is a note. */
   payLock?: PayLock | null;
@@ -327,24 +372,40 @@ export function SubmissionsBoard({
   const selected = shared ? shared.selected : ownSelected;
   const setSelected = shared ? shared.setSelected : setOwnSelected;
   const [busy, setBusy] = useState<"approve" | "release" | null>(null);
+  // The buttons stay off until the refreshed rows are here: a second press would act on rows that are done, and the refusal would replace the result.
+  const [refreshing, startRefresh] = useTransition();
+  const off = busy !== null || refreshing;
   const [progress, setProgress] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ tone: "pass" | "fail"; text: string } | null>(null);
+  const [notice, setNotice] = useSaid<{ tone: "pass" | "fail"; text: string }>();
   const [outcome, setOutcome] = useState<{ result: ReleaseResult; total: number } | null>(null);
   /** Winner campaign: the place picked for each pass, by submission id. */
   const [places, setPlaces] = useState<ReadonlyMap<string, number>>(new Map());
+  const matchOf = (t: Tab) => (t === "ready" && closed ? leftUnpaid : (TABS.find((x) => x.id === t)?.match ?? (() => true)));
+  // Nothing is ready to pay after the close. A winner whose prize was settled without paying was selected all the same.
+  const readyLabel = closed ? (winners && counts.lost === 0 ? "Not selected" : "Not paid") : winners ? "Eligible" : "Ready to pay";
+  const visible = rows.filter(matchOf(tab));
+  // Whoever changed the filter (the tabs here or the Next step panel), a place given on a row it hides is dropped, as a tick is.
+  const [placesTab, setPlacesTab] = useState(tab);
+  if (placesTab !== tab) {
+    setPlacesTab(tab);
+    setPlaces(shownPicks(places, visible));
+  }
 
   const { eligible, releasable } = actionable(rows, closed, payLock !== null);
   // On a winner campaign a pass is given a place, not ticked; only approved payouts are ticked, to release.
   const selectable = new Set([...(winners ? [] : eligible), ...releasable].map((r) => r.submissionId));
   // Places no payout holds yet; at 0 the passes without one can no longer win.
   const placesLeft = winners ? winners.prizes.length - rows.filter((r) => r.payoutStatus !== null).length : 0;
-  // A pass whose payout already started keeps the place it was given; approving again finishes it.
-  const placeOf = (r: BoardRow): number | undefined => places.get(r.submissionId) ?? r.place ?? undefined;
-  const placed = winners && winners.picking ? eligible.filter((r) => placeOf(r) !== undefined) : [];
+  // The server gives no new place while a post is in review; a payout already started keeps its place, and approving again finishes it.
+  const waiting = winners !== null && winners.picking && placesLeft > 0 && counts.inReview > 0;
+  // What the reviews still open lead to, once they are done. Nothing where a block keeps every post from a prize.
+  const undecided = rows.some((r) => isInReview({ status: r.status, reviewLapsed: r.unreviewed }) && !r.barred);
+  const after = payLock ? null : waiting ? (undecided || eligible.length > 0 ? "places" : null) : undecided && !winners ? "approve" : null;
+  const placed =
+    winners && winners.picking ? eligible.filter((r) => visible.includes(r) && placeOf(r, places) !== undefined && !(waiting && needsMilestone(r))) : [];
+  const picked = winners ? pickLines(placed, places, winners.prizes) : [];
   const toApprove = winners ? placed : eligible.filter((r) => selected.has(r.submissionId));
   const toRelease = releasable.filter((r) => selected.has(r.submissionId)).map((r) => r.submissionId);
-  const matchOf = (t: Tab) => TABS.find((x) => x.id === t)?.match ?? (() => true);
-  const visible = rows.filter(matchOf(tab));
 
   // The approve guard refuses the whole batch when the escrow can't cover its new milestones; say so before the click.
   // A winner campaign's prizes fit the budget by construction; the server still checks the balance.
@@ -354,7 +415,7 @@ export function SubmissionsBoard({
 
   const anySelectable = visible.some((r) => selectable.has(r.submissionId));
   const announce = toApprove.length + toRelease.length;
-  const idle = busy === null && announce === 0;
+  const idle = !off && announce === 0;
 
   function toggle(id: string) {
     const next = new Set(selected);
@@ -379,9 +440,10 @@ export function SubmissionsBoard({
   // The approved rows stay selected and the board moves to the signature filter, so the next click releases them.
   // The server takes APPROVE_CHUNK picks per request and may stop early on its time budget; the rest go in the next request.
   async function approve() {
-    const picks = toApprove.map((r) => ({ submissionId: r.submissionId, place: placeOf(r) }));
+    const picks = toApprove.map((r) => ({ submissionId: r.submissionId, place: placeOf(r, places) }));
     reset();
     setBusy("approve");
+    let stale = true;
     const body = (chunk: typeof picks) => (winners ? { action: "approve", winners: chunk } : { action: "approve", submissionIds: chunk.map((p) => p.submissionId) });
     try {
       await approveInChunks({
@@ -390,21 +452,21 @@ export function SubmissionsBoard({
         // The whole selection is checked once (balance, places, blocks, X) before any chunk is approved.
         preflight: () => payoutsCall(campaignId, { ...body(picks), dryRun: true }),
         send: (chunk) => payoutsCall<ApproveChunkResult>(campaignId, body(chunk)),
-        finishedOf: (e) => (e instanceof PayoutsError ? e.finished : []),
+        finishedOf,
         onProgress: (done, total) => setProgress(total > APPROVE_CHUNK ? `Adding milestones · ${done} of ${total}…` : null),
       });
       if (winners) setPlaces(new Map());
       setNotice({ tone: "pass", text: `${plural(picks.length, winners ? "prize" : "payout", winners ? "prizes" : "payouts")} approved on chain; no money moved. Release to pay.` });
       setTab("signature");
     } catch (e) {
-      // Statuses are reloaded first, so the rows show what is on chain beside the count.
-      router.refresh();
+      stale = makesStale(e instanceof ApproveStopped ? e.cause : e);
       const done = e instanceof ApproveStopped && e.done > 0 ? `${e.done} of ${e.total} approved. ` : "";
       setNotice({ tone: "fail", text: `${done}${approveError(e instanceof Error ? e.message : "approve failed")}` });
     } finally {
       setProgress(null);
       setBusy(null);
-      router.refresh();
+      // The rows show what is on chain beside the count.
+      if (stale) startRefresh(() => router.refresh());
     }
   }
 
@@ -412,6 +474,7 @@ export function SubmissionsBoard({
     const ids = [...toRelease];
     reset();
     setBusy("release");
+    let stale = true;
     try {
       const result = await releaseSelected({
         submissionIds: ids,
@@ -421,19 +484,25 @@ export function SubmissionsBoard({
         onProgress: (n, total) => setProgress(`Signing ${n} of ${total} · within 2 min…`),
       });
       setOutcome({ result, total: ids.length });
+      // A refused signature changes nothing by itself, but what was paid before it did.
+      stale = result.stop === null || isStale(result.stop) || (result.stop.kind === "cancelled" && result.released.length > 0);
     } catch (e) {
       // releaseSelected reports every step's failure in its result; this is only a bug guard.
       setNotice({ tone: "fail", text: e instanceof Error ? e.message : "release failed" });
     } finally {
       setProgress(null);
       setBusy(null);
-      router.refresh();
+      if (stale) startRefresh(() => router.refresh());
     }
   }
 
-  /** Places another submission holds, on record or picked here; each place goes to one submission. */
+  /**
+   * Places another submission holds, on record or picked here; each place goes
+   * to one submission. A pick whose row can win nothing any more (its post is
+   * gone, its wallet is blocked) holds none: that row has no control to take it back.
+   */
   function takenBy(place: number, submissionId: string): boolean {
-    return rows.some((r) => r.submissionId !== submissionId && r.place === place) || [...places].some(([id, p]) => id !== submissionId && p === place);
+    return rows.some((r) => r.submissionId !== submissionId && r.place === place) || eligible.some((r) => r.submissionId !== submissionId && places.get(r.submissionId) === place);
   }
 
   function pickPlace(submissionId: string, place: number | null) {
@@ -447,15 +516,16 @@ export function SubmissionsBoard({
     if (!winners || !eligible.includes(r) || (r.place === null && placesLeft <= 0)) return null;
     // A payout already started offers only its own place.
     const options = r.place !== null ? [r.place] : winners.prizes.map((_, i) => i + 1);
+    const later = !winners.picking ? "After the deadline" : waiting ? "After the last review" : null;
     return (
       <select
         aria-label={`Place for ${r.shortId}`}
-        value={placeOf(r) ?? ""}
-        disabled={busy !== null || !winners.picking}
+        value={(r.place === null && later ? undefined : placeOf(r, places)) ?? ""}
+        disabled={off || !winners.picking || (waiting && r.place === null)}
         onChange={(e) => pickPlace(r.submissionId, e.target.value === "" ? null : Number(e.target.value))}
         className="h-[30px] rounded-full border border-white/15 bg-[#151515] px-3 text-[12.5px] font-semibold text-text outline-none transition-colors hover:border-white/35 focus-visible:border-accent disabled:opacity-50"
       >
-        {r.place === null ? <option value="">{winners.picking ? "Give a place…" : "After the deadline"}</option> : null}
+        {r.place === null ? <option value="">{later ?? "Give a place…"}</option> : null}
         {options.map((p) => (
           <option key={p} value={p} disabled={takenBy(p, r.submissionId)}>
             {`${ordinal(p)} · ${formatUsdc(winners.prizes[p - 1] ?? "0")}`}
@@ -465,8 +535,17 @@ export function SubmissionsBoard({
     );
   };
 
-  const status =
-    busy !== null ? "" : winners && !winners.picking ? `Winners are picked after the deadline, ${winners.deadline}` : overBy > 0 ? `${announce} selected · the escrow covers ${plural(free, "new reward", "new rewards")}; untick ${overBy}` : announce > 0 ? `${announce} selected` : winners ? "Give places to the winners" : "Tick rows to act on them";
+  const status = ((): string => {
+    if (off) return "";
+    if (overBy > 0) return `${announce} selected · the escrow covers ${plural(free, "new reward", "new rewards")}; untick ${overBy}`;
+    if (announce > 0) return `${announce} selected`;
+    const givable = winners !== null && winners.picking && !waiting && eligible.some((r) => !needsMilestone(r) || placesLeft > 0);
+    if (givable) return "Give places to the winners";
+    if (selectable.size > 0) return "Tick rows to act on them";
+    if (winners && !winners.picking && (rows.length === 0 || rows.some((r) => !r.barred))) return `Winners are picked after the deadline, ${winners.deadline}`;
+    if (after === "places") return "Places come after the last review";
+    return "Nothing to approve or release";
+  })();
 
   return (
     <div id={BOARD_ID} className="space-y-4">
@@ -484,10 +563,10 @@ export function SubmissionsBoard({
                 active ? "bg-paper text-paper-ink" : "border border-white/10 text-white/55 hover:border-white/25 hover:text-text",
               )}
             >
-              {winners && t.id === "ready" ? "Eligible" : t.label}
+              {t.id === "ready" ? readyLabel : t.label}
               <span className={cx("font-mono text-[11px]", active ? "text-black/60" : "text-white/55")}>
-                {/* Every pass without a payout is eligible for a place, whatever the step count says. */}
-                {winners && t.id === "ready" ? rows.filter((r) => isReadyToPay(r) && r.outcome === "PASS").length : t.count(counts)}
+                {/* Every pass without a payout is eligible for a place, whatever the step count says; after the close it is one that was not paid. */}
+                {t.id !== "ready" || !(winners || closed) ? t.count(counts) : rows.filter(closed ? leftUnpaid : approvable).length}
               </span>
             </button>
           );
@@ -496,7 +575,7 @@ export function SubmissionsBoard({
 
       {visible.length === 0 ? (
         <p className="rounded-[22px] border border-dashed border-white/12 px-5 py-10 text-center text-sm text-white/60">
-          {rows.length === 0 ? "No submissions yet." : "Nothing in this view."}
+          {rows.length > 0 ? "Nothing in this view." : closed || ended ? "No submissions." : "No submissions yet."}
         </p>
       ) : (
         <div className="relative overflow-x-auto rounded-[24px] border border-white/[0.07] bg-[#0d0d0d]">
@@ -522,8 +601,8 @@ export function SubmissionsBoard({
                   selectable={selectable.has(r.submissionId)}
                   selected={selected.has(r.submissionId)}
                   onToggle={toggle}
-                  disabled={busy !== null}
-                  payout={winners ? winnerPill(r, closed, winners.picking, placesLeft) : payoutPill(r)}
+                  disabled={off}
+                  payout={winners ? winnerPill(r, closed, winners.picking, placesLeft, waiting) : payoutPill(r, closed)}
                   picker={picker(r)}
                 />
               ))}
@@ -553,18 +632,19 @@ export function SubmissionsBoard({
         // A solid strip under the bar, so rows never show through it and the last row can scroll clear of it.
         // On a phone the bar shows only once a row is ticked; its status line stays in the accessibility tree, so the first tick is announced.
         <div className={cx("sticky bottom-0 z-10 -mx-1 bg-[linear-gradient(to_top,var(--color-canvas)_70%,transparent)] px-1 pb-4 pt-6", idle && "max-sm:sr-only")}>
+          {picked.length > 0 ? <PickList lines={picked} /> : null}
           <div className="flex flex-wrap items-center gap-2 rounded-[26px] border border-white/12 bg-[#151515] p-2 shadow-[0_20px_60px_-20px_rgba(0,0,0,0.9)] sm:gap-3 sm:pr-5">
             <Button
               size="sm"
               className="flex-1 sm:flex-none"
-              disabled={busy !== null || toApprove.length === 0 || overBy > 0}
+              disabled={off || toApprove.length === 0 || overBy > 0}
               busy={busy === "approve"}
               busyLabel={progress ?? "Adding milestones…"}
               onClick={() => void approve()}
             >
               {winners ? `Approve ${plural(toApprove.length, "winner", "winners")}` : `Approve ${toApprove.length} for payout`}
             </Button>
-            <Button variant="secondary" size="sm" className="flex-1 sm:flex-none" disabled={busy !== null || toRelease.length === 0} busy={busy === "release"} busyLabel={progress ?? "Preparing…"} onClick={() => void release()}>
+            <Button variant="secondary" size="sm" className="flex-1 sm:flex-none" disabled={off || toRelease.length === 0} busy={busy === "release"} busyLabel={progress ?? "Preparing…"} onClick={() => void release()}>
               {`Release ${plural(toRelease.length, "payout", "payouts")}`}
             </Button>
             <span
@@ -582,13 +662,10 @@ export function SubmissionsBoard({
         </div>
       ) : null}
       {!closed && releasable.length > 0 && toRelease.length === 0 ? <p className="text-sm text-white/60">Tick the approved rows to release them.</p> : null}
+      {counts.unrecorded > 0 ? <p className="text-sm text-white/60">{unrecordedNote(counts.unrecorded, winners !== null)}</p> : null}
       {!closed && counts.inReview > 0 ? (
         <p className="text-sm text-white/60">
-          {plural(counts.inReview, "submission", "submissions")} awaiting review. Score them on the{" "}
-          <Link className="text-text underline decoration-white/30 underline-offset-4 hover:decoration-white" href="/review">
-            review page
-          </Link>
-          {payLock ? "." : ", then approve the passes here."}
+          {inReviewNote(counts.inReview, after, payLock !== null)}
         </p>
       ) : null}
 
@@ -599,6 +676,47 @@ export function SubmissionsBoard({
         </p>
       ) : null}
     </div>
+  );
+}
+
+/** Why a payout has nothing left to release and does not read as paid either, and who can put that right. */
+function unrecordedNote(n: number, prizes: boolean): string {
+  const them = n === 1 ? "it" : "them";
+  return `${unrecordedLine(n, prizes)} Nothing is left to sign for ${them}. Write to @proofworkapp on X to have ${them} recorded.`;
+}
+
+/** What the reviews still open hold up. The campaign's funder may not review it, so it names the reviewer and links nowhere. A sealed review has no reviewer. */
+function inReviewNote(n: number, next: "places" | "approve" | null, sealed: boolean): string {
+  const still = `${plural(n, "submission is", "submissions are")} still ${sealed ? "in sealed review" : "with the reviewer"}.`;
+  const them = n === 1 ? "it is" : "they are";
+  return next === "places" ? `${still} You can give the places once ${them} decided.` : next === "approve" ? `${still} You can approve ${n === 1 ? "it" : "them"} here after a pass.` : still;
+}
+
+/** The winners about to be approved, above the button that makes them final. Scrolls inside itself, so it never covers the board. */
+function PickList({ lines }: { lines: readonly PickLine[] }) {
+  return (
+    <section aria-label="Your winners" className="mb-2 rounded-[22px] border border-white/12 bg-[#151515] px-5 py-4 shadow-[0_20px_60px_-20px_rgba(0,0,0,0.9)]">
+      <Label as="h3">Your winners</Label>
+      <ul className="mt-2.5 max-h-28 divide-y divide-white/[0.06] overflow-y-auto sm:max-h-56">
+        {lines.map((l) => (
+          <li key={l.submissionId} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 py-2 text-[13.5px]">
+            <span className="font-semibold text-text">{l.place}</span>
+            <span className="text-text">{l.prize}</span>
+            <span className="font-mono text-[12px] text-white/60">{l.wallet}</span>
+            {l.postUrl ? (
+              <a href={l.postUrl} target="_blank" rel="noreferrer" className="inline-flex min-h-6 items-center gap-1 font-mono text-[12px] text-white/60 hover:text-text">
+                {l.shortId} <span aria-hidden="true">↗</span>
+                <span className="sr-only">(opens the post on X)</span>
+              </a>
+            ) : (
+              <span className="font-mono text-[12px] text-white/60">{l.shortId}</span>
+            )}
+            {l.started ? <span className="text-[12px] text-white/60">place already given</span> : null}
+          </li>
+        ))}
+      </ul>
+      <p className="mt-2.5 text-[13px] leading-relaxed text-white/75">{FINAL_PICKS}</p>
+    </section>
   );
 }
 
@@ -641,7 +759,7 @@ function approveError(message: string): string {
   if (message === "couldn't check the post with X, try again") return X_CHECK_FAILED;
   // A refusal that names a submission starts with its short id, which stays as written.
   if (/^[a-z2-9]{8}[: ]/.test(message)) return message;
-  return message.charAt(0).toUpperCase() + message.slice(1);
+  return capital(message);
 }
 
 /** The review outcome, and when a decision is on record, the link to verify it, as one chip. */
@@ -691,10 +809,12 @@ function PaidLink({ label, hash }: { label: string; hash: string }) {
 
 /**
  * One submission. Desktop: a table row of when and who, the review chip, the
- * payout and a reason toggle. Phone: the same cells wrap into a short card:
- * when and who on top, then the review and payout chips on one wrapping line;
+ * payout and a toggle for the details. Phone: the same cells wrap into a short card:
+ * when and who on top, then the review and payout chips on one wrapping line.
+ * On both, what marks the row has a line of its own below, as wide as the board;
  * the checkbox, only on rows it can act on, sits in the card's top corner so
- * every card keeps the same left edge. The reviewer's reason opens on demand.
+ * every card keeps the same left edge. The reviewer's reason and what the
+ * marks mean open on demand.
  */
 function Row({
   r,
@@ -720,7 +840,16 @@ function Row({
   const detailId = useId();
   const reason = r.reasonCode && r.reasonCode !== "R00_PASS" ? reasonLabel(r.reasonCode) : null;
   const note = r.note && r.status !== "pending" ? r.note : null;
-  const why = reason !== null || note !== null;
+  // On a pass the answers that were No stand on the row itself: nothing else warns the funder before the place is given.
+  const noes = r.failedSignals.length > 0 && (r.status === "decided" || r.status === "paid" || r.status === "rejected") ? `Answered No: ${r.failedSignals.join(", ")}` : null;
+  const passed = r.outcome === "PASS";
+  const linked = r.sharedFunding !== null && r.sharedFunding > 0 ? r.sharedFunding : null;
+  const moved = r.xOtherWallets > 0 ? r.xOtherWallets : null;
+  const said = passed ? noes : null;
+  const live = !r.postRemoved;
+  const marked =
+    said !== null || (live && (r.postHidden || r.postMissing || r.postLatestId !== null || r.postedBefore !== null)) || linked !== null || moved !== null || r.blocked;
+  const why = reason !== null || note !== null || (noes !== null && !passed) || r.postedBefore !== null || linked !== null || moved !== null || r.blocked;
   const cols = gutter ? 4 : 3;
 
   return (
@@ -766,21 +895,8 @@ function Row({
         {/* On a phone this cell and the payout cell dissolve into the card's flex row, so their chips share one wrapping line. */}
         <td className="max-md:contents md:px-3 md:py-3">
           {/* The outcome links to its proof; the reviewer's reason opens beside it. */}
-          <div className="flex items-center gap-1.5 max-md:contents">
+          <div className="flex flex-wrap items-center gap-1.5 max-md:contents">
             <ReviewChip r={r} />
-            {r.postHidden && !r.postRemoved ? <Pill tone="fail">{POST_HIDDEN}</Pill> : null}
-            {r.postMissing && !r.postRemoved ? <Pill tone="fail">Post not found on X</Pill> : null}
-            {r.postLatestId && !r.postRemoved ? (
-              <a
-                href={postVersionUrl(r.postLatestId)}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex h-[26px] items-center gap-[7px] whitespace-nowrap rounded-full border border-line-strong bg-white/3 px-[11px] font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-muted transition-colors hover:text-text"
-              >
-                Edited after submission <span aria-hidden="true">↗</span>
-                <span className="sr-only">{` (opens the latest version of ${r.shortId} on X)`}</span>
-              </a>
-            ) : null}
             {why ? (
               <button
                 type="button"
@@ -814,12 +930,48 @@ function Row({
           </div>
         </td>
       </tr>
+      {/* A line of its own, not the review cell: there the marks would push the payout column out of view. */}
+      {marked ? (
+        <tr className={cx("block md:table-row", selected && "bg-accent/[0.06]")}>
+          <td colSpan={cols} className="block px-4 pb-3.5 md:table-cell md:pl-5 md:pr-5 md:pt-0">
+            <div className={cx("flex flex-wrap items-center gap-1.5", gutter && "md:ml-8")}>
+              {said ? <p className="mr-1.5 text-[12.5px] text-white/70 max-md:basis-full">{said}</p> : null}
+              {live && r.postHidden ? <Pill tone="fail">{POST_HIDDEN}</Pill> : null}
+              {live && r.postMissing ? <Pill tone="fail">Post not found on X</Pill> : null}
+              {live && r.postLatestId ? (
+                <a
+                  href={postVersionUrl(r.postLatestId)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-[26px] items-center gap-[7px] whitespace-nowrap rounded-full border border-line-strong bg-white/3 px-[11px] font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-muted transition-colors hover:text-text"
+                >
+                  Edited after submission <span aria-hidden="true">↗</span>
+                  <span className="sr-only">{` (opens the latest version of ${r.shortId} on X)`}</span>
+                </a>
+              ) : null}
+              {live && r.postedBefore ? <Pill tone="wait">{`Older post · ${r.postedBefore}`}</Pill> : null}
+              {linked ? <Pill tone="wait">{`Shared funding · ${linked}`}</Pill> : null}
+              {moved ? <Pill tone="wait">{`Shared X account · ${moved}`}</Pill> : null}
+              {r.blocked ? <Pill tone="fail">Wallet blocked</Pill> : null}
+            </div>
+          </td>
+        </tr>
+      ) : null}
       {why ? (
         <tr id={detailId} className={cx(open ? "block md:table-row" : "hidden", selected ? "bg-accent/[0.06]" : undefined)}>
           <td colSpan={cols} className="block px-4 pb-4 md:table-cell md:pb-4 md:pl-5 md:pr-5 md:pt-0">
-            <div className={cx("rounded-[14px] bg-white/[0.03] px-4 py-3 text-[13px] leading-relaxed", gutter && "md:ml-8")}>
+            <div className={cx("space-y-1 rounded-[14px] bg-white/[0.03] px-4 py-3 text-[13px] leading-relaxed text-white/75", gutter && "md:ml-8")}>
               {reason ? <p className="font-mono text-[11.5px] text-white/60">{reason}</p> : null}
-              {note ? <p className={cx("text-white/75 [overflow-wrap:anywhere]", reason && "mt-1")}>{note}</p> : null}
+              {noes && !passed ? <p>{noes}</p> : null}
+              {note ? <p className="whitespace-pre-line [overflow-wrap:anywhere]">{note}</p> : null}
+              {r.postedBefore ? <p>{`Posted ${r.postedBefore}. It was written before this campaign was created.`}</p> : null}
+              {linked ? (
+                <p>
+                  {`This wallet and ${linked === 1 ? "1 other" : `${linked} others`} in this campaign were first funded by the same account, or one funded the other. They may belong to the same person.`}
+                </p>
+              ) : null}
+              {moved ? <p>{`This X account has also been connected to ${plural(moved, "other wallet", "other wallets")}. They may belong to the same person.`}</p> : null}
+              {r.blocked ? <p>Proofwork blocked this contributor&apos;s wallet, so it can be given no new prize. One it was already given can still be released.</p> : null}
             </div>
           </td>
         </tr>

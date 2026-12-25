@@ -1,8 +1,8 @@
 import { Keypair } from "@stellar/stellar-sdk";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
-import { campaigns, jobRuns, submissions } from "@/db/schema";
+import { campaigns, escrowOps, jobRuns, submissions } from "@/db/schema";
 import { FakeX } from "@/x/fake";
 import { asOwner, makeTestDb } from "./db";
 
@@ -10,10 +10,16 @@ import { asOwner, makeTestDb } from "./db";
  * POST /api/cron/posts through the real handler. The database is the
  * in-process one and X the in-memory fake.
  */
-const world = vi.hoisted(() => ({ conn: undefined as unknown, x: undefined as unknown, dbReads: 0 }));
+const world = vi.hoisted(() => ({ conn: undefined as unknown, x: undefined as unknown, dbReads: 0, escrow: undefined as unknown }));
 
 vi.mock("server-only", () => ({}));
 vi.mock("@/x", () => ({ getX: () => world.x }));
+vi.mock("@/escrow", () => ({
+  getEscrow: () => {
+    if (world.escrow === undefined) throw new Error("no escrow provider");
+    return world.escrow;
+  },
+}));
 vi.mock("@/db/client", () => ({
   get db() {
     world.dbReads += 1;
@@ -118,14 +124,18 @@ describe("POST /api/cron/posts", () => {
     const r = await route(SECRET);
     const before = Date.now();
     expect((await call(r, `Bearer ${SECRET}`)).status).toBe(200);
-    const [first, ...rest] = await conn.select().from(jobRuns);
+    const sweeps = () => conn.select().from(jobRuns).where(eq(jobRuns.name, "post-sweep"));
+    const [first, ...rest] = await sweeps();
     expect(rest).toEqual([]);
     expect(first?.name).toBe("post-sweep");
     expect(first?.summary).toEqual({ checked: 2, live: 1, missing: 1, hidden: 0, removed: 0, failed: 0 });
     expect(first?.finishedAt.getTime()).toBeGreaterThanOrEqual(before - 1000);
+    // That X answered is noted apart, and a sweep adds nothing to the day's paid reads.
+    const [lookup] = await conn.select().from(jobRuns).where(eq(jobRuns.name, "x-lookup"));
+    expect(lookup?.summary).toMatchObject({ answer: "posts", reads: 0 });
     const again = await call(r, `Bearer ${SECRET}`);
     expect(again.status).toBe(200);
-    const rows = await conn.select().from(jobRuns);
+    const rows = await sweeps();
     expect(rows).toHaveLength(1);
     expect(rows[0]?.summary).toEqual(await again.json());
     expect(rows[0]?.finishedAt.getTime()).toBeGreaterThanOrEqual(first?.finishedAt.getTime() ?? Infinity);
@@ -139,6 +149,31 @@ describe("POST /api/cron/posts", () => {
     expect(await res.json()).toEqual({ checked: 2, live: 1, missing: 1, hidden: 0, removed: 0, failed: 0 });
   });
 
+  describe("a close that was sent and never landed", () => {
+    const close = async () => (await conn.select().from(escrowOps))[0];
+    beforeEach(async () => {
+      const preparedAt = new Date(Date.now() - 60 * 60_000);
+      const attempt = { unsignedHash: "a".repeat(64), maxTime: Math.floor(preparedAt.getTime() / 1000) + 120, sequence: "1", milestoneIndex: 0, contractId: "C_1", amount: null, handed: true };
+      await conn.insert(escrowOps).values({ id: "op_1", campaignId: "cmp_1", kind: "dispute", idempotencyKey: "k", payload: attempt, status: "submitted", updatedAt: preparedAt });
+    });
+    afterEach(() => void (world.escrow = undefined));
+
+    it("is looked up in the same run, which answers its counts as ever", async () => {
+      world.escrow = { txSucceeded: async () => false };
+      const res = await call(await route(SECRET), `Bearer ${SECRET}`);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ checked: 2, live: 1, missing: 1, hidden: 0, removed: 0, failed: 0 });
+      expect((await close())?.status).toBe("failed");
+    });
+
+    it("stays as it is when nobody can be asked, and the run counts as finished", async () => {
+      const res = await call(await route(SECRET), `Bearer ${SECRET}`);
+      expect(res.status).toBe(200);
+      expect((await close())?.status).toBe("submitted");
+      expect((await conn.select().from(jobRuns).where(eq(jobRuns.name, "post-sweep")))[0]?.summary).toMatchObject({ checked: 2 });
+    });
+  });
+
   it("answers 502 with the counts when X failed for every row, and changes nothing", async () => {
     x.failPosts();
     const r = await route(SECRET);
@@ -148,7 +183,7 @@ describe("POST /api/cron/posts", () => {
     expect((await conn.select().from(submissions)).every((s) => s.postCheckedAt === null)).toBe(true);
     // A run that reached X for nothing is not a heartbeat: the health check keeps counting from the last good one.
     // Only the row migration 0022 seeds, untouched.
-    expect((await conn.select().from(jobRuns)).map((r) => r.summary)).toEqual([{}]);
+    expect((await conn.select().from(jobRuns).where(eq(jobRuns.name, "post-sweep"))).map((r) => r.summary)).toEqual([{}]);
   });
 
   it("answers 429 to an address past its limit before comparing the secret", async () => {

@@ -7,6 +7,7 @@ import { TrustlessWorkAdapter } from "../src/escrow/trustless-work/adapter";
 import { TrustlessWorkClient } from "../src/escrow/trustless-work/client";
 import type { DecisionRecord } from "../src/ledger/canonical";
 import { HorizonDecisionLedger } from "../src/ledger/decision-ledger";
+import { setValues } from "./shared";
 
 /**
  * Week 1 spike (architecture §9). Proves, on testnet, every on-chain step the
@@ -32,7 +33,7 @@ const env = z
     FUNDER_SECRET: seed,
     DISPUTE_RESOLVER_SECRET: seed,
   })
-  .parse(process.env);
+  .parse(setValues());
 
 const horizon = new Horizon.Server(env.HORIZON_URL);
 const USDC = new Asset("USDC", env.USDC_ISSUER);

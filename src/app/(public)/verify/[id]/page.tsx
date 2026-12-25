@@ -11,18 +11,28 @@ import { testnetFallback } from "@/config/network";
 import { shareMeta } from "@/lib/share-meta";
 import { publicEnv } from "@/config/public-env";
 import { SIGNALS } from "@/domain/rubric";
-import { formatDateShort } from "@/lib/format";
+import { differsFromRecord } from "@/domain/decision-record";
+import { formatDateShort, formatDay } from "@/lib/format";
 import { rubricVersionOf, storedLedgerValue } from "@/ledger/canonical";
-import { getDecision } from "@/services/review";
+import { ledgerAccounts } from "@/services/ledger-account";
+import { decisionFor } from "./decision";
 
 export const dynamic = "force-dynamic";
 
-const description = `A review decision on Proofwork, checkable against its hash on ${publicEnv.networkName}.`;
-export const metadata: Metadata = {
-  title: "Decision record",
-  description,
-  ...shareMeta("Decision record", description),
-};
+/** Names the decision, so a shared link says what was decided. An unknown id gets the general words: the page itself answers that one. */
+export async function generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<Metadata> {
+  const row = await decisionFor((await params).id);
+  const checkable = `checkable against its hash on ${publicEnv.networkName}.`;
+  if (!row) {
+    const description = `A review decision on Proofwork, ${checkable}`;
+    return { title: "Decision record", description, ...shareMeta("Decision record", description) };
+  }
+  const { d, c, other } = row;
+  const title = `${d.outcome} · ${c.title}`;
+  const later = other && !d.appealOf ? (other.outcome === d.outcome ? " A re-review confirmed it." : ` A re-review changed it to ${other.outcome}.`) : "";
+  const description = `${d.appealOf ? "Re-review" : "Review"} decision of ${formatDay(d.decidedAt)} ${d.decidedAt.getUTCFullYear()} on a post for ${c.title}, ${checkable}${later}`;
+  return { title, description, ...shareMeta(title, description) };
+}
 
 /** A dashed rule across the receipt, like the tear lines on a till slip. */
 function Tear() {
@@ -32,21 +42,34 @@ function Tear() {
 /**
  * Public verification page. Everything needed to check the decision without
  * trusting this server: the canonical JSON, its hash, the transaction that
- * carries that hash as memo, and a browser-side recomputation.
+ * carries that hash as memo, the account that sends it, and a check that runs
+ * in the browser and reads Stellar itself. What the hash does not cover (the
+ * note, the post link) and what differs from the record is said beside it.
  */
 export default async function VerifyPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const row = await getDecision(id);
+  const row = await decisionFor(id);
   if (!row) {
     const elsewhere = testnetFallback(publicEnv.network, "verify", id);
     if (elsewhere) redirect(elsewhere);
     notFound();
   }
-  const { d, s, c } = row;
+  const { d, s, c, other } = row;
   const signals = d.signals as Record<string, boolean>;
   const passed = SIGNALS.filter((sg) => signals[sg.id] === true).length;
   const pass = d.outcome === "PASS";
   const rubric = rubricVersionOf(d.canonicalJson);
+  const accounts = ledgerAccounts();
+  const differs = differsFromRecord(d.canonicalJson, {
+    submission: s.shortId,
+    campaign: c.slug,
+    reviewer: d.reviewerPubkey,
+    outcome: d.outcome,
+    reason: d.reasonCode,
+    signals,
+    appealOf: d.appealOf ? (other?.decisionHash ?? null) : null,
+    decidedAt: d.decidedAt,
+  });
   const words = ["Don’t", "take", "our", "word."];
 
   return (
@@ -71,9 +94,14 @@ export default async function VerifyPage({ params }: { params: Promise<{ id: str
         </h1>
         <p className="mt-6 max-w-2xl animate-reveal text-[17px] leading-relaxed text-white/60 [animation-delay:400ms]">
           {d.txHash
-            ? `This decision was written to ${publicEnv.networkName} when it was made. Your browser rebuilds the proof below from scratch.`
+            ? `This decision was written to ${publicEnv.networkName} when it was made. Your browser hashes the record below, then reads the transaction from Stellar and compares the two.`
             : "This decision is recorded but not yet committed to Stellar. Your browser can still check the record against its hash."}
         </p>
+        {differs.length > 0 ? (
+          <p role="alert" className="mt-6 max-w-2xl rounded-[22px] border border-fail-line bg-fail-soft px-5 py-4 text-[15px] leading-relaxed text-white">
+            This page differs from the hashed record in: {differs.join(", ")}. The record on the right is what was hashed: trust it, not the receipt.
+          </p>
+        ) : null}
 
         <div className="mt-14 grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
           {/* The receipt */}
@@ -86,13 +114,26 @@ export default async function VerifyPage({ params }: { params: Promise<{ id: str
               <span>Decision record · {s.shortId}</span>
               <span className="flex flex-wrap gap-2">
                 {d.txHash ? (
-                  <span className="rounded-full bg-black px-2.5 py-1 text-white">● On Stellar</span>
+                  <span className="rounded-full bg-black px-2.5 py-1 text-white">● Sent to Stellar</span>
                 ) : (
-                  <span className="rounded-full border border-black/25 px-2.5 py-1">Not on-chain yet</span>
+                  <span className="rounded-full border border-black/25 px-2.5 py-1">Not on Stellar yet</span>
                 )}
                 {d.appealOf ? <span className="rounded-full border border-black/25 px-2.5 py-1">Re-review</span> : null}
               </span>
             </div>
+
+            {other ? (
+              <p className="mt-5 rounded-2xl bg-black/[0.06] px-4 py-3 text-[14.5px] font-semibold">
+                {d.appealOf
+                  ? `This is the re-review of an earlier decision, ${other.outcome}. `
+                  : other.outcome === d.outcome
+                    ? `A re-review confirmed this ${d.outcome}. `
+                    : `A re-review changed this to ${other.outcome}. `}
+                <Link href={`/verify/${encodeURIComponent(other.id)}`} className="rounded-sm underline decoration-black/30 underline-offset-4 hover:decoration-black">
+                  {d.appealOf ? "Open the first decision" : "Open the re-review"}
+                </Link>
+              </p>
+            ) : null}
 
             <div className="mt-6 flex items-start justify-between gap-4">
               <div className="min-w-0">
@@ -107,7 +148,7 @@ export default async function VerifyPage({ params }: { params: Promise<{ id: str
               <div>
                 <p className={`text-[6rem] leading-[0.8] ${FONT}`} style={{ fontVariationSettings: axes(62, 900) }}>
                   {passed}
-                  <span className="text-black/25">/{SIGNALS.length}</span>
+                  <span className="text-black/45">/{SIGNALS.length}</span>
                 </p>
                 <p className="mt-2 font-mono text-[12px] font-medium uppercase tracking-[0.12em] text-black/60">
                   {d.reasonCode} · {rubric ? `Rubric ${rubric}` : "Rubric unknown"}
@@ -128,7 +169,7 @@ export default async function VerifyPage({ params }: { params: Promise<{ id: str
                     style={{ animationDelay: `${450 + i * 90}ms` }}
                     className="flex animate-reveal items-center gap-4 border-b border-black/10 py-3 last:border-0"
                   >
-                    <span className={`w-7 shrink-0 text-xl leading-none text-black/25 ${FONT}`} style={{ fontVariationSettings: axes(70, 900) }}>
+                    <span aria-hidden="true" className={`w-7 shrink-0 text-xl font-bold leading-none text-black/45 ${FONT}`} style={{ fontVariationSettings: axes(70, 900) }}>
                       {String(i + 1).padStart(2, "0")}
                     </span>
                     <span className={cx("flex-1 text-[15.5px] font-semibold", !ok && "text-black/60")}>{sg.label}</span>
@@ -150,8 +191,8 @@ export default async function VerifyPage({ params }: { params: Promise<{ id: str
               <>
                 <Tear />
                 <figure>
-                  <figcaption className="font-mono text-[11px] uppercase tracking-[0.18em] text-black/60">Reviewer&rsquo;s reason</figcaption>
-                  <blockquote className={`mt-3 text-[clamp(1.2rem,2vw,1.5rem)] leading-snug [overflow-wrap:anywhere] ${FONT}`} style={{ fontVariationSettings: axes(95, 600) }}>
+                  <figcaption className="font-mono text-[11px] uppercase tracking-[0.18em] text-black/60">Reviewer&rsquo;s note · kept by Proofwork, not part of the hashed record</figcaption>
+                  <blockquote className={`mt-3 whitespace-pre-line text-[clamp(1.2rem,2vw,1.5rem)] leading-snug [overflow-wrap:anywhere] ${FONT}`} style={{ fontVariationSettings: axes(95, 600) }}>
                     &ldquo;{d.note}&rdquo;
                   </blockquote>
                 </figure>
@@ -179,12 +220,13 @@ export default async function VerifyPage({ params }: { params: Promise<{ id: str
                     View the post on X ↗
                   </a>
                 )}
+                <span className="mt-1 block text-xs font-normal text-black/60">Link kept by Proofwork, not part of the hashed record</span>
               </Kv>
             </dl>
 
             <Tear />
 
-            <h2 className="font-mono text-[11px] uppercase tracking-[0.18em] text-black/60">On-chain record</h2>
+            <h2 className="font-mono text-[11px] uppercase tracking-[0.18em] text-black/60">What the transaction should hold</h2>
             <dl className="mt-3 grid">
               <OnChainRow label="Ledger key">
                 <HashChip value={d.ledgerKey} head={12} tail={6} />
@@ -197,18 +239,33 @@ export default async function VerifyPage({ params }: { params: Promise<{ id: str
                 <HashChip value={d.decisionHash} />
               </OnChainRow>
               <OnChainRow label="Transaction">
-                {d.txHash ? <HashChip value={d.txHash} href={publicEnv.explorerTxUrl(d.txHash)} /> : <span className="text-[13px] font-semibold text-fail">Not committed on-chain yet.</span>}
+                {d.txHash ? <HashChip value={d.txHash} href={publicEnv.explorerTxUrl(d.txHash)} /> : <span className="text-[13px] font-semibold text-fail">Not committed to Stellar yet.</span>}
               </OnChainRow>
             </dl>
+            <p className="mt-4 text-[13px] leading-relaxed text-black/60">
+              Sent by Proofwork&rsquo;s ledger account{accounts.length > 1 ? "s, the one in use first" : ""}:
+              {accounts.map((a) => (
+                <a
+                  key={a}
+                  href={publicEnv.explorerAccountUrl(a)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mt-1 block break-all rounded-sm font-mono text-[12.5px] text-black underline decoration-black/30 underline-offset-4 hover:decoration-black"
+                >
+                  {a}
+                </a>
+              ))}
+              A transaction from any other account is not a Proofwork decision.
+            </p>
           </article>
 
           {/* The proof */}
           <section aria-labelledby="proof-title" className="min-w-0 animate-reveal rounded-[28px] border border-white/10 bg-[#111] p-6 [animation-delay:320ms] sm:p-8 lg:sticky lg:top-24">
             <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-white/60">Runs on your device</p>
             <h2 id="proof-title" className={`mt-2 text-[clamp(1.9rem,3vw,2.6rem)] leading-[0.95] ${FONT}`} style={{ fontVariationSettings: axes(85, 850) }}>
-              Proof, rebuilt in your browser.
+              Proof, checked in your browser.
             </h2>
-            <HashCheck canonicalJson={d.canonicalJson} expectedHash={d.decisionHash} txHash={d.txHash} />
+            <HashCheck canonicalJson={d.canonicalJson} expectedHash={d.decisionHash} txHash={d.txHash} accounts={accounts} />
             <p className="mt-6 border-t border-white/10 pt-5 text-sm text-white/60">
               From{" "}
               <Link href={`/c/${c.slug}`} className="rounded-sm font-semibold text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">

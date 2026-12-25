@@ -22,6 +22,7 @@ const securityHeaders = [
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  turbopack: { resolveAlias: { "@openzeppelin/relayer-plugin-channels": "./src/config/no-relayer.ts" } },
   async headers() {
     return [{ source: "/(.*)", headers: securityHeaders }];
   },

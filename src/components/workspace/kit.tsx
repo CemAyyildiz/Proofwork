@@ -120,7 +120,7 @@ export function Panel({
 
 /** One stretch of the escrow meter. */
 export interface Slots {
-  key: "paid" | "signature" | "ready" | "review" | "left";
+  key: "paid" | "signature" | "ready" | "review" | "lost" | "unrecorded" | "left";
   n: number;
   label: string;
 }
@@ -131,12 +131,15 @@ export const SLOT_FILL: Record<Slots["key"], string> = {
   signature: "bg-[repeating-linear-gradient(135deg,#fdda24_0_4px,#fdda2455_4px_8px)]",
   ready: "bg-paper",
   review: "bg-white/25",
+  lost: "border border-dashed border-white/40",
+  unrecorded: "border border-dashed border-accent-line",
   left: "border border-white/15",
 };
 
 /**
  * The escrow drawn as one slot per reward it can pay: paid, approved and
- * waiting for a signature, passed and ready to approve, in review, still free.
+ * waiting for a signature, passed and ready to approve, in review, settled
+ * without paying anyone, over and not recorded, still free.
  * Past `cap` slots the run is drawn as proportional bars instead.
  */
 export function SlotMeter({ total, parts, cap = 48, size = "md", stagger = true }: { total: number; parts: Slots[]; cap?: number; size?: "xs" | "sm" | "md" | "lg"; stagger?: boolean }) {

@@ -2,7 +2,8 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { AppError } from "@/lib/errors";
-import { errorResponse, jsonRoute } from "@/lib/http";
+import { downloadErrorResponse, errorResponse, jsonRoute } from "@/lib/http";
+import { enforce } from "@/lib/ratelimit";
 
 beforeAll(() => {
   vi.stubEnv("DATABASE_URL", "postgres://u:p@localhost/db");
@@ -18,8 +19,9 @@ beforeAll(() => {
 
 const ORIGIN = "https://proofwork.test";
 
+/** Every request carries a query, which no log line may: a one-time code comes that way. */
 const post = (body: string, headers: Record<string, string> = {}, method = "POST") =>
-  new Request(`${ORIGIN}/api/x`, { method, headers: { "content-type": "application/json", origin: ORIGIN, ...headers }, body });
+  new Request(`${ORIGIN}/api/x?code=one-time`, { method, headers: { "content-type": "application/json", origin: ORIGIN, ...headers }, body });
 
 describe("jsonRoute", () => {
   it("answers 400 for a body that is not JSON", async () => {
@@ -111,12 +113,81 @@ describe("cross-site write check", () => {
     for (let i = 0; i < 65; i++) statuses.push((await route(post("{}", { origin: "https://evil.example", "x-forwarded-for": "203.0.113.77" }))).status);
     expect(statuses).toEqual(Array<number>(65).fill(403));
     expect(lines.filter((l) => l.includes("cross-site request refused"))).toHaveLength(60);
+    expect(JSON.parse(lines[0] ?? "")).toMatchObject({ method: "POST", path: "/api/x", origin: "https://evil.example" });
+    expect(lines.join()).not.toContain("one-time");
     vi.restoreAllMocks();
   });
 
   it("leaves GET alone: a navigation sends neither header", async () => {
     const res = await jsonRoute(z.object({}), async () => ({ ok: true }))(new Request(`${ORIGIN}/api/x`));
     expect(res.status).toBe(200);
+  });
+});
+
+describe("what an answer of 500 or above leaves in the log", () => {
+  const failing = (e: unknown) =>
+    jsonRoute(z.object({}), async () => {
+      throw e;
+    });
+
+  /** The answer to one failed write, and the lines it logged. */
+  async function logged(e: unknown): Promise<{ status: number; lines: Record<string, unknown>[] }> {
+    const lines: Record<string, unknown>[] = [];
+    vi.spyOn(process.stderr, "write").mockImplementation((line) => {
+      lines.push(JSON.parse(String(line)) as Record<string, unknown>);
+      return true;
+    });
+    const res = await failing(e)(post("{}", { "x-vercel-id": "fra1::abcde-1" }));
+    vi.restoreAllMocks();
+    return { status: res.status, lines };
+  }
+
+  it("is one error line with the code, message, method, path and request id, details or not", async () => {
+    const plain = await logged(new AppError("ESCROW", "the milestone on chain pays 5, not 10"));
+    expect(plain.status).toBe(502);
+    expect(plain.lines).toHaveLength(1);
+    expect(plain.lines[0]).toMatchObject({ level: "error", code: "ESCROW", message: "the milestone on chain pays 5, not 10", method: "POST", path: "/api/x", requestId: "fra1::abcde-1" });
+
+    const detailed = await logged(new AppError("ESCROW", "trustless work 500", { status: 500, body: "stack trace" }));
+    expect(detailed.lines).toHaveLength(1);
+    expect(detailed.lines[0]).toMatchObject({ level: "error", code: "ESCROW", path: "/api/x", details: { status: 500, body: "stack trace" } });
+  });
+
+  it("names the route of an unexpected error too", async () => {
+    const { status, lines } = await logged(new Error("boom"));
+    expect(status).toBe(500);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ level: "error", code: "INTERNAL", err: "boom", method: "POST", path: "/api/x", requestId: "fra1::abcde-1" });
+    expect(JSON.stringify(lines)).not.toContain("one-time");
+  });
+
+  it("leaves out the rate limiter's outage, which the limiter logs itself, but not a lock that never came free", async () => {
+    expect((await logged(new AppError("UNAVAILABLE", "briefly unavailable"))).lines).toEqual([]);
+    const busy = await logged(new AppError("UNAVAILABLE", "busy, try again in a minute", undefined, { cause: new Error("lock timeout") }));
+    expect(busy.lines).toHaveLength(1);
+    expect(busy.lines[0]).toMatchObject({ code: "UNAVAILABLE", cause: "lock timeout" });
+  });
+
+  it("is nothing for a refusal", async () => {
+    expect((await logged(AppError.conflict("already closed"))).lines).toEqual([]);
+  });
+});
+
+describe("the sentences a form prints as they are", () => {
+  it("say what to do when the sign-in has ended", () => {
+    expect(AppError.unauthenticated().message).toBe("Your sign-in has ended. Connect your wallet again.");
+  });
+
+  it("say to wait after too many tries", async () => {
+    await expect(enforce({ name: "submit", limit: async () => ({ success: false }) }, "k")).rejects.toMatchObject({ code: "RATE_LIMITED", message: "Too many tries. Wait a few minutes and try again." });
+  });
+
+  it("say after a server fault that it may have gone through", async () => {
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    expect(((await errorResponse(new Error("boom")).json()) as { message: string }).message).toBe(
+      "Proofwork hit an error. Reload the page to see whether it went through, then try again.",
+    );
+    vi.restoreAllMocks();
   });
 });
 
@@ -157,10 +228,55 @@ describe("errorResponse", () => {
     expect(await details(new AppError("CONFLICT", "open-budget limit exceeded", { caps }))).toEqual({ caps });
     expect(await details(new AppError("CONFLICT", "not ready", { missing: ["trustline"] }))).toEqual({ missing: ["trustline"] });
     expect(await details(new AppError("CONFLICT", "taken", { reason: "x_taken" }))).toEqual({ reason: "x_taken" });
-    expect(await details(new AppError("CONFLICT", "landed, unknown contract", { txHash: "ab".repeat(32) }))).toBeNull();
+    // A step that is on chain already: which transaction did it, and for which milestone.
+    const landed = { reason: "confirmed", txHash: "ab".repeat(32), milestoneIndex: 3 };
+    expect(await details(new AppError("CONFLICT", "release already confirmed", landed))).toEqual(landed);
+    // Only a step's own answers carry its transaction.
+    expect(await details(new AppError("ESCROW", "not taken", { txHash: "ab".repeat(32), sent: false }))).toEqual({ sent: false });
     expect(await details(new AppError("FORBIDDEN", "this wallet is blocked", { reason: "blocked" }))).toEqual({ reason: "blocked" });
     expect(await details(new AppError("RATE_LIMITED", "too many requests", { retryAfter: 30, resetAt: 1, key: "pw:testnet:x" }))).toEqual({ retryAfter: 30, resetAt: 1 });
     expect(await details(AppError.notFound("campaign"))).toBeNull();
     vi.restoreAllMocks();
+  });
+});
+
+/** A plain link to a file: what it answers instead takes the place of the page it was on. */
+describe("a file that cannot be given", () => {
+  const link = (accept: string) => new Request(`${ORIGIN}/api/admin/metrics`, { headers: { accept } });
+  const inBrowser = "text/html,application/xhtml+xml,*/*;q=0.8";
+  const refused = new AppError("RATE_LIMITED", "too many requests; try again in 40 seconds", { retryAfter: 40 });
+
+  it("is a page with the reason and the way back, with the same status", async () => {
+    const res = await downloadErrorResponse(refused, link(inBrowser), "/admin/metrics");
+    expect(res.status).toBe(429);
+    expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const html = await res.text();
+    expect(html).toContain("<p>Too many requests; try again in 40 seconds.</p>");
+    expect(html).toContain('<a href="/admin/metrics">');
+    expect(html).not.toMatch(/RATE_LIMITED|retryAfter/);
+  });
+
+  it("says no more about a fault than any other answer, and logs it the same way", async () => {
+    const logged = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const res = await downloadErrorResponse(new Error("password=hunter2"), link(inBrowser), "/admin");
+    const html = await res.text();
+    const lines = logged.mock.calls.map(([line]) => String(line));
+    logged.mockRestore();
+    expect(res.status).toBe(500);
+    expect(html).not.toContain("hunter2");
+    expect(lines.filter((l) => l.includes("unhandled route error"))).toHaveLength(1);
+  });
+
+  it("prints a message as text, whatever is in it", async () => {
+    const html = await (await downloadErrorResponse(AppError.conflict(`"<img src=x onerror=alert(1)>" & more`), link(inBrowser), "/review")).text();
+    expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).not.toContain("<img");
+  });
+
+  it("is JSON for a request that asks for no page, and leads back when the sign-in ended", async () => {
+    expect(await (await downloadErrorResponse(refused, link("*/*"), "/review")).json()).toMatchObject({ error: "RATE_LIMITED" });
+    const ended = await downloadErrorResponse(new AppError("UNAUTHENTICATED", "sign in"), link(inBrowser), "/review");
+    expect([ended.status, ended.headers.get("location")]).toEqual([307, "/review"]);
   });
 });

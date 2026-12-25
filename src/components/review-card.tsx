@@ -1,14 +1,15 @@
 "use client";
 
-import { useEffect, useEffectEvent, useId, useState } from "react";
+import { useEffect, useEffectEvent, type ReactNode } from "react";
+import { SignalRow } from "@/components/signal-row";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 import { ax, Pieces } from "@/components/workspace/kit";
 import { POST_HIDDEN } from "@/domain/post-state";
-import { PASS_THRESHOLD, reasonLabel, RUBRIC_VERSION, SIGNALS, type ReasonCode, type SignalId } from "@/domain/rubric";
+import { DISCLOSURE_GUIDANCE, PASS_THRESHOLD, reasonLabel, RUBRIC_VERSION, SIGNALS, type Answers, type Outcome, type ReasonCode, type SignalId } from "@/domain/rubric";
 import { postVersionUrl } from "@/domain/submission-url";
-import { formatDateShort, formatRelative } from "@/lib/format";
-import { commitState, keyAction, type Draft, type ReviewItem } from "./review-state";
+import { formatDate, formatDateShort, formatRelative } from "@/lib/format";
+import { commitState, keyAction, toggled, type Draft, type ReviewItem } from "./review-state";
 
 /**
  * One submission, scored blind against the six-signal rubric. The card is
@@ -16,8 +17,9 @@ import { commitState, keyAction, type Draft, type ReviewItem } from "./review-st
  * answer. Left, on paper: what the reviewer reads (post link, brief, prior
  * decision, funding note). Right: the yes count against the pass line, the
  * six yes/no toggles, the guide and the record button.
- * Keyboard: 1–6 toggle a signal, O opens the post, ⌘/Ctrl + ↵ records once the
- * note rule is met and a reason is set. A held key does not repeat.
+ * Keyboard: 1–6 answer a question, O opens the post, ⌘/Ctrl + ↵ records once
+ * every question is answered, the note rule is met and a reason is set. A held
+ * key does not repeat.
  */
 export function ReviewCard({
   item,
@@ -42,14 +44,9 @@ export function ReviewCard({
 }) {
   const state = commitState(draft);
   const ready = !busy && state.blocker === null;
-  // The stamp lands once the reviewer has answered something; until then the all-yes default is only a ghost of an outcome.
-  // A draft kept from an earlier visit to this card counts as answered.
-  const [touched, setTouched] = useState(false);
-  const acted = touched || draft.note !== "" || draft.reason !== "" || Object.values(draft.signals).some((v) => !v);
 
   function setSignal(id: SignalId, value: boolean) {
     if (busy) return;
-    setTouched(true);
     onSignal(id, value);
   }
 
@@ -61,9 +58,9 @@ export function ReviewCard({
     if (action.kind === "record") {
       if (ready) onRecord();
     } else if (action.kind === "toggle") {
-      setSignal(action.signal, !draft.signals[action.signal]);
+      setSignal(action.signal, toggled(draft.signals[action.signal]));
     } else {
-      window.open(item.workUrl, "_blank", "noopener,noreferrer");
+      window.open(postIn(item.workUrl).href, "_blank", "noopener,noreferrer");
     }
   });
 
@@ -79,7 +76,7 @@ export function ReviewCard({
 
       <section aria-label="Rubric" className="relative min-w-0 rounded-[30px] border border-white/[0.08] bg-[#0d0d0d] p-5 md:p-7">
         <h2 className="sr-only">{`Rubric ${RUBRIC_VERSION}`}</h2>
-        <ScoreMeter signals={draft.signals} passCount={state.passCount} outcome={state.outcome} acted={acted} />
+        <ScoreMeter signals={draft.signals} passCount={state.passCount} outcome={state.outcome} />
 
         <div className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-2">
           {SIGNALS.map((s, i) => (
@@ -129,10 +126,7 @@ export function ReviewCard({
           <textarea
             value={draft.note}
             readOnly={busy}
-            onChange={(e) => {
-              setTouched(true);
-              onDraft({ ...draft, note: e.target.value });
-            }}
+            onChange={(e) => onDraft({ ...draft, note: e.target.value })}
             rows={2}
             maxLength={1000}
             placeholder="One line the contributor can act on."
@@ -147,14 +141,14 @@ export function ReviewCard({
         ) : null}
 
         <Button className="mt-5 h-14 w-full text-[16px]" disabled={!ready} busy={busy} busyLabel="Committing on-chain…" onClick={() => onRecord()}>
-          {`Record ${state.outcome} on-chain`}
+          {state.outcome === null ? "Record on-chain" : `Record ${state.outcome} on-chain`}
         </Button>
         <p className={cx("mt-3 text-center text-[13px]", state.blocker ? "text-white/70" : "text-white/60")}>{state.blocker ?? "The decision is public the moment it is recorded."}</p>
 
         {/* Keyboard hints only where there is a keyboard to press them: hidden on touch screens. */}
         <p className="mt-5 flex flex-wrap justify-center gap-x-5 gap-y-1.5 border-t border-white/[0.06] pt-5 text-[12px] text-white/60 [@media(hover:none)]:hidden">
           <span className="inline-flex items-center gap-1">
-            <Kbd>1</Kbd>–<Kbd>6</Kbd> toggle a signal
+            <Kbd>1</Kbd>–<Kbd>6</Kbd> answer yes, again for no
           </span>
           <span className="inline-flex items-center gap-1">
             <Kbd>O</Kbd> open post
@@ -168,17 +162,38 @@ export function ReviewCard({
   );
 }
 
-/** The handle and status id of an allow-listed x.com / twitter.com link, for the post card; null when the link reads otherwise. */
-function postParts(url: string): { handle: string; id: string } | null {
-  const m = /^https:\/\/(?:x|twitter)\.com\/([A-Za-z0-9_]{1,15})\/status\/(\d+)/.exec(url);
-  return m && m[1] && m[2] ? { handle: m[1], id: m[2] } : null;
+/**
+ * The post by its ID alone, from an allow-listed x.com / twitter.com link; the
+ * link as it is when it reads otherwise. The handle in the link is left out of the card: it is
+ * whatever the contributor typed (X opens a post by its number), and the review is blind.
+ */
+function postIn(url: string): { id: string | null; href: string } {
+  const id = /^https:\/\/(?:x|twitter)\.com\/[A-Za-z0-9_]{1,15}\/status\/(\d+)/.exec(url)?.[1] ?? null;
+  return { id, href: id ? postVersionUrl(id) : url };
+}
+
+/** "143 days", "1 day", "less than a day": how long before the campaign its post was written. */
+function daysBefore(ms: number): string {
+  const days = Math.floor(ms / 86_400_000);
+  return days === 0 ? "less than a day" : days === 1 ? "1 day" : `${days} days`;
+}
+
+/** Something the app knows about the submission that the reviewer has to weigh. It never sets an answer, and says so. */
+function Note({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <p role="note" className="mt-4 rounded-[20px] bg-black p-4 text-[13.5px] leading-relaxed text-white/75">
+      <strong className="text-white">{title}:</strong> {children}
+    </p>
+  );
 }
 
 function SubmissionPanel({ item, now }: { item: ReviewItem; now: Date }) {
   const submitted = new Date(item.submittedAt);
   const deadline = new Date(item.campaign.deadlineAt);
   const ended = deadline.getTime() <= now.getTime();
-  const post = postParts(item.workUrl);
+  const post = postIn(item.workUrl);
+  const posted = item.postedAt === null ? null : new Date(item.postedAt);
+  const created = new Date(item.campaign.createdAt);
   return (
     <section aria-label="Submission" data-surface="paper" className="relative min-w-0 rounded-[30px] bg-paper p-5 text-paper-ink md:p-7 xl:sticky xl:top-8">
       <div className="flex flex-wrap items-center gap-2.5">
@@ -210,6 +225,17 @@ function SubmissionPanel({ item, now }: { item: ReviewItem; now: Date }) {
         {item.campaign.title}
       </h2>
       <dl className="mt-4 flex flex-wrap gap-x-6 gap-y-1 text-[13px] text-black/65">
+        {/* With the year: an old post is what these two are here to show. Browsers shorten "Sept" differently, so the server's text stands. */}
+        {posted ? (
+          <div>
+            <dt className="inline">Posted </dt>
+            <dd suppressHydrationWarning className="inline font-medium text-black/80">{formatDate(posted)}</dd>
+          </div>
+        ) : null}
+        <div>
+          <dt className="inline">Campaign created </dt>
+          <dd suppressHydrationWarning className="inline font-medium text-black/80">{formatDate(created)}</dd>
+        </div>
         <div>
           <dt className="inline">Submitted </dt>
           <dd className="inline font-medium text-black/80">
@@ -230,15 +256,15 @@ function SubmissionPanel({ item, now }: { item: ReviewItem; now: Date }) {
           <span aria-hidden="true" className="size-10 shrink-0 rounded-full bg-[conic-gradient(from_200deg,#fdda24,#111,#f2f0e9,#fdda24)]" />
           <div className="min-w-0 leading-tight">
             <p className="font-mono text-[11px] uppercase tracking-[0.16em] text-black/60">The post</p>
-            <p className="truncate text-[15px] font-bold">{post ? `@${post.handle}` : "Link on X"}</p>
+            <p className="truncate text-[15px] font-bold">{post.id ? `Post ${post.id}` : "Link on X"}</p>
           </div>
           <span aria-hidden="true" className="ml-auto text-xl font-black">
             X
           </span>
         </div>
-        <p className="mt-4 break-all font-mono text-[12px] leading-relaxed text-black/65">{item.workUrl}</p>
+        <p className="mt-4 break-all font-mono text-[12px] leading-relaxed text-black/65">{post.href}</p>
         <a
-          href={item.workUrl}
+          href={post.href}
           target="_blank"
           rel="noreferrer"
           className="mt-4 inline-flex h-12 w-full items-center justify-center gap-2 rounded-full bg-black px-6 text-[14.5px] font-semibold text-white transition-transform duration-150 hover:scale-[1.01] active:scale-[0.98] sm:w-auto"
@@ -273,27 +299,44 @@ function SubmissionPanel({ item, now }: { item: ReviewItem; now: Date }) {
             </span>
             <span className="font-mono text-[12px] text-black/60">{reasonLabel(item.priorDecision.reasonCode)}</span>
           </div>
-          <p className="mt-2 text-[15px]">{item.priorDecision.note}</p>
+          <p className="mt-2 whitespace-pre-line text-[15px] [overflow-wrap:anywhere]">{item.priorDecision.note}</p>
           <p className="mt-2 text-[12.5px] text-black/65">The contributor asked for the one re-review. Score it fresh; both decisions stay on-chain.</p>
         </div>
+      ) : null}
+
+      {posted && posted < created ? (
+        <Note title="Older than the campaign">
+          {`This post was written ${daysBefore(created.getTime() - posted.getTime())} before the campaign was created.`} Weigh it against the brief; no signal has been changed.
+        </Note>
+      ) : null}
+
+      {item.funderCreatedWallet ? (
+        <Note title="Wallet created by the funder">
+          The wallet that funds this campaign also created this contributor&apos;s wallet. A team may set up wallets for its community, so this alone proves nothing; no signal has been changed.
+        </Note>
       ) : null}
 
       {item.sharedFundingCount === null ? (
         <p className="mt-4 text-[13px] text-black/65">Funding source not checked.</p>
       ) : item.sharedFundingCount > 0 ? (
-        <p role="note" className="mt-4 rounded-[20px] bg-black p-4 text-[13.5px] leading-relaxed text-white/75">
-          <strong className="text-white">Shared funding source:</strong>{" "}
+        <Note title="Shared funding source">
           {`${item.sharedFundingCount} other ${item.sharedFundingCount === 1 ? "submission" : "submissions"} in this campaign.`} The wallets were
           first funded by the same account, or one funded the other. Weigh it under the single-account check; no signal has been changed.
-        </p>
+        </Note>
       ) : null}
 
       {item.xOtherWallets > 0 ? (
-        <p role="note" className="mt-4 rounded-[20px] bg-black p-4 text-[13.5px] leading-relaxed text-white/75">
-          <strong className="text-white">Re-bound X account:</strong>{" "}
+        <Note title="Re-bound X account">
           {`This X account has been connected to ${item.xOtherWallets} other ${item.xOtherWallets === 1 ? "wallet" : "wallets"}.`} Weigh it under
           the single-account check; no signal has been changed.
-        </p>
+        </Note>
+      ) : null}
+
+      {item.removedPaidPosts > 0 ? (
+        <Note title="Paid post removed">
+          {`${item.removedPaidPosts} earlier ${item.removedPaidPosts === 1 ? "post" : "posts"} of this contributor won a prize and ${item.removedPaidPosts === 1 ? "is" : "are"} no longer on X.`}{" "}
+          Judge this post on its own; no signal has been changed.
+        </Note>
       ) : null}
 
       <details open className="group mt-6 border-t border-black/15 pt-4">
@@ -311,11 +354,12 @@ function SubmissionPanel({ item, now }: { item: ReviewItem; now: Date }) {
 
 /**
  * The yes count against the pass line: one cell per signal, in rubric order,
- * filled for yes and red for no, so the meter shows which signals failed and
- * not only how many; a marker after the fourth, and the outcome stamped beside it.
+ * filled for yes, red for no and faint while unanswered, so the meter shows
+ * which signals failed and not only how many; a marker after the fourth, and the outcome stamped beside it.
  */
-function ScoreMeter({ signals, passCount, outcome, acted }: { signals: Draft["signals"]; passCount: number; outcome: "PASS" | "FAIL"; acted: boolean }) {
-  const pass = outcome === "PASS";
+function ScoreMeter({ signals, passCount, outcome }: { signals: Answers; passCount: number; outcome: Outcome | null }) {
+  const past = passCount >= PASS_THRESHOLD;
+  const answered = SIGNALS.filter((s) => signals[s.id] !== null).length;
   return (
     <div>
       <div className="flex items-end justify-between gap-4">
@@ -323,44 +367,51 @@ function ScoreMeter({ signals, passCount, outcome, acted }: { signals: Draft["si
           <h3 className="font-mono text-[11px] font-medium uppercase tracking-[0.16em] text-white/60">Yeses</h3>
           <p className="mt-2 font-display text-[clamp(4.5rem,8vw,6rem)] leading-[0.78] tabular-nums" style={{ fontVariationSettings: ax(62, 900) }}>
             <span className="text-text">{passCount}</span>
-            <span className="text-white/25">{` / ${SIGNALS.length}`}</span>
+            <span className="text-white/35">{` / ${SIGNALS.length}`}</span>
           </p>
         </div>
         <div className="flex flex-col items-end gap-2 pb-1">
           <span className="text-[12px] text-white/60">{`${PASS_THRESHOLD} of ${SIGNALS.length} needed to pass`}</span>
           {/* The public stamp's shape: filled, black ink, tilted. Green for a pass (yellow stays on the Record button), red for a fail;
-              a dashed ghost until the reviewer has answered, then it lands. */}
+              a dashed ghost until every question is answered, then it lands. */}
           <span
-            key={acted ? outcome : "ghost"}
+            key={outcome ?? "ghost"}
             className={cx(
               "inline-block -rotate-[10deg] rounded-lg border-[3px] px-3 py-0.5 font-display text-[28px] leading-tight",
-              !acted ? "border-dashed border-white/20 text-white/25" : cx("animate-pop border-black text-black", pass ? "bg-pass" : "bg-fail"),
+              outcome === null ? "border-dashed border-white/20 text-white/35" : cx("animate-pop border-black text-black", outcome === "PASS" ? "bg-pass" : "bg-fail"),
             )}
             style={{ fontVariationSettings: ax(70, 900) }}
           >
-            {outcome}
+            {outcome ?? (
+              <>
+                <span aria-hidden="true">?</span>
+                <span className="sr-only">Not decided yet</span>
+              </>
+            )}
           </span>
         </div>
         {/* The one announcement per change; the figure and stamp above are read in place, not announced. */}
-        <span className="sr-only" aria-live="polite">{`${passCount} of ${SIGNALS.length} signals pass. Outcome ${outcome}.`}</span>
+        <span className="sr-only" aria-live="polite">
+          {outcome === null ? `${answered} of ${SIGNALS.length} questions answered.` : `${passCount} of ${SIGNALS.length} signals pass. Outcome ${outcome}.`}
+        </span>
       </div>
       <div aria-hidden="true" className="relative mt-5 grid grid-cols-6 gap-1.5">
         {SIGNALS.map((s) => (
           <span
             key={s.id}
-            className={cx("h-3 rounded-full transition-colors duration-300", signals[s.id] ? "bg-paper" : "bg-fail/80")}
+            className={cx("h-3 rounded-full transition-colors duration-300", signals[s.id] === null ? "bg-white/10" : signals[s.id] ? "bg-paper" : "bg-fail/80")}
           />
         ))}
         {/* The pass line sits after the PASS_THRESHOLD-th cell. */}
         <span
-          className={cx("absolute -bottom-1.5 -top-1.5 w-[2px] rounded-full transition-colors duration-300", pass ? "bg-pass" : "bg-white/70")}
+          className={cx("absolute -bottom-1.5 -top-1.5 w-[2px] rounded-full transition-colors duration-300", past ? "bg-pass" : "bg-white/70")}
           style={{ left: `calc(${(PASS_THRESHOLD / SIGNALS.length) * 100}% - 4px)` }}
         />
       </div>
       {/* Crossing the pass line ticks it green; yellow stays on the Record button. */}
-      <p aria-hidden="true" className={cx("relative mt-2 h-4 font-mono text-[10px] uppercase tracking-[0.16em] transition-colors duration-300", pass ? "text-pass" : "text-white/55")}>
+      <p aria-hidden="true" className={cx("relative mt-2 h-4 font-mono text-[10px] uppercase tracking-[0.16em] transition-colors duration-300", past ? "text-pass" : "text-white/55")}>
         <span className="absolute -translate-x-1/2 whitespace-nowrap" style={{ left: `calc(${(PASS_THRESHOLD / SIGNALS.length) * 100}% - 3px)` }}>
-          {pass ? (
+          {past ? (
             <span key="tick" className="inline-block animate-pop">
               ✓ pass line
             </span>
@@ -370,80 +421,6 @@ function ScoreMeter({ signals, passCount, outcome, acted }: { signals: Draft["si
         </span>
       </p>
     </div>
-  );
-}
-
-function SignalRow({
-  name,
-  index,
-  label,
-  question,
-  value,
-  focused,
-  disabled,
-  onChange,
-  onFocus,
-}: {
-  name: string;
-  index: number;
-  label: string;
-  question: string;
-  value: boolean;
-  focused: boolean;
-  disabled: boolean;
-  onChange: (value: boolean) => void;
-  onFocus: () => void;
-}) {
-  const labelId = useId();
-  const questionId = useId();
-  // A grid, so on a phone the question runs full width under the label and the Yes/No switch instead of squeezing beside it.
-  return (
-    <div
-      role="radiogroup"
-      aria-labelledby={`${labelId} ${questionId}`}
-      onFocus={onFocus}
-      className={cx(
-        "grid min-w-0 grid-cols-[2rem_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 rounded-[20px] border py-2.5 pl-3 pr-2.5 transition-colors duration-200",
-        value ? (focused ? "border-white/20 bg-white/[0.04]" : "border-white/[0.06] bg-white/[0.02]") : "border-fail-line bg-fail-soft",
-      )}
-    >
-      <span
-        aria-hidden="true"
-        className={cx("text-center font-display text-[26px] leading-none sm:row-span-2", value ? "text-white/35" : "text-fail/70")}
-        style={{ fontVariationSettings: ax(70, 900) }}
-      >
-        {index}
-      </span>
-      <span id={labelId} className={cx("min-w-0 text-[15px] font-semibold leading-tight sm:self-end", value ? "text-text" : "text-fail")}>
-        {label}
-      </span>
-      <span className="inline-flex shrink-0 rounded-full bg-black p-1 sm:row-span-2">
-        <Option name={name} checked={value} tone="pass" disabled={disabled} onSelect={() => onChange(true)}>
-          Yes
-        </Option>
-        <Option name={name} checked={!value} tone="fail" disabled={disabled} onSelect={() => onChange(false)}>
-          No
-        </Option>
-      </span>
-      <span id={questionId} className="col-span-2 col-start-2 min-w-0 text-[12.5px] leading-snug text-white/60 first-letter:uppercase sm:col-span-1 sm:-mt-1 sm:self-start">
-        {question}
-      </span>
-    </div>
-  );
-}
-
-function Option({ name, checked, tone, disabled, onSelect, children }: { name: string; checked: boolean; tone: "pass" | "fail"; disabled: boolean; onSelect: () => void; children: string }) {
-  return (
-    <label
-      className={cx(
-        "relative inline-flex h-11 min-w-[3rem] cursor-pointer items-center justify-center rounded-full px-3 font-mono sm:min-w-[3.75rem] sm:px-4 text-[12px] font-bold uppercase tracking-[0.1em] transition-[background-color,color,transform] duration-200 active:scale-95",
-        "has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-accent",
-        checked ? (tone === "pass" ? "bg-paper text-paper-ink" : "bg-fail text-black") : "text-white/60 hover:text-text",
-      )}
-    >
-      <input type="radio" name={name} value={tone} checked={checked} disabled={disabled} onChange={onSelect} className="sr-only" />
-      {children}
-    </label>
   );
 }
 
@@ -468,6 +445,7 @@ function RubricGuide({ id }: { id: SignalId }) {
           {s.v2Guidance}
         </p>
       ) : null}
+      {s.id === "follows_brief" ? <p className="mt-2 text-[13.5px] leading-relaxed text-white/60">{DISCLOSURE_GUIDANCE}</p> : null}
     </div>
   );
 }

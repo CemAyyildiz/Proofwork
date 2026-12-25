@@ -117,24 +117,29 @@ export function decodeEscrowEntries(contractId: string, token: string, entries: 
   };
 }
 
-/** Reads escrows over Soroban RPC at `rpcUrl`, with their balance of `token`. */
-export function sorobanEscrowReader(rpcUrl: string, token: string, fetchImpl: FetchLike = fetch): EscrowChainReader {
-  return async (contractId) => {
-    const keys = escrowLedgerKeys(contractId, token).map((k) => k.toXDR("base64"));
-    let res: Response;
+/**
+ * Reads escrows over Soroban RPC at `rpcUrl`, with their balance of `token`.
+ * A request that got no answer, a 429 or a 5xx is sent one more time.
+ */
+export function sorobanEscrowReader(rpcUrl: string, token: string, fetchImpl: FetchLike = fetch, retryMs = 500): EscrowChainReader {
+  const ask = async (contractId: string, body: string): Promise<Response> => {
     try {
-      res = await fetchImpl(rpcUrl, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getLedgerEntries", params: { keys } }),
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
+      return await fetchImpl(rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body, signal: AbortSignal.timeout(TIMEOUT_MS) });
     } catch (cause) {
       throw new AppError("ESCROW", "could not reach Soroban RPC to read the escrow", { contractId, cause: String(cause) });
     }
+  };
+  return async (contractId) => {
+    const keys = escrowLedgerKeys(contractId, token).map((k) => k.toXDR("base64"));
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getLedgerEntries", params: { keys } });
+    let res = await ask(contractId, body).catch(() => null);
+    if (!res || res.status === 429 || res.status >= 500) {
+      await new Promise((r) => setTimeout(r, retryMs));
+      res = await ask(contractId, body);
+    }
     if (!res.ok) throw new AppError("ESCROW", `Soroban RPC answered ${res.status} reading the escrow`, { contractId });
-    const body = (await res.json().catch(() => null)) as { result?: { entries?: unknown } } | null;
-    const entries = body?.result?.entries;
+    const reply = (await res.json().catch(() => null)) as { result?: { entries?: unknown } } | null;
+    const entries = reply?.result?.entries;
     if (!Array.isArray(entries) || !entries.every(isRpcEntry)) throw new AppError("ESCROW", "Soroban RPC returned no readable ledger entries", { contractId });
     return decodeEscrowEntries(contractId, token, entries);
   };

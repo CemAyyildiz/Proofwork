@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useId, useState, useTransition } from "react";
 import { Button } from "@/components/ui/button";
+import { useFormError } from "@/components/use-form-error";
 import { sendJson } from "@/lib/send-json";
 
 /** Set on paper: black ink, white wells. */
@@ -18,7 +19,7 @@ export function AccessRequestForm() {
   const router = useRouter();
   const [sending, setSending] = useState(false);
   const [refreshing, startRefresh] = useTransition();
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useFormError();
   const teamId = useId();
   const noteId = useId();
 
@@ -55,7 +56,9 @@ export function AccessRequestForm() {
         className={field}
         placeholder="The campaign you have in mind, roughly how many contributors and what budget."
       />
-      <p className="mt-2 text-[12.5px] text-black/65">No email or other contact details. The operator answers on this page.</p>
+      <p className="mt-2 text-[12.5px] leading-relaxed text-black/65">
+        The operator answers on this page and also sees the Telegram name in your settings, if you saved one. Leave other contact details out.
+      </p>
       {error ? (
         <p role="alert" className="mt-2 text-[13px] font-medium text-[#b42318]">
           {error}

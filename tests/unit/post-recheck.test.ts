@@ -57,8 +57,10 @@ beforeAll(() => {
 const { decide, decideSchema, requestAppeal, reviewQueue } = await import("@/services/review");
 const { checkSubmissionPost } = await import("@/services/post-check");
 const { createSubmission, mySubmission, publicCampaign } = await import("@/services/submission");
+const { mySubmissions } = await import("@/services/my-submissions");
 const { default: VerifyPage } = await import("@/app/(public)/verify/[id]/page");
 const { SubmissionPanel } = await import("@/components/site/submission-panel");
+const { SubmissionsList } = await import("@/components/profile/submissions-list");
 const { ReviewCard } = await import("@/components/review-card");
 const { emptyDraft } = await import("@/components/review-state");
 
@@ -166,6 +168,15 @@ describe("PASS re-checks the post", () => {
     expect(await conn.select().from(decisions)).toEqual([]);
   });
 
+  it("a repost cannot pass: the card is told why, nothing is signed, and a FAIL still goes through", async () => {
+    x.addRepost(POST, X_USER);
+    await expect(pass()).rejects.toMatchObject({ code: "CONFLICT", details: { reason: "post_repost" } });
+    expect(ledger.signed).toEqual([]);
+    expect(await conn.select().from(decisionIntents)).toEqual([]);
+    expect(await sub()).toMatchObject({ status: "pending", postMissingAt: null, postRemovedAt: null });
+    await expect(fail()).resolves.toMatchObject({ outcome: "FAIL" });
+  });
+
   it("X down: nothing changes and the PASS is refused with a retry message", async () => {
     await conn.update(submissions).set({ postMissingAt: new Date(Date.now() - 60_000) }).where(eq(submissions.id, "sub_1"));
     const before = await sub();
@@ -221,9 +232,9 @@ describe("review queue", () => {
   it("flags a missing post and leaves a removed one out", async () => {
     const since = new Date(Date.now() - 60_000);
     await conn.update(submissions).set({ postMissingAt: since }).where(eq(submissions.id, "sub_1"));
-    expect((await reviewQueue(conn, new Set())).map((q) => [q.submissionId, q.postMissingSince])).toEqual([["sub_1", since]]);
+    expect((await reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn, new Set())).map((q) => [q.submissionId, q.postMissingSince])).toEqual([["sub_1", since]]);
     await conn.update(submissions).set({ postRemovedAt: new Date() }).where(eq(submissions.id, "sub_1"));
-    expect(await reviewQueue(conn, new Set())).toEqual([]);
+    expect(await reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn, new Set())).toEqual([]);
   });
 });
 
@@ -257,7 +268,8 @@ describe("a protected or suspended author", () => {
     expect(await sub()).toMatchObject({ status: "decided", postHiddenAt: null });
   });
 
-  it("the contributor is told why review and payout wait, and the link stays", async () => {
+  it("the contributor is told on the campaign page and in My submissions what the post is kept from, and the link stays", async () => {
+    const list = async () => renderToStaticMarkup(createElement(SubmissionsList, { rows: await mySubmissions(CONTRIBUTOR.pubkey, conn) }));
     const render = async () => {
       const c = await publicCampaign("camp-1", conn);
       const mine = await mySubmission("cmp_1", CONTRIBUTOR.pubkey, conn);
@@ -267,16 +279,26 @@ describe("a protected or suspended author", () => {
       );
     };
     expect(await render()).not.toContain(HIDDEN_MESSAGE);
+    expect(await list()).not.toContain(HIDDEN_MESSAGE);
     await conn.update(submissions).set({ postHiddenAt: new Date() }).where(eq(submissions.id, "sub_1"));
     const html = await render();
-    expect(html).toContain(`${HIDDEN_MESSAGE}. Its review and payout wait until X shows it again.`);
+    expect(html).toContain(`${HIDDEN_MESSAGE}. It cannot pass a review until X shows it again.`);
+    expect(await list()).toContain(`${HIDDEN_MESSAGE}. It cannot pass a review until X shows it again.`);
     expect(html).toContain(`status/${POST}`);
+    // Passed since, and protected again: this campaign pays every pass, once X shows the post.
+    await conn.update(submissions).set({ postHiddenAt: null }).where(eq(submissions.id, "sub_1"));
+    await pass();
+    await conn.update(submissions).set({ postHiddenAt: new Date() }).where(eq(submissions.id, "sub_1"));
+    for (const page of [await render(), await list()]) expect(page).toContain(`${HIDDEN_MESSAGE}. It cannot be paid until X shows it again.`);
+    // A payout that exists is released without asking X.
+    await conn.insert(payouts).values({ id: "pay_1", submissionId: "sub_1", milestoneIndex: 1, amount: "5", status: "approved" });
+    for (const page of [await render(), await list()]) expect(page).not.toContain(HIDDEN_MESSAGE);
   });
 
   it("the queue keeps the item and flags it hidden, and the card says why", async () => {
     const since = new Date(Date.now() - 60_000);
     await conn.update(submissions).set({ postHiddenAt: since }).where(eq(submissions.id, "sub_1"));
-    const [q] = await reviewQueue(conn, new Set());
+    const [q] = await reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn, new Set());
     expect(q).toMatchObject({ submissionId: "sub_1", postHiddenSince: since, postMissingSince: null });
     if (!q) throw new Error("queue is empty");
     const html = renderToStaticMarkup(
@@ -284,7 +306,8 @@ describe("a protected or suspended author", () => {
         item: {
           ...q,
           submittedAt: q.submittedAt.toISOString(),
-          campaign: { ...q.campaign, deadlineAt: q.campaign.deadlineAt.toISOString() },
+          postedAt: q.postedAt?.toISOString() ?? null,
+          campaign: { ...q.campaign, deadlineAt: q.campaign.deadlineAt.toISOString(), createdAt: q.campaign.createdAt.toISOString() },
           priorDecision: null,
           postMissingSince: null,
           postHiddenSince: since.toISOString(),
@@ -365,7 +388,7 @@ describe("after a removed post", () => {
       async () => SOURCE,
       reader,
     );
-    const counts = new Map((await reviewQueue(conn, new Set())).map((q) => [q.submissionId, q.sharedFundingCount]));
+    const counts = new Map((await reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn, new Set())).map((q) => [q.submissionId, q.sharedFundingCount]));
     // Each is linked to the other wallet only: the withdrawn row counts for neither.
     expect(counts.get(fresh.id)).toBe(1);
     expect(counts.get("sub_o")).toBe(1);

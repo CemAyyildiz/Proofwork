@@ -93,12 +93,12 @@ describe("guardEscrowXdr on Trustless Work's own testnet transactions", () => {
   });
 
   it.each(cases)("%s passes for the request it was built for", (name, call) => {
-    expect(guardEscrowXdr(envelopes[name], Networks.TESTNET, call, CODE, builtAt(envelopes[name])).source).toBe(call.source);
+    expect(guardEscrowXdr(envelopes[name], Networks.TESTNET, call, CODE, { now: builtAt(envelopes[name]) }).source).toBe(call.source);
   });
 
   it.each(cases)("%s expires: it is refused when its expiry is more than 15 minutes away", (name, call) => {
     const early = new Date(builtAt(envelopes[name]).getTime() - 15 * 60 * 1000);
-    expect(() => guardEscrowXdr(envelopes[name], Networks.TESTNET, call, CODE, early)).toThrow(expect.objectContaining({ code: "ESCROW", message: REFUSED_MESSAGE }));
+    expect(() => guardEscrowXdr(envelopes[name], Networks.TESTNET, call, CODE, { now: early })).toThrow(expect.objectContaining({ code: "ESCROW", message: REFUSED_MESSAGE }));
   });
 
   it.each(cases)("%s is refused for another request", (name, _call, other) => {

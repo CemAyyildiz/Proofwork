@@ -2,11 +2,12 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
-import { campaigns, escrowOps, roleGrants, submissions, xAccounts, type EscrowOp, type Submission } from "@/db/schema";
-import { STALE_SUBMITTED_MS } from "@/services/escrow-ops";
+import { accounts, campaigns, escrowOps, roleGrants, submissions, xAccounts, type EscrowOp, type Submission } from "@/db/schema";
+import { CLOSING, STALE_SUBMITTED_MS } from "@/services/escrow-ops";
 import { AppError } from "@/lib/errors";
 import { log } from "@/lib/logger";
-import { createSubmission, type FundingSourceReader, type PostAuthorReader, type TrustlineReader } from "@/services/submission";
+import { createSubmission, type FundingSourceReader, type PostAuthorReader, type ReceiverReader } from "@/services/submission";
+import { bindXAccount, unbindXAccount } from "@/services/x-account";
 import { XApi } from "@/x/api";
 import { FakeX } from "@/x/fake";
 import { asOwner, makeTestDb } from "./db";
@@ -74,7 +75,7 @@ afterEach(async () => {
 });
 
 const reader =
-  (answer: boolean): TrustlineReader =>
+  (answer: boolean): ReceiverReader =>
   async () =>
     answer;
 
@@ -113,10 +114,10 @@ describe("createSubmission at the deadline", () => {
 });
 
 describe("createSubmission trustline gate", () => {
-  it("refuses a wallet without a USDC trustline with CONFLICT and writes nothing", async () => {
+  it("refuses a wallet that cannot take the largest prize with CONFLICT and writes nothing", async () => {
     await expect(createSubmission(INPUT, CONTRIBUTOR, conn, reader(false), fundedBy(FRIENDBOT), author)).rejects.toMatchObject({
       code: "CONFLICT",
-      message: "wallet needs a USDC trustline",
+      message: "your wallet cannot take a prize of up to 5 USDC now: it has no USDC trustline, or the trustline has no room for it",
     });
     expect(await conn.select().from(submissions)).toHaveLength(0);
   });
@@ -127,19 +128,19 @@ describe("createSubmission trustline gate", () => {
       INPUT,
       CONTRIBUTOR,
       conn,
-      async (pk) => {
-        asked.push(pk);
+      async (pk, amount) => {
+        asked.push(`${pk} ${amount}`);
         return true;
       },
       fundedBy(FRIENDBOT),
       author,
     );
     expect(s.contributorPubkey).toBe(CONTRIBUTOR.pubkey);
-    expect(asked).toEqual([CONTRIBUTOR.pubkey]);
+    expect(asked).toEqual([`${CONTRIBUTOR.pubkey} 5.0000000`]);
   });
 
   it("fails closed when Horizon cannot be read", async () => {
-    const down: TrustlineReader = async () => {
+    const down: ReceiverReader = async () => {
       throw new Error("Horizon answered 503");
     };
     await expect(createSubmission(INPUT, CONTRIBUTOR, conn, down, fundedBy(FRIENDBOT), author)).rejects.toMatchObject({ code: "LEDGER" });
@@ -296,6 +297,66 @@ describe("createSubmission refusals", () => {
   });
 });
 
+describe("createSubmission on a blocked funder's campaign", () => {
+  const block = () => conn.insert(accounts).values({ pubkey: "G_FUNDER", blockedAt: new Date(), blockedReason: "phishing brief" });
+
+  it("refuses before asking X and stores nothing: no new prize could be given there", async () => {
+    await block();
+    await expect(createSubmission(INPUT, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), author)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "campaign is not accepting submissions",
+    });
+    expect(x.lookedUp).toEqual([]);
+    expect(await conn.select().from(submissions)).toHaveLength(0);
+  });
+
+  it("refuses when the block lands while X is asked", async () => {
+    const slow: PostAuthorReader = async (postId) => {
+      await block();
+      return x.postAuthor(postId);
+    };
+    await expect(createSubmission(INPUT, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), slow)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "campaign is not accepting submissions",
+    });
+    expect(await conn.select().from(submissions)).toHaveLength(0);
+  });
+});
+
+describe("createSubmission with an X account that a blocked wallet held", () => {
+  const OLD = Keypair.random().publicKey();
+  const block = () => conn.insert(accounts).values({ pubkey: OLD, blockedAt: new Date(), blockedReason: "stolen posts", blockedBy: "G_OPS" });
+  const submit = (postAuthor = author) => createSubmission(INPUT, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), postAuthor);
+  const REFUSAL = { code: "FORBIDDEN", message: "This X account cannot enter campaigns here. If you think this is a mistake, write to @proofworkapp on X." };
+
+  /** It moved to CONTRIBUTOR before anybody was blocked, as an X account may. */
+  beforeEach(async () => {
+    await conn.delete(xAccounts);
+    await bindXAccount(OLD, X_OWN, conn);
+    await unbindXAccount({ pubkey: OLD }, conn);
+    await bindXAccount(CONTRIBUTOR.pubkey, X_OWN, conn);
+  });
+
+  it("refuses it before asking X, whenever it changed wallets, until the block is lifted", async () => {
+    await block();
+    await expect(submit()).rejects.toMatchObject(REFUSAL);
+    expect(x.lookedUp).toEqual([]);
+    expect(await conn.select().from(submissions)).toHaveLength(0);
+
+    await conn.update(accounts).set({ blockedAt: null }).where(eq(accounts.pubkey, OLD));
+    await expect(submit()).resolves.toMatchObject({ status: "pending", xUserId: X_OWN });
+  });
+
+  it("refuses when the block lands while X is asked", async () => {
+    const slow: PostAuthorReader = async (postId) => {
+      await block();
+      return x.postAuthor(postId);
+    };
+    await expect(submit(slow)).rejects.toMatchObject(REFUSAL);
+    expect(await conn.select().from(submissions)).toHaveLength(0);
+  });
+});
+
 describe("createSubmission during a close", () => {
   async function closeOp(status: EscrowOp["status"], ageMs = 0, expiresInMs = 60_000): Promise<void> {
     await conn.insert(escrowOps).values({
@@ -313,15 +374,37 @@ describe("createSubmission during a close", () => {
     await closeOp(status);
     await expect(createSubmission(INPUT, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), author)).rejects.toMatchObject({
       code: "CONFLICT",
-      message: "campaign is closing",
+      message: CLOSING,
     });
     expect(await conn.select().from(submissions)).toHaveLength(0);
     expect(x.lookedUp).toEqual([]);
   });
 
-  it.each(["intent", "submitted"] as const)("accepts once a %s close is stale and expired", async (status) => {
-    await closeOp(status, STALE_SUBMITTED_MS + 1_000, -120_000);
+  it("refuses when the close goes out while it waits its turn, and writes nothing", async () => {
+    const transaction = conn.transaction.bind(conn);
+    let sent = false;
+    // The insert is the one transaction: the close is claimed just before it starts, after every check made outside.
+    vi.spyOn(conn, "transaction").mockImplementationOnce((async (fn: Parameters<Db["transaction"]>[0]) => {
+      await closeOp("submitted");
+      sent = true;
+      return transaction(fn);
+    }) as Db["transaction"]);
+    await expect(createSubmission(INPUT, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), author)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: CLOSING,
+    });
+    expect(sent).toBe(true);
+    expect(await conn.select().from(submissions)).toHaveLength(0);
+  });
+
+  it("accepts once a close that was only prepared is stale and expired", async () => {
+    await closeOp("intent", STALE_SUBMITTED_MS + 1_000, -120_000);
     await expect(createSubmission(INPUT, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), author)).resolves.toMatchObject({ status: "pending" });
+  });
+
+  it.each(["submitted", "confirmed"] as const)("refuses however old a %s close is: it went out, and only the next press of Close finds out what became of it", async (status) => {
+    await closeOp(status, 86_400_000, -86_400_000);
+    await expect(createSubmission(INPUT, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), author)).rejects.toMatchObject({ code: "CONFLICT", message: CLOSING });
   });
 
   it("accepts again after the close failed for good and the campaign is still open", async () => {
@@ -359,7 +442,7 @@ describe("createSubmission X author gate", () => {
   });
 
   it("someone else's post: refuses a post another X account wrote and stores nothing", async () => {
-    await expect(submit(INPUT, OTHER)).rejects.toMatchObject({ code: "FORBIDDEN", message: "this post was written by another X account" });
+    await expect(submit(INPUT, OTHER)).rejects.toMatchObject({ code: "FORBIDDEN", message: "this post was not written by the X account connected to your wallet. See or change that account in Settings, under Connections." });
     expect(await conn.select().from(submissions)).toHaveLength(0);
   });
 
@@ -367,6 +450,20 @@ describe("createSubmission X author gate", () => {
     x.addPost("777", X_OWN);
     await expect(submit({ ...INPUT, workUrl: "https://x.com/other_handle/status/777" }, OTHER)).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(await conn.select().from(submissions)).toHaveLength(0);
+  });
+
+  it("a repost: refuses it although X names the contributor as its author, and stores nothing", async () => {
+    x.addRepost("555", X_OWN);
+    await expect(submit({ ...INPUT, workUrl: "https://x.com/well_known/status/555" }, CONTRIBUTOR)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "This is a repost. Submit a post you wrote.",
+    });
+    expect(await conn.select().from(submissions)).toHaveLength(0);
+  });
+
+  it("another account's repost is refused as another account's, not called the contributor's repost", async () => {
+    x.addRepost("555", X_OTHER);
+    await expect(submit({ ...INPUT, workUrl: "https://x.com/well_known/status/555" }, CONTRIBUTOR)).rejects.toMatchObject({ code: "FORBIDDEN" });
   });
 
   it("no X account: refuses without asking X or Horizon, and stores nothing", async () => {
@@ -387,6 +484,16 @@ describe("createSubmission X author gate", () => {
     ).rejects.toMatchObject({ code: "CONFLICT", message: "connect your X account first" });
     expect(x.lookedUp).toEqual([]);
     expect(horizon).toBe(false);
+    expect(await conn.select().from(submissions)).toHaveLength(0);
+  });
+
+  it("refuses when the wallet connected another X account while X was asked, and stores nothing", async () => {
+    const swapped: PostAuthorReader = async (postId) => {
+      const answer = await author(postId);
+      await conn.update(xAccounts).set({ xUserId: "333" }).where(eq(xAccounts.pubkey, CONTRIBUTOR.pubkey));
+      return answer;
+    };
+    await expect(submit(INPUT, CONTRIBUTOR, swapped)).rejects.toMatchObject({ code: "CONFLICT", message: "your X account changed while submitting, try again" });
     expect(await conn.select().from(submissions)).toHaveLength(0);
   });
 
@@ -517,7 +624,7 @@ describe("createSubmission X author gate", () => {
       const s = await submit(INPUT, wallet, lookup);
 
       // The fixed API host and the post ID; the submitted link itself is never fetched.
-      expect(seen).toEqual([`https://api.x.com/2/tweets/${POST}?expansions=author_id`]);
+      expect(seen).toEqual([`https://api.x.com/2/tweets/${POST}?expansions=author_id,referenced_posts`]);
       expect(logs()).toBe("");
       // The row names the X account it was checked against: the wallet's binding, which the author matched. Nothing else of the reply.
       expect(s.xUserId).toBe(X_LONG);
@@ -529,7 +636,7 @@ describe("createSubmission X author gate", () => {
     it("refuses another account's post without logging or storing anything of the reply", async () => {
       const { lookup } = xAnswering(postBy("333"));
       const logs = captureLogs();
-      await expect(submit(INPUT, CONTRIBUTOR, lookup)).rejects.toMatchObject({ code: "FORBIDDEN", message: "this post was written by another X account" });
+      await expect(submit(INPUT, CONTRIBUTOR, lookup)).rejects.toMatchObject({ code: "FORBIDDEN", message: "this post was not written by the X account connected to your wallet. See or change that account in Settings, under Connections." });
       expect(logs()).toBe("");
       expect(await conn.select().from(submissions)).toHaveLength(0);
     });
@@ -604,6 +711,58 @@ describe("createSubmission one post, one submission", () => {
       code: "CONFLICT",
       message: "this post has already been submitted",
     });
+    expect(await conn.select().from(submissions)).toHaveLength(1);
+  });
+
+  it.each([
+    ["the first version, then the edited one", "999", "1099"],
+    ["the edited version, then the first one", "1099", "999"],
+  ])("holds for every version of an edited post: %s", async (_label, first, second) => {
+    await addCampaign(2);
+    x.editPost("999", "1099");
+    await submit(`https://x.com/alice/status/${first}`, CONTRIBUTOR, 1);
+    await expect(submit(`https://x.com/alice/status/${second}`, CONTRIBUTOR, 2)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "this post has already been submitted",
+    });
+    expect(await conn.select().from(submissions)).toHaveLength(1);
+  });
+
+  it("a post edited after it was submitted is still the same post", async () => {
+    await addCampaign(2);
+    await submit("https://x.com/alice/status/999", CONTRIBUTOR, 1);
+    x.editPost("999", "1099");
+    x.editPost("999", "1199");
+    await expect(submit("https://x.com/alice/status/1099", CONTRIBUTOR, 2)).rejects.toMatchObject({ code: "CONFLICT", message: "this post has already been submitted" });
+  });
+
+  it("knows a newest version a re-check stored, without asking X", async () => {
+    await addCampaign(2);
+    await submit("https://x.com/alice/status/999", CONTRIBUTOR, 1);
+    await conn.update(submissions).set({ postLatestId: "1099" });
+    x.lookedUp.length = 0;
+    await expect(submit("https://x.com/alice/status/1099", CONTRIBUTOR, 2)).rejects.toMatchObject({ code: "CONFLICT", message: "this post has already been submitted" });
+    expect(x.lookedUp).toEqual([]);
+  });
+
+  it("concurrent: two versions of one post sent to two campaigns at once leave one row", async () => {
+    await addCampaign(2);
+    x.editPost("999", "1099");
+    let waiting = 0;
+    let open: () => void = () => undefined;
+    const both = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const lookup: PostAuthorReader = async (id) => {
+      if (++waiting === 2) open();
+      await both;
+      return x.postAuthor(id);
+    };
+    const results = await Promise.allSettled([
+      createSubmission({ campaignSlug: "camp-1", workUrl: "https://x.com/alice/status/999" }, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), lookup),
+      createSubmission({ campaignSlug: "camp-2", workUrl: "https://x.com/alice/status/1099" }, CONTRIBUTOR, conn, reader(true), fundedBy(FRIENDBOT), lookup),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
     expect(await conn.select().from(submissions)).toHaveLength(1);
   });
 

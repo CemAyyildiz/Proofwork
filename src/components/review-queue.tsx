@@ -6,18 +6,22 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 import { HashChip } from "@/components/ui/hash-chip";
+import { useSaid } from "@/components/use-form-error";
 import { ax } from "@/components/workspace/kit";
 import { publicEnv } from "@/config/public-env";
 import { reasonLabel, type SignalId } from "@/domain/rubric";
+import { fetchOrSay } from "@/lib/send-json";
 import { ReviewCard } from "./review-card";
 import {
   commitResult,
   commitState,
   draftFor,
   nextAfter,
+  openItems,
   postBadgeAfter,
   queueCounts,
   ReviewClock,
+  roundKey,
   stepFrom,
   withPostBadge,
   withSignal,
@@ -32,34 +36,36 @@ const RECEIPT_MS = 1500;
 
 /**
  * The blind review queue, one submission at a time, in the server's order.
- * Drafts are kept per submission, so Skip and Previous lose nothing. A
+ * Drafts are kept per round (`roundKey`), so Skip and Previous lose nothing. A
  * recorded item, or one someone else decided first (409), leaves the queue in
  * place; the server list is refreshed only once nothing is left, so the card
  * being scored is never swapped out under the reviewer.
  */
-export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }) {
+export function ReviewQueue({ items, now, more = false }: { items: ReviewItem[]; now: number; /** The server holds more than it sent. */ more?: boolean }) {
   const router = useRouter();
   const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(new Map());
+  // Every key below, `id` included, is a round key: the re-review of a submission is another round.
   const [currentId, setCurrentId] = useState<string | null>(null);
   const [recorded, setRecorded] = useState<ReadonlySet<string>>(new Set());
   const [gone, setGone] = useState<ReadonlySet<string>>(new Set());
   const [showing, setShowing] = useState<{ receipt: Receipt; next: string | null } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [error, setError] = useState<{ id: string; message: string } | null>(null);
+  const [error, setError] = useSaid<{ id: string; message: string }>();
   // The post badge each item's latest failed decision left: missing, hidden, or none when it failed for another reason.
   const [badges, setBadges] = useState<ReadonlyMap<string, PostBadge>>(new Map());
-  // Items whose last attempt got no response: it may have been recorded.
-  const [uncertain, setUncertain] = useState<ReadonlySet<string>>(new Set());
   const clocks = useRef(new Map<string, ReviewClock>());
   const focusTarget = useRef<HTMLDivElement>(null);
   const shownId = useRef<string | null>(null);
 
-  const open = items.filter((i) => !recorded.has(i.submissionId) && !gone.has(i.submissionId));
-  const ids = open.map((i) => i.submissionId);
-  const current = open.find((i) => i.submissionId === currentId) ?? open[0] ?? null;
-  const activeId = showing ? null : (current?.submissionId ?? null);
+  const open = openItems(items, recorded, gone);
+  const ids = open.map(roundKey);
+  const current = open.find((i) => roundKey(i) === currentId) ?? open[0] ?? null;
+  const currentKey = current === null ? null : roundKey(current);
+  const activeId = showing ? null : currentKey;
   const counts = queueCounts(items, recorded, gone, activeId);
+  // The card on screen stays when the page is refreshed, as after signing in again: posts that came in since may sort before it.
+  if (activeId !== null && activeId !== currentId) setCurrentId(activeId);
 
   // Time is booked to an item only while it is on screen.
   useEffect(() => {
@@ -80,16 +86,24 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
     focusTarget.current?.focus();
   }, [activeId]);
 
-  // Only once the queue is empty does the page ask the server for anything that arrived meanwhile.
-  const cleared = !showing && open.length === 0 && recorded.size + gone.size > 0;
+  // Only once the queue is empty does the page ask the server for anything that arrived meanwhile:
+  // at once, and again each time the reviewer comes back to the tab.
+  const empty = !showing && open.length === 0;
+  const cleared = empty && recorded.size + gone.size > 0;
   useEffect(() => {
     if (cleared) router.refresh();
   }, [cleared, router]);
+  useEffect(() => {
+    if (!empty) return;
+    const onFocus = () => router.refresh();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [empty, router]);
 
   function setDraft(id: string, next: Draft) {
     setDrafts((d) => new Map(d).set(id, next));
     // An edit answers an old error on this item.
-    setError((e) => (e?.id === id ? null : e));
+    if (error?.id === id) setError(null);
   }
 
   function onSignal(id: string, signal: SignalId, value: boolean) {
@@ -99,18 +113,18 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
   }
 
   function go(delta: number) {
-    if (!current || busyId) return;
+    if (current === null || busyId) return;
     setNotice(null);
     setError(null);
-    setCurrentId(stepFrom(ids, current.submissionId, delta));
+    setCurrentId(stepFrom(ids, roundKey(current), delta));
   }
 
   async function record(item: ReviewItem) {
-    const id = item.submissionId;
+    const id = roundKey(item);
     const draft = draftFor(drafts, id);
     const state = commitState(draft);
     // The button is disabled and the shortcut checks too; this is the last guard before anything is sent.
-    if (busyId !== null || state.blocker !== null || state.reasonCode === "") return;
+    if (busyId !== null || state.blocker !== null || state.answers === null || state.reasonCode === "") return;
     setBusyId(id);
     setError(null);
     setNotice(null);
@@ -118,12 +132,13 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
     const at = Date.now();
     let res: { status: number; body: unknown };
     try {
-      const r = await fetch("/api/review", {
+      const r = await fetchOrSay("/api/review", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          submissionId: id,
-          signals: draft.signals,
+          submissionId: item.submissionId,
+          round: item.status,
+          signals: state.answers,
           reasonCode: state.reasonCode,
           note: draft.note,
           secondsTotal: clock?.totalSeconds(at) ?? 0,
@@ -136,19 +151,12 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
     } catch {
       res = { status: 0, body: {} };
     }
-    const result = commitResult(res, item, state.reasonCode, uncertain.has(id));
-    setUncertain((u) => {
-      const next = new Set(u);
-      // No answer, or a server that gave up midway: the decision may have been recorded.
-      if (res.status === 0 || res.status >= 500) next.add(id);
-      else next.delete(id);
-      return next;
-    });
+    const result = commitResult(res, item, state.reasonCode);
     if (result.kind === "recorded") {
       setShowing({ receipt: result.receipt, next: nextAfter(ids, id) });
       setRecorded((r) => new Set(r).add(id));
     } else if (result.kind === "left") {
-      const leaving = new Set(result.scope === "campaign" ? open.filter((i) => i.campaign.id === item.campaign.id).map((i) => i.submissionId) : [id]);
+      const leaving = new Set(result.scope === "campaign" ? open.filter((i) => i.campaign.id === item.campaign.id).map(roundKey) : [id]);
       setGone((g) => new Set([...g, ...leaving]));
       setCurrentId(nextAfter(ids, id, leaving));
       setNotice(result.notice);
@@ -177,18 +185,21 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
           }}
           advanceMs={RECEIPT_MS}
         />
-      ) : current ? (
+      ) : current && currentKey !== null ? (
         <div className="space-y-5">
           <div className="flex flex-wrap items-end justify-between gap-4">
             <div className="flex items-end gap-4">
               <p aria-hidden="true" className="font-display text-[clamp(3rem,5vw,4rem)] leading-[0.8] tabular-nums" style={{ fontVariationSettings: ax(62, 900) }}>
                 {counts.position}
-                <span className="text-white/25">/{counts.total}</span>
+                <span className="text-white/35">/{counts.total}</span>
               </p>
-              <p className="pb-0.5 font-mono text-[11.5px] uppercase tracking-[0.14em] text-white/60" aria-live="polite">
-                <span className="text-text">{`${counts.position} of ${counts.total}`}</span>
-                {` · ${counts.waiting} waiting · Blind review · order randomised`}
-              </p>
+              <div className="pb-0.5">
+                <p className="font-mono text-[11.5px] uppercase tracking-[0.14em] text-white/60" aria-live="polite">
+                  <span className="text-text">{`${counts.position} of ${counts.total}`}</span>
+                  {` · ${counts.waiting} waiting · Blind review · ended campaigns first`}
+                </p>
+                {more ? <p className="mt-1 text-[13px] text-white/60">More are waiting: they follow when these are done.</p> : null}
+              </div>
             </div>
             {ids.length > 1 ? (
               <div className="flex gap-2">
@@ -203,14 +214,14 @@ export function ReviewQueue({ items, now }: { items: ReviewItem[]; now: number }
           </div>
           <div ref={focusTarget} tabIndex={-1} aria-label={`Submission ${current.shortId}`} className="outline-none">
             <ReviewCard
-              key={current.submissionId}
-              item={withPostBadge(current, badges.get(current.submissionId))}
-              draft={draftFor(drafts, current.submissionId)}
+              key={currentKey}
+              item={withPostBadge(current, badges.get(currentKey))}
+              draft={draftFor(drafts, currentKey)}
               now={now}
-              busy={busyId === current.submissionId}
-              error={error?.id === current.submissionId ? error.message : null}
-              onSignal={(signal, value) => onSignal(current.submissionId, signal, value)}
-              onDraft={(next) => setDraft(current.submissionId, next)}
+              busy={busyId === currentKey}
+              error={error?.id === currentKey ? error.message : null}
+              onSignal={(signal, value) => onSignal(currentKey, signal, value)}
+              onDraft={(next) => setDraft(currentKey, next)}
               onRecord={() => void record(current)}
             />
           </div>
@@ -228,7 +239,7 @@ export function EmptyQueue() {
       <p className="font-display text-[clamp(2.8rem,6vw,4.75rem)] leading-[0.88]" style={{ fontVariationSettings: ax(84, 850) }}>
         Nothing to review.
       </p>
-      <p className="mt-4 text-[15px] text-white/60">New submissions appear here in random order.</p>
+      <p className="mt-4 text-[15px] text-white/60">New submissions appear here. Campaigns that have ended come first, then re-reviews; the rest is shuffled.</p>
     </div>
   );
 }
@@ -236,7 +247,8 @@ export function EmptyQueue() {
 /**
  * The recorded decision, stamped. With a next item it moves on after
  * `advanceMs`, paused while the pointer is over it or focus is on one of its
- * links; after the last item it stays until "Done". "On-chain" is said only
+ * links; after the last item, or when an earlier attempt was recorded in place
+ * of the answers just given, it stays until the button. "On-chain" is said only
  * with a transaction hash to show.
  */
 export function ReceiptCard({ receipt, hasNext, onNext, advanceMs }: { receipt: Receipt; hasNext: boolean; onNext: () => void; advanceMs: number }) {
@@ -258,11 +270,13 @@ export function ReceiptCard({ receipt, hasNext, onNext, advanceMs }: { receipt: 
     return () => cancelAnimationFrame(raf);
   }, []);
 
+  // Another decision than the one just given is read before moving on.
+  const moves = hasNext && !receipt.resumed && !hovered && !focusInside;
   useEffect(() => {
-    if (!hasNext || hovered || focusInside) return;
+    if (!moves) return;
     const t = setTimeout(() => advance(), advanceMs);
     return () => clearTimeout(t);
-  }, [hasNext, hovered, focusInside, advanceMs]);
+  }, [moves, advanceMs]);
 
   return (
     <div
@@ -294,6 +308,11 @@ export function ReceiptCard({ receipt, hasNext, onNext, advanceMs }: { receipt: 
             <p className="mt-1 font-mono text-[12.5px] text-black/60">{reasonLabel(receipt.reasonCode)}</p>
           </div>
         </div>
+        {receipt.resumed ? (
+          <p className="mt-6 max-w-[60ch] text-[15px] leading-relaxed text-black/80">
+            An earlier attempt had already been sent to Stellar, so that decision was recorded. The answers you just gave were not.
+          </p>
+        ) : null}
         <div className="mt-8 flex flex-wrap items-center gap-x-4 gap-y-3 border-t border-black/15 pt-6">
           {receipt.txHash ? (
             <span className="inline-flex rounded-full bg-black [&>span]:border-0 [&>span]:bg-transparent [&>span]:text-white">
@@ -316,7 +335,7 @@ export function ReceiptCard({ receipt, hasNext, onNext, advanceMs }: { receipt: 
             className="ml-auto inline-flex h-11 items-center gap-2 rounded-full bg-black px-6 text-sm font-semibold text-white transition-transform active:scale-95"
           >
             {hasNext ? "Next submission" : "Done"}
-            {hasNext && !hovered && !focusInside ? (
+            {moves ? (
               <span aria-hidden="true" className="block h-1 w-8 overflow-hidden rounded-full bg-white/20">
                 <span className="block h-full origin-left animate-grow bg-accent" style={{ animationDuration: `${advanceMs}ms`, animationTimingFunction: "linear" }} />
               </span>

@@ -1,5 +1,5 @@
 import { createHash, createHmac } from "node:crypto";
-import { Keypair } from "@stellar/stellar-sdk";
+import { Account, FeeBumpTransaction, Keypair, Networks, Operation, Transaction, TransactionBuilder } from "@stellar/stellar-sdk";
 import { sql } from "drizzle-orm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
@@ -50,9 +50,11 @@ beforeAll(() => {
   vi.stubEnv("APP_HOSTS", "https://proofwork.test,https://other.proofwork.test");
 });
 
+const { challengeTransaction } = await import("@/domain/wallet-auth");
 const { consumeChallenge, issueChallenge, recordSignIn } = await import("@/services/auth");
 const { sessionRevoked } = await import("@/services/sessions");
 const { decodeSession, encodeSession } = await import("@/lib/session");
+const { limiters } = await import("@/lib/ratelimit");
 const challengeRoute = await import("@/app/api/auth/challenge/route");
 const verifyRoute = await import("@/app/api/auth/verify/route");
 const logoutRoute = await import("@/app/api/auth/logout/route");
@@ -60,6 +62,9 @@ const appealRoute = await import("@/app/api/submissions/[id]/appeal/route");
 
 const HOST = "proofwork.test";
 const COOKIE = "pw_session";
+/** What the wallet button shows when the proof does not hold, whatever is wrong with it. */
+const UNPROVEN =
+  "Proofwork could not verify this signature. Check that the account you picked is the one open in your wallet and try again, or connect another wallet.";
 
 /** A wallet's SEP-53 signature over the exact text the server returned. */
 function sign(kp: Keypair, message: string): string {
@@ -101,26 +106,42 @@ describe("login challenge", () => {
     await expect(consumeChallenge(input, HOST, conn)).rejects.toMatchObject({ code: "UNAUTHENTICATED" });
   });
 
+  it("one proof sent twice at the same moment signs in once", async () => {
+    const kp = Keypair.random();
+    const { nonce, message } = await issueChallenge(kp.publicKey(), HOST, conn);
+    const input = { pubkey: kp.publicKey(), nonce, signature: sign(kp, message) };
+    const both = await Promise.allSettled([consumeChallenge(input, HOST, conn), consumeChallenge(input, HOST, conn)]);
+    expect(both.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(both.find((r) => r.status === "rejected")).toMatchObject({ reason: { code: "UNAUTHENTICATED", message: expect.stringContaining("already used") } });
+  });
+
   it("refuses a challenge past its expiry", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const kp = Keypair.random();
     const { nonce, message } = await issueChallenge(kp.publicKey(), HOST, conn);
     vi.setSystemTime(Date.now() + 5 * 60 * 1000 + 1);
-    await expect(consumeChallenge({ pubkey: kp.publicKey(), nonce, signature: sign(kp, message) }, HOST, conn)).rejects.toThrow(/expired/);
+    await expect(consumeChallenge({ pubkey: kp.publicKey(), nonce, signature: sign(kp, message) }, HOST, conn)).rejects.toThrow("This sign-in request ran out: a wallet has 5 minutes to approve it. Press Connect wallet again.");
   });
 
   it("refuses another wallet's signature over the nonce", async () => {
     const [a, b] = [Keypair.random(), Keypair.random()];
     const { nonce, message } = await issueChallenge(a.publicKey(), HOST, conn);
-    await expect(consumeChallenge({ pubkey: a.publicKey(), nonce, signature: sign(b, message) }, HOST, conn)).rejects.toThrow(/does not verify/);
+    await expect(consumeChallenge({ pubkey: a.publicKey(), nonce, signature: sign(b, message) }, HOST, conn)).rejects.toThrow(UNPROVEN);
     // Nor can B claim A's nonce with its own key.
-    await expect(consumeChallenge({ pubkey: b.publicKey(), nonce, signature: sign(b, message) }, HOST, conn)).rejects.toThrow(/unknown or used/);
+    await expect(consumeChallenge({ pubkey: b.publicKey(), nonce, signature: sign(b, message) }, HOST, conn)).rejects.toThrow("This sign-in request was already used. Press Connect wallet again.");
+  });
+
+  it("refuses a wallet that signs the bare text, without SEP-53's prefix, and says to use another one", async () => {
+    const kp = Keypair.random();
+    const { nonce, message } = await issueChallenge(kp.publicKey(), HOST, conn);
+    const signature = kp.sign(createHash("sha256").update(message, "utf8").digest()).toString("base64");
+    await expect(consumeChallenge({ pubkey: kp.publicKey(), nonce, signature }, HOST, conn)).rejects.toThrow(UNPROVEN);
   });
 
   it("refuses a signature collected for another site", async () => {
     const kp = Keypair.random();
     const { nonce, message } = await issueChallenge(kp.publicKey(), "other.proofwork.test", conn);
-    await expect(consumeChallenge({ pubkey: kp.publicKey(), nonce, signature: sign(kp, message) }, HOST, conn)).rejects.toThrow(/does not verify/);
+    await expect(consumeChallenge({ pubkey: kp.publicKey(), nonce, signature: sign(kp, message) }, HOST, conn)).rejects.toThrow(UNPROVEN);
   });
 
   it("takes the host from the request, through the real routes", async () => {
@@ -145,6 +166,140 @@ describe("login challenge", () => {
     expect(decodeSession(world.jar.get(COOKIE))?.pk).toBe(kp.publicKey());
     // A first sign-in: no profile row yet, so the client sends the wallet to the prompt.
     expect(await ok.json()).toEqual({ pubkey: kp.publicKey(), roles: [], needsProfile: true });
+  });
+});
+
+describe("login by a challenge transaction, for wallets that sign no message", () => {
+  const read = (xdr: string, passphrase: string = Networks.TESTNET) => new Transaction(xdr, passphrase);
+  /** The envelope a wallet gives back: the transaction it was shown, with its signature. */
+  const signed = (xdr: string, kp: Keypair, passphrase?: string) => {
+    const tx = read(xdr, passphrase);
+    tx.sign(kp);
+    return tx.toXDR();
+  };
+  /** The same challenge with something changed, signed by the right key. */
+  const forged = (xdr: string, kp: Keypair, change: { name?: string; value?: string; sequence?: string; passphrase?: string; minTime?: number }) => {
+    const tx = read(xdr);
+    const op = tx.operations[0] as Operation.ManageData;
+    const t = new TransactionBuilder(new Account(kp.publicKey(), change.sequence ?? "-1"), {
+      fee: tx.fee,
+      networkPassphrase: change.passphrase ?? Networks.TESTNET,
+      timebounds: { minTime: change.minTime ?? tx.timeBounds!.minTime, maxTime: tx.timeBounds!.maxTime },
+    })
+      .addOperation(Operation.manageData({ name: change.name ?? op.name, value: change.value ?? op.value! }))
+      .build();
+    t.sign(kp);
+    return t.toXDR();
+  };
+
+  it("is a transaction the network can never take: sequence 0, one data entry that names the site and carries the nonce", async () => {
+    const kp = Keypair.random();
+    const { nonce, transaction } = await issueChallenge(kp.publicKey(), HOST, conn);
+    const tx = read(transaction);
+    expect(tx.source).toBe(kp.publicKey());
+    // Every account's sequence number is far above zero, and a transaction must carry the next one.
+    expect(tx.sequence).toBe("0");
+    expect(tx.fee).toBe("100");
+    expect(tx.signatures).toHaveLength(0);
+    expect(tx.operations).toEqual([expect.objectContaining({ type: "manageData", name: `${HOST} auth`, value: Buffer.from(nonce) })]);
+    const [row] = await conn.select().from(authNonces);
+    const expires = Math.floor(row!.expiresAt.getTime() / 1000);
+    expect(tx.timeBounds).toEqual({ minTime: String(expires - 300), maxTime: String(expires) });
+  });
+
+  it("names a host too long for a data entry by its hash, so a preview can still be signed in to", () => {
+    const at = { pubkey: Keypair.random().publicKey(), network: "Stellar testnet", nonce: "n".repeat(32), issuedAt: new Date(0), expiresAt: new Date(300_000) };
+    const nameOn = (host: string) => (challengeTransaction({ ...at, host }, Networks.TESTNET).operations[0] as Operation.ManageData).name;
+    const long = `${"a".repeat(60)}.vercel.app`;
+    expect(nameOn("a".repeat(59))).toBe(`${"a".repeat(59)} auth`);
+    expect(nameOn(long)).toMatch(/^[0-9a-f]{64}$/);
+    expect(nameOn(long)).not.toBe(nameOn(`b${long.slice(1)}`));
+  });
+
+  it("signs the right key in, once", async () => {
+    const kp = Keypair.random();
+    const { nonce, transaction } = await issueChallenge(kp.publicKey(), HOST, conn);
+    const input = { pubkey: kp.publicKey(), nonce, transaction: signed(transaction, kp) };
+    await expect(consumeChallenge(input, HOST, conn)).resolves.toEqual({ pubkey: kp.publicKey() });
+    await expect(consumeChallenge(input, HOST, conn)).rejects.toMatchObject({ code: "UNAUTHENTICATED" });
+  });
+
+  it("finds the wallet's signature beside another signer's", async () => {
+    const kp = Keypair.random();
+    const { nonce, transaction } = await issueChallenge(kp.publicKey(), HOST, conn);
+    const both = signed(signed(transaction, Keypair.random()), kp);
+    await expect(consumeChallenge({ pubkey: kp.publicKey(), nonce, transaction: both }, HOST, conn)).resolves.toEqual({ pubkey: kp.publicKey() });
+  });
+
+  it("is refused once expired", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const kp = Keypair.random();
+    const { nonce, transaction } = await issueChallenge(kp.publicKey(), HOST, conn);
+    vi.setSystemTime(Date.now() + 5 * 60 * 1000 + 1);
+    await expect(consumeChallenge({ pubkey: kp.publicKey(), nonce, transaction: signed(transaction, kp) }, HOST, conn)).rejects.toThrow("This sign-in request ran out: a wallet has 5 minutes to approve it. Press Connect wallet again.");
+  });
+
+  it("refuses everything but this key's signature over this very transaction, with one answer", async () => {
+    const kp = Keypair.random();
+    const { nonce, transaction } = await issueChallenge(kp.publicKey(), HOST, conn);
+    const elsewhere = await issueChallenge(kp.publicKey(), "other.proofwork.test", conn);
+    const bump = TransactionBuilder.buildFeeBumpTransaction(kp, "200", read(signed(transaction, kp)), Networks.TESTNET);
+    bump.sign(kp);
+    expect(bump).toBeInstanceOf(FeeBumpTransaction);
+    const attempts: Record<string, string> = {
+      "another key": signed(transaction, Keypair.random()),
+      "no signature": transaction,
+      "another network": signed(transaction, kp, Networks.PUBLIC),
+      "another host": forged(transaction, kp, { name: "evil.example auth" }),
+      "another challenge": signed(elsewhere.transaction, kp),
+      "another nonce": forged(transaction, kp, { value: "x".repeat(32) }),
+      "a live sequence number": forged(transaction, kp, { sequence: "41" }),
+      "another window": forged(transaction, kp, { minTime: 0 }),
+      "a fee bump": bump.toXDR(),
+      "garbage": "AAAA",
+      "not base64": "%%%%",
+      "empty": "",
+    };
+    for (const [what, xdr] of Object.entries(attempts)) {
+      const refusal = await consumeChallenge({ pubkey: kp.publicKey(), nonce, transaction: xdr }, HOST, conn).catch((e: unknown) => e);
+      expect(refusal, what).toMatchObject({ code: "UNAUTHENTICATED", message: UNPROVEN });
+    }
+    // None of them used the challenge up.
+    await expect(consumeChallenge({ pubkey: kp.publicKey(), nonce, transaction: signed(transaction, kp) }, HOST, conn)).resolves.toEqual({ pubkey: kp.publicKey() });
+  });
+
+  it("refuses the challenge of one host on another", async () => {
+    const kp = Keypair.random();
+    const { nonce, transaction } = await issueChallenge(kp.publicKey(), "other.proofwork.test", conn);
+    await expect(consumeChallenge({ pubkey: kp.publicKey(), nonce, transaction: signed(transaction, kp) }, HOST, conn)).rejects.toThrow(UNPROVEN);
+  });
+
+  it("goes through the real routes, which take one proof and no more than a challenge's size", async () => {
+    const kp = Keypair.random();
+    const res = await challengeRoute.POST(post(`https://${HOST}/api/auth/challenge`, { pubkey: kp.publicKey() }));
+    const { nonce, message, transaction } = (await res.json()) as { nonce: string; message: string; transaction: string };
+    const verify = (proof: object) => verifyRoute.POST(post(`https://${HOST}/api/auth/verify`, { pubkey: kp.publicKey(), nonce, ...proof }));
+    const xdr = signed(transaction, kp);
+
+    for (const refused of [{}, { signature: sign(kp, message), transaction: xdr }, { transaction: "A".repeat(4_000) }, { transaction: "" }]) {
+      expect((await verify(refused)).status).toBe(400);
+    }
+    expect((await verify({ transaction: signed(transaction, Keypair.random()) })).status).toBe(401);
+    expect(world.jar.has(COOKIE)).toBe(false);
+
+    expect((await verify({ transaction: xdr })).status).toBe(200);
+    expect(decodeSession(world.jar.get(COOKIE))?.pk).toBe(kp.publicKey());
+    expect((await verify({ transaction: xdr })).status).toBe(401);
+  });
+
+  it("leaves room for an envelope with every signature a transaction can hold", async () => {
+    const kp = Keypair.random();
+    const { nonce, transaction } = await issueChallenge(kp.publicKey(), HOST, conn);
+    const tx = read(transaction);
+    for (let i = 0; i < 19; i++) tx.sign(Keypair.random());
+    tx.sign(kp);
+    const res = await verifyRoute.POST(post(`https://${HOST}/api/auth/verify`, { pubkey: kp.publicKey(), nonce, transaction: tx.toXDR() }));
+    expect(res.status).toBe(200);
   });
 });
 
@@ -203,11 +358,16 @@ describe("session token", () => {
     expect(decodeSession(token)).toBeNull();
   });
 
-  it("is refused when the body was changed under the signature", () => {
-    const token = encodeSession(pk);
-    const [, sig] = token.split(".");
-    const other = Buffer.from(JSON.stringify({ pk: Keypair.random().publicKey(), iat: 0, exp: 9_999_999_999 })).toString("base64url");
+  it("is refused when only the wallet in it was changed, under its old signature or one of no key", () => {
+    const [body, sig] = encodeSession(pk).split(".") as [string, string];
+    // Everything else stays as this server wrote it, so nothing but the signature can refuse it.
+    const real = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as object;
+    const other = Buffer.from(JSON.stringify({ ...real, pk: Keypair.random().publicKey() })).toString("base64url");
+    expect(decodeSession(`${body}.${sig}`)?.pk).toBe(pk);
     expect(decodeSession(`${other}.${sig}`)).toBeNull();
+    expect(decodeSession(`${other}.${"A".repeat(sig.length)}`)).toBeNull();
+    expect(decodeSession(`${other}.`)).toBeNull();
+    expect(decodeSession(other)).toBeNull();
   });
 
   it("no longer opens a protected route after logout", async () => {
@@ -317,11 +477,25 @@ describe("a verify request that is not a real challenge answer", () => {
 describe("signing out", () => {
   const logout = (route: { POST: typeof logoutRoute.POST }, ip: string) => route.POST(post(`https://${HOST}/api/auth/logout`, {}, { "x-forwarded-for": ip }));
 
-  it("clears the cookie with the attributes a __Host- cookie needs to be replaced", async () => {
+  it("clears the cookie with the attributes it was set with", async () => {
     world.jar.set(COOKIE, encodeSession(Keypair.random().publicKey()));
     expect((await logout(logoutRoute, "203.0.113.31")).status).toBe(200);
     expect(world.cookieOptions.get(COOKIE)).toEqual({ httpOnly: true, secure: false, sameSite: "lax", path: "/", maxAge: 0 });
     expect(world.jar.has(COOKIE)).toBe(false);
+  });
+
+  it("in production clears it with Secure, without which a browser keeps a __Host- cookie", async () => {
+    vi.resetModules();
+    vi.stubEnv("NODE_ENV", "production");
+    vi.doMock("@/lib/ratelimit", () => ({ enforce: async () => undefined, limiters: {} }));
+    try {
+      expect((await logout(await import("@/app/api/auth/logout/route"), "203.0.113.35")).status).toBe(200);
+      expect(world.cookieOptions.get("__Host-pw_session")).toEqual({ httpOnly: true, secure: true, sameSite: "lax", path: "/", maxAge: 0 });
+    } finally {
+      vi.doUnmock("@/lib/ratelimit");
+      vi.stubEnv("NODE_ENV", "test");
+      vi.resetModules();
+    }
   });
 
   it("with an already signed-out token does not end the sessions opened since", async () => {
@@ -363,6 +537,17 @@ describe("signing out", () => {
       vi.doUnmock("@/lib/ratelimit");
       vi.resetModules();
     }
+  });
+});
+
+describe("signing out while the database is down", () => {
+  it("answers an error, but this browser is signed out", async () => {
+    const kp = Keypair.random();
+    world.jar.set(COOKIE, encodeSession(kp.publicKey(), Date.now() - 1000));
+    world.conn = new Proxy({}, { get: () => () => { throw new Error("connection refused"); } });
+    const res = await logoutRoute.POST(post(`https://${HOST}/api/auth/logout`, {}, { "x-forwarded-for": "203.0.113.34" }));
+    expect(res.status).toBe(503);
+    expect(world.jar.has(COOKIE)).toBe(false);
   });
 });
 
@@ -436,11 +621,30 @@ describe("login rate limits", () => {
     expect((await challengeFrom("198.51.100.2", pubkey)).status).toBe(200);
   });
 
-  it("challenge: the 61st from one address answers 429 even with a fresh wallet each time", async () => {
+  it("a room behind one address can sign in: 100 wallets, three tries each; the 301st challenge answers 429", async () => {
+    const wallets = Array.from({ length: 100 }, () => Keypair.random().publicKey());
     const statuses: number[] = [];
-    for (let i = 0; i < 61; i++) statuses.push((await challengeFrom("198.51.100.3", Keypair.random().publicKey())).status);
-    expect(statuses.slice(0, 60)).toEqual(Array<number>(60).fill(200));
-    expect(statuses[60]).toBe(429);
+    for (let i = 0; i < 300; i++) statuses.push((await challengeFrom("198.51.100.3", wallets[i % 100] as string)).status);
+    expect(statuses.filter((s) => s !== 200)).toEqual([]);
+    expect((await challengeFrom("198.51.100.3", Keypair.random().publicKey())).status).toBe(429);
+  });
+
+  it.each(["challenge", "verify"] as const)("%s: past the address's limit the per-wallet counter is not asked, so a flood of fresh keys costs the limiter's store nothing", async (step) => {
+    const asked: string[] = [];
+    const wallet = vi.spyOn(limiters.auth, "limit").mockImplementation(async (key) => (asked.push(key), { success: true }));
+    const address = vi.spyOn(limiters.loginIp, "limit").mockImplementation(async () => ({ success: false }));
+    try {
+      const pubkey = Keypair.random().publicKey();
+      const res =
+        step === "challenge"
+          ? await challengeFrom("198.51.100.6", pubkey)
+          : await verifyRoute.POST(post(`https://${HOST}/api/auth/verify`, { pubkey, nonce: "n".repeat(32), signature: "s".repeat(88) }, { "x-forwarded-for": "198.51.100.6" }));
+      expect(res.status).toBe(429);
+      expect(asked).toEqual([]);
+    } finally {
+      wallet.mockRestore();
+      address.mockRestore();
+    }
   });
 
   it("verify: the 11th attempt for one address and wallet answers 429 and reads no challenge", async () => {

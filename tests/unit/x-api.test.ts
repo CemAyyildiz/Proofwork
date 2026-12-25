@@ -202,7 +202,7 @@ describe("XApi.identify", () => {
 
 describe("XApi.postAuthor", () => {
   const POST = "1841200000000000000";
-  const POST_URL = `https://api.x.com/2/tweets/${POST}?expansions=author_id`;
+  const POST_URL = `https://api.x.com/2/tweets/${POST}?expansions=author_id,referenced_posts`;
 
   /** What X sends for a post with the author expansion: the text and the author's handle and name ride along. */
   const postOk: FakeReply = {
@@ -232,7 +232,7 @@ describe("XApi.postAuthor", () => {
     };
   }
 
-  it("asks the fixed host for the post by ID with the app token, and for nothing but the author", async () => {
+  it("asks the fixed host for the post by ID with the app token, and for nothing but the author and the posts it refers to", async () => {
     const x = postStub(postOk);
     await new XApi(config, x.fetch).postAuthor(POST);
 
@@ -245,7 +245,7 @@ describe("XApi.postAuthor", () => {
     expect(req?.init.redirect).toBe("error");
     // The app token only: no client secret, and no field or expansion that would ask for more.
     expect(JSON.stringify(req)).not.toContain(CLIENT_PASS);
-    expect(Object.fromEntries(new URL(req?.url ?? "").searchParams)).toEqual({ expansions: "author_id" });
+    expect(Object.fromEntries(new URL(req?.url ?? "").searchParams)).toEqual({ expansions: "author_id,referenced_posts" });
   });
 
   it("returns the author ID and only the author ID from a reply that carries text, handle and name", async () => {
@@ -265,6 +265,70 @@ describe("XApi.postAuthor", () => {
     await expect(new XApi(config, x.fetch).postAuthor(POST)).resolves.toEqual({ found: true, authorId: "111", latestId: null });
   });
 
+  describe("reposts", () => {
+    const ORIGINAL = "1229843515603144704";
+    const referring = (field: string, value: unknown): FakeReply => ({ status: 200, body: { data: { id: POST, text: `RT @${HANDLE}: ${POST_TEXT}`, author_id: "111", [field]: value } } });
+    const lookup = (reply: FakeReply) => new XApi(config, postStub(reply).fetch).postAuthor(POST);
+
+    it.each(["referenced_posts", "referenced_tweets"])("names a repost from %s, and nothing of the post it repeats", async (field) => {
+      const out = await lookup(referring(field, [{ type: "retweeted", id: ORIGINAL }]));
+      expect(out).toEqual({ found: true, authorId: "111", latestId: null, repost: true });
+      expect(JSON.stringify(out)).not.toContain(ORIGINAL);
+    });
+
+    it("takes the type under its newer name too", async () => {
+      await expect(lookup(referring("referenced_posts", [{ type: "reposted", id: ORIGINAL }]))).resolves.toMatchObject({ repost: true });
+    });
+
+    it.each<[string, unknown]>([
+      ["a reply", [{ type: "replied_to", id: ORIGINAL }]],
+      ["a quote", [{ type: "quoted", id: ORIGINAL }]],
+      ["a reply that quotes", [{ type: "replied_to", id: ORIGINAL }, { type: "quoted", id: "9" }]],
+      ["an empty list", []],
+      ["a value that is not a list", "retweeted"],
+      ["entries without a type", [{ id: ORIGINAL }, null, "retweeted"]],
+    ])("does not take %s for a repost", async (_label, value) => {
+      await expect(lookup(referring("referenced_posts", value))).resolves.toEqual({ found: true, authorId: "111", latestId: null });
+    });
+
+    it("a post whose text only starts like a repost is not one", async () => {
+      await expect(lookup({ status: 200, body: { data: { id: POST, text: `RT @${HANDLE} hello`, author_id: "111" } } })).resolves.toEqual({ found: true, authorId: "111", latestId: null });
+    });
+
+    describe("when X refuses a parameter name", () => {
+      afterEach(() => vi.restoreAllMocks());
+      /** An X that answers 400 to a lookup whose query holds one of `refused`. */
+      function pickyX(refused: string[]): { api: XApi; queries: string[] } {
+        const queries: string[] = [];
+        const api = new XApi(
+          config,
+          fakeFetch((url) => {
+            const query = new URL(url).search.slice(1);
+            queries.push(query);
+            if (refused.some((r) => query.includes(r))) return { status: 400, body: { type: "https://api.x.com/2/problems/invalid-request" } };
+            return { status: 200, body: { data: { id: POST, author_id: "111", referenced_tweets: [{ type: "retweeted", id: ORIGINAL }] } } };
+          }),
+        );
+        return { api, queries };
+      }
+
+      it("asks again with the older name, and keeps to it from then on", async () => {
+        const { api, queries } = pickyX(["referenced_posts"]);
+        await expect(api.postAuthor(POST)).resolves.toMatchObject({ repost: true });
+        await api.postAuthor(POST);
+        expect(queries).toEqual(["expansions=author_id,referenced_posts", "expansions=author_id&tweet.fields=referenced_tweets", "expansions=author_id&tweet.fields=referenced_tweets"]);
+      });
+
+      it("still answers who wrote the post when it takes neither name, and logs that reposts were not checked", async () => {
+        const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+        const { api, queries } = pickyX(["referenced_posts", "referenced_tweets"]);
+        await expect(api.postAuthor(POST)).resolves.toMatchObject({ found: true, authorId: "111" });
+        expect(queries.at(-1)).toBe("expansions=author_id");
+        expect(warn).toHaveBeenCalledWith("x repost check unavailable", { step: "post", status: 400 });
+      });
+    });
+  });
+
   describe("edit history", () => {
     const OLDER = "1841100000000000000";
     const NEWER = "1841300000000000000";
@@ -277,15 +341,15 @@ describe("XApi.postAuthor", () => {
     });
 
     it("edited after submission: the newest ID in the chain is the latest version", async () => {
-      await expect(lookup(withChain([POST, OLDER, NEWER]))).resolves.toEqual({ found: true, authorId: "111", latestId: NEWER });
+      await expect(lookup(withChain([POST, OLDER, NEWER]))).resolves.toEqual({ found: true, authorId: "111", latestId: NEWER, versions: [POST, OLDER, NEWER] });
     });
 
     it("the asked ID is itself the edited version: no latest version", async () => {
-      await expect(lookup(withChain([OLDER, POST]))).resolves.toEqual({ found: true, authorId: "111", latestId: null });
+      await expect(lookup(withChain([OLDER, POST]))).resolves.toEqual({ found: true, authorId: "111", latestId: null, versions: [OLDER, POST] });
     });
 
     it("X returns the newest version for the asked ID: found, and the newest is the latest", async () => {
-      await expect(lookup(withChain([POST, NEWER], NEWER))).resolves.toEqual({ found: true, authorId: "111", latestId: NEWER });
+      await expect(lookup(withChain([POST, NEWER], NEWER))).resolves.toEqual({ found: true, authorId: "111", latestId: NEWER, versions: [POST, NEWER] });
     });
 
     it.each<[string, unknown, string]>([

@@ -1,8 +1,15 @@
 ignoredBuiltDependencies:
   - sharp
   - unrs-resolver
+# Read by pnpm 10.16 and later only; the pinned 10.13.1 ignores it.
 minimumReleaseAge: 1440
+# The only list of pins: pnpm 11 no longer reads any of this from package.json. A change
+# here needs `pnpm install`, and the lockfile has to come out with the same list.
 overrides:
+  # axios advisories: @stellar/stellar-sdk and the wallet kit's WalletConnect packages allow older ones
+  axios: 1.21.1
+  # GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f: reached only through eslint, never in the app; fix landed in 7.1.2
+  cross-spawn: 7.1.2
   # GHSA-wq5f-xc86-pv6w: next allows ^0.35.4, librsvg fix landed in 0.35.5
   sharp: 0.35.5
   # GHSA-68fv-2mgg-jv7q: @tailwindcss/node allows ^1.2.1, fix landed in 1.2.2
@@ -20,13 +27,18 @@ overrides:
   "ws@>=8.0.0 <8.23.0": 8.23.0
 auditConfig:
   ignoreGhsas:
-    # cross-spawn command injection: Windows batch files only, reached only through eslint at lint time on
-    # macOS and Linux CI; never in the app or on the host. The patched 7.1.x/8.0.0 burst (2026-11-28/29) is
-    # left out until it has aged.
-    - GHSA-ghv9-86vm-4v8m
     # braces: no patched release exists. Reached only through eslint-config-next's fast-glob at lint time, on the repo's own patterns; never in the app bundle.
     - GHSA-vfj7-8cjw-p6xm
     # zod array-issue memory exhaustion: the app's own zod is 4.6.7 (patched). The remaining copies are zod 3 inside
     # the wallet kit's WalletConnect appkit, which pins 3.22.4 and has no patched 3.x; they run in the browser on the
     # kit's own data, never on request bodies the server parses.
     - GHSA-mrhx-c7xc-m3w5
+packageExtensions:
+  # drand-client imports @noble/hashes without naming it; it comes with @sub-rosa/sdk (sealed review)
+  drand-client:
+    dependencies:
+      "@noble/hashes": ^1.8.0
+patchedDependencies:
+  "@reown/appkit-common@1.8.21": patches/@reown__appkit-common@1.8.21.patch
+  "@reown/appkit-scaffold-ui@1.8.21": patches/@reown__appkit-scaffold-ui@1.8.21.patch
+  postgres@3.4.9: patches/postgres@3.4.9.patch

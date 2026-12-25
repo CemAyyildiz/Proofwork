@@ -2,7 +2,7 @@ import { xdr } from "@stellar/stellar-sdk";
 import { describe, expect, it } from "vitest";
 import { decodeEscrowEntries, escrowLedgerKeys, type RpcEntry, sorobanEscrowReader } from "@/escrow/chain-read";
 import { MAINNET_ESCROW_CODE, TESTNET_ESCROW_CODE } from "@/escrow/codes";
-import { fakeFetch } from "./fake-fetch";
+import { type FakeReply, fakeFetch } from "./fake-fetch";
 import recorded from "./chain-escrow-entries.json";
 
 /**
@@ -132,8 +132,31 @@ describe("reading over Soroban RPC", () => {
     expect(asked.params?.keys).toEqual(escrowLedgerKeys(E2E, MAINNET_USDC).map((k) => k.toXDR("base64")));
   });
 
+  it("asks once more after a dropped connection, a 429 or a 5xx, and no more often than that", async () => {
+    const reading = async (first: () => FakeReply, second: () => FakeReply) => {
+      let asked = 0;
+      const read = sorobanEscrowReader("https://rpc.test", MAINNET_USDC, fakeFetch(() => ((asked += 1), asked === 1 ? first() : second())), 0);
+      const outcome = await read(E2E).then(
+        (e) => e.contractId,
+        (e: { message: string }) => e.message,
+      );
+      return { outcome, asked };
+    };
+    const ok = () => answer(entriesOf("mainnet", E2E));
+    const dropped = () => {
+      throw new TypeError("fetch failed");
+    };
+    for (const failure of [dropped, () => ({ status: 429, body: {} }), () => ({ status: 503, body: {} })]) {
+      expect(await reading(failure, ok)).toEqual({ outcome: E2E, asked: 2 });
+    }
+    expect(await reading(dropped, dropped)).toEqual({ outcome: "could not reach Soroban RPC to read the escrow", asked: 2 });
+    // An answer that says something is not asked for again.
+    expect(await reading(() => ({ status: 400, body: {} }), ok)).toEqual({ outcome: "Soroban RPC answered 400 reading the escrow", asked: 1 });
+    expect(await reading(() => answer([]), ok)).toEqual({ outcome: "escrow contract not found on chain", asked: 1 });
+  });
+
   it("refuses an RPC error, an answer without entries, and an escrow whose state is gone", async () => {
-    const reading = (reply: { status: number; body: unknown }) => sorobanEscrowReader("https://rpc.test", MAINNET_USDC, fakeFetch(() => reply))(E2E);
+    const reading = (reply: { status: number; body: unknown }) => sorobanEscrowReader("https://rpc.test", MAINNET_USDC, fakeFetch(() => reply), 0)(E2E);
     await expect(reading({ status: 503, body: {} })).rejects.toMatchObject({ code: "ESCROW", message: expect.stringMatching(/503/) });
     await expect(reading({ status: 200, body: { jsonrpc: "2.0", id: 1, error: { code: -32600 } } })).rejects.toMatchObject({ code: "ESCROW" });
     const [instanceKey] = escrowLedgerKeys(E2E, MAINNET_USDC).map((k) => k.toXDR("base64"));

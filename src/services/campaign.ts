@@ -1,23 +1,24 @@
 import "server-only";
 import { StrKey } from "@stellar/stellar-sdk";
-import { and, desc, eq, exists, inArray, isNotNull, isNull, or } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, ne } from "drizzle-orm";
 import { z } from "zod";
 import { env, type FunderLimits } from "@/config/env";
 import { campaignIntakeLock, funderCapsLock, withAdvisoryLock } from "@/db/advisory-lock";
 import { db, type Db } from "@/db/client";
 import { campaigns, escrowOps, type Campaign, type EscrowOp } from "@/db/schema";
-import type { SubmissionCounts } from "@/domain/campaign-status";
-import { PLAIN, PLAIN_LINES, PLAIN_TEXT, plainLines } from "@/domain/plain-text";
-import { largestPrize, prizeSum, prizesSchema } from "@/domain/prizes";
+import { stepSent, type SubmissionCounts } from "@/domain/campaign-status";
+import { plainLines, plainText } from "@/domain/plain-text";
+import { largestPrize, prizesSchema, shortfall } from "@/domain/prizes";
 import { assessFunding, describeMissing, type FundingReadiness, type FundingStep } from "@/domain/funding-readiness";
-import { assertPositiveAmount, fromStroops, isTwAmount, toStroops } from "@/escrow/amount";
+import { filledRefusal, goLiveRefusal, NO_NEW_SEALED } from "@/domain/go-live";
+import { assertPositiveAmount, coversBudget, ESCROW_DUST_STROOPS, fromStroops, toStroops } from "@/escrow/amount";
 import type { EscrowPort, Submitted } from "@/escrow/port";
 import { cutText } from "@/escrow/text";
 import { AppError } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
 import { readFunderAccount, type FunderAccount } from "@/wallet/onboarding";
-import { campaignOwnedBy, campaignRoles, findOp, opMayLand, OpUnresolved, opWasSent, prepareOp, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
+import { assertNotClosing, beforeSending, campaignOwnedBy, campaignRoles, findOp, landedHash, opMayLand, OpUnresolved, opWasSent, prepareOp, showsClose, submitOp, type OnConfirmed, type PreparedOp, type Verify } from "./escrow-ops";
 import { assertNotBlocked } from "./moderation";
 import { countSubmissionsByCampaign } from "./submission-counts";
 import { publicEnv } from "@/config/public-env";
@@ -43,8 +44,8 @@ const amount = z.string().trim().refine((v) => {
  */
 export const createCampaignSchema = z
   .object({
-    title: z.string().trim().min(3).max(100).regex(PLAIN_TEXT, PLAIN),
-    brief: plainLines(z.string().trim().min(20).max(4000).regex(PLAIN_LINES, PLAIN)),
+    title: plainText(3, 100),
+    brief: plainLines(20, 4000),
     prizes: prizesSchema,
     // Rejected, not dropped: a client still sending a per-post reward is told the mode is gone.
     rewardAmount: z.never({ error: "per-post campaigns can no longer be created; set prizes by place instead" }).optional(),
@@ -56,17 +57,16 @@ export const createCampaignSchema = z
     disputeResolverPubkey: z.string().refine((v) => StrKey.isValidEd25519PublicKey(v), "invalid public key"),
     founderSealedReview: z.boolean().default(false),
   })
-  .refine(
-    (c) => {
-      // An amount that is not well formed is reported by its own field; the sum is checked once every amount is.
-      try {
-        return toStroops(c.budget) >= toStroops(prizeSum(c.prizes));
-      } catch {
-        return true;
-      }
-    },
-    { message: "the prizes add up to more than the budget", path: ["prizes"] },
-  );
+  .superRefine((c, ctx) => {
+    let why: string | null;
+    try {
+      why = shortfall(c.budget, c.prizes);
+    } catch {
+      // An amount that is not well formed is reported by its own field.
+      return;
+    }
+    if (why) ctx.addIssue({ code: "custom", message: why, path: ["prizes"] });
+  });
 
 export type CreateCampaignInput = z.infer<typeof createCampaignSchema>;
 
@@ -89,35 +89,35 @@ export interface FunderUsage {
 }
 
 /**
- * A campaign counts from the moment its deploy is sent (its op past `intent`)
- * until it is closed. A draft without an escrow counts for nothing, so an
- * abandoned draft never blocks its funder. Counting a deploy in flight is
- * what lets two concurrent confirms see each other (`confirmDeploy`); one
- * that failed stops counting.
+ * A campaign counts from the moment its deploy is sent (`stepSent`) until it
+ * is closed. A draft without an escrow counts for nothing, so an abandoned
+ * draft never blocks its funder. Counting a deploy in flight is what lets two
+ * concurrent confirms see each other (`confirmDeploy`); one that failed stops
+ * counting. `except` leaves one campaign out: what the others use is what it
+ * has to fit beside.
  */
-export async function funderUsage(pubkey: string, conn: Db = db): Promise<FunderUsage> {
-  const deploying = conn
-    .select({ id: escrowOps.id })
-    .from(escrowOps)
-    .where(and(eq(escrowOps.campaignId, campaigns.id), eq(escrowOps.kind, "deploy"), inArray(escrowOps.status, ["submitted", "confirmed"])));
-  const open = await conn
-    .select({ budget: campaigns.budget })
+export async function funderUsage(pubkey: string, conn: Db = db, except: string | null = null): Promise<FunderUsage> {
+  const rows = await conn
+    .select({ id: campaigns.id, budget: campaigns.budget, contractId: campaigns.escrowContractId, deploy: escrowOps })
     .from(campaigns)
-    .where(and(eq(campaigns.funderPubkey, pubkey), isNull(campaigns.closedAt), or(isNotNull(campaigns.escrowContractId), exists(deploying))));
+    .leftJoin(escrowOps, and(eq(escrowOps.campaignId, campaigns.id), eq(escrowOps.kind, "deploy")))
+    .where(and(eq(campaigns.funderPubkey, pubkey), isNull(campaigns.closedAt), except === null ? undefined : ne(campaigns.id, except)));
+  const open = rows.filter((c) => c.contractId !== null || (c.deploy !== null && stepSent(c.deploy)));
   return { openCampaigns: open.length, openBudget: fromStroops(open.reduce((sum, c) => sum + toStroops(c.budget), 0n)) };
 }
 
 /**
- * The refusal for a campaign of `budget` that does not fit under the funder's
- * caps, or null when it fits. The message names each cap it breaks, with the
- * limit and what is in use now.
+ * The refusal for a campaign that does not fit under the funder's caps beside
+ * the funder's others, or null when it fits; `id` is null for one that is not
+ * saved yet. The message names each cap it breaks, with the limit and what is
+ * in use now.
  */
-export async function limitRefusal(pubkey: string, budget: string, limits: FunderLimits, conn: Db = db): Promise<AppError | null> {
-  const usage = await funderUsage(pubkey, conn);
+export async function limitRefusal(pubkey: string, { id, budget }: { id: string | null; budget: string }, limits: FunderLimits, conn: Db = db): Promise<AppError | null> {
+  const usage = await funderUsage(pubkey, conn, id);
   const refusals: string[] = [];
   const caps: Array<{ cap: "open_campaigns" | "open_budget"; limit: string; used: string }> = [];
   if (usage.openCampaigns + 1 > limits.maxOpenCampaigns) {
-    refusals.push(`open-campaign limit reached: this wallet has ${usage.openCampaigns} of ${limits.maxOpenCampaigns} open campaigns in use, close one first`);
+    refusals.push(`open-campaign limit reached: this wallet has ${usage.openCampaigns} of ${limits.maxOpenCampaigns} open campaigns in use: close one first, or abandon one that was never funded`);
     caps.push({ cap: "open_campaigns", limit: String(limits.maxOpenCampaigns), used: String(usage.openCampaigns) });
   }
   if (toStroops(usage.openBudget) + toStroops(budget) > toStroops(limits.maxOpenBudget)) {
@@ -129,26 +129,31 @@ export async function limitRefusal(pubkey: string, budget: string, limits: Funde
   return refusals.length > 0 ? new AppError("CONFLICT", refusals.join("; "), { caps }) : null;
 }
 
-async function assertWithinLimits(pubkey: string, budget: string, limits: FunderLimits, conn: Db): Promise<void> {
-  const refusal = await limitRefusal(pubkey, budget, limits, conn);
+async function assertWithinLimits(pubkey: string, c: { id: string | null; budget: string }, limits: FunderLimits, conn: Db): Promise<void> {
+  const refusal = await limitRefusal(pubkey, c, limits, conn);
   if (refusal) throw refusal;
+}
+
+/**
+ * The wallet that acts on its campaign. `pinnedDisputeResolver` is the
+ * deployment's own resolver key (`pinnedDisputeResolver()` in config/env.ts).
+ * When set, it is the only resolver a campaign may name: the custody promise
+ * holds only while the key that returns the remainder is Proofwork's.
+ */
+interface FunderActor {
+  pubkey: string;
+  pinnedDisputeResolver?: string | null;
+}
+
+/** Checked where a deploy or fund transaction is built or first sent, never when one that already went out is read back. */
+function assertCanGoLive(c: Campaign, actor: FunderActor): void {
+  const why = goLiveRefusal(c, actor.pinnedDisputeResolver ?? null);
+  if (why) throw AppError.conflict(why);
 }
 
 export async function createCampaign(
   input: CreateCampaignInput,
-  actor: {
-    pubkey: string;
-    platformAdmin: string;
-    platformOps: string;
-    sealedReviewAdmin?: string | null;
-    sealedReviewEnabled?: boolean;
-    /**
-     * The deployment's own resolver key (`pinnedDisputeResolver()`). When set,
-     * it is the only resolver a campaign may name: the custody promise holds
-     * only while the key that returns the remainder is Proofwork's.
-     */
-    pinnedDisputeResolver?: string | null;
-  },
+  actor: FunderActor & { platformAdmin: string; platformOps: string },
   limits: FunderLimits,
   conn: Db = db,
 ): Promise<Campaign> {
@@ -157,21 +162,14 @@ export async function createCampaign(
   if (pinned && input.disputeResolverPubkey !== pinned) {
     throw AppError.validation("dispute resolver must be Proofwork's resolver key on this deployment");
   }
-  const founder = actor.sealedReviewAdmin ?? null;
-  if (input.founderSealedReview && (!actor.sealedReviewEnabled || !founder)) {
-    throw AppError.validation("founder-sealed review is not enabled on this deployment");
-  }
-  if (input.founderSealedReview && founder === actor.pubkey) {
-    throw AppError.validation("founder-sealed review requires the founder and campaign creator to be different wallets");
-  }
-  const taken = new Set([actor.platformAdmin, actor.platformOps, actor.pubkey, ...(founder ? [founder] : [])]);
-  if (taken.has(input.disputeResolverPubkey)) {
+  if (input.founderSealedReview) throw AppError.validation(NO_NEW_SEALED);
+  if ([actor.platformAdmin, actor.platformOps, actor.pubkey].includes(input.disputeResolverPubkey)) {
     throw AppError.validation("dispute resolver must be a neutral key, not the funder or a platform key");
   }
-  // A new campaign is not created while a limit is reached. It starts to count only at deploy, where the caps are checked again.
+  // A new campaign is not created while a limit is reached. It starts to count only at deploy, where the caps are checked again, as before its budget goes in.
   // Under the funder's caps lock, like every other check of these caps.
   const row = await withAdvisoryLock(conn, funderCapsLock(actor.pubkey), async (tx) => {
-    await assertWithinLimits(actor.pubkey, input.budget, limits, tx);
+    await assertWithinLimits(actor.pubkey, { id: null, budget: input.budget }, limits, tx);
     const [inserted] = await tx
       .insert(campaigns)
       .values({
@@ -184,8 +182,6 @@ export async function createCampaign(
         budget: input.budget,
         deadlineAt: input.deadlineAt,
         funderPubkey: actor.pubkey,
-        releaseSignerPubkey: input.founderSealedReview ? founder : null,
-        founderSealedReview: input.founderSealedReview,
         disputeResolverPubkey: input.disputeResolverPubkey,
       })
       .returning();
@@ -200,8 +196,8 @@ export async function listCampaignsForFunder(pubkey: string, conn: Db = db): Pro
 }
 
 /** Submission and payout counts for each of `campaignIds`; see `countSubmissionsByCampaign`. */
-export async function submissionCountsFor(campaignIds: readonly string[], conn: Db = db): Promise<Map<string, SubmissionCounts>> {
-  return countSubmissionsByCampaign(campaignIds, conn);
+export async function submissionCountsFor(campaignIds: readonly string[], conn: Db = db, closing: readonly string[] = []): Promise<Map<string, SubmissionCounts>> {
+  return countSubmissionsByCampaign(campaignIds, conn, new Date(), closing);
 }
 
 export async function getCampaignBySlug(slug: string, conn: Db = db): Promise<Campaign | null> {
@@ -218,11 +214,11 @@ function preparedContractId(op: EscrowOp): string | undefined {
 }
 
 /**
- * Deploy is visible once its own transaction landed and the contract it
- * created reads back with this campaign's engagement id. The contract id is
- * the one read from the transaction at prepare, else the provider's reply.
- * A deploy that landed with neither is left unresolved, never failed: a
- * failed deploy is prepared again, and that would be a second escrow.
+ * A deploy is visible once the contract it created reads back with this
+ * campaign's engagement id. The contract id is the one read from the
+ * transaction at prepare, else the provider's reply. A deploy that landed with
+ * neither is left unresolved, never failed: a failed deploy is prepared again,
+ * and that would be a second escrow.
  */
 function deployVisible(escrow: EscrowPort, slug: string): Verify {
   return async (res: Submitted, op: EscrowOp) => {
@@ -230,9 +226,6 @@ function deployVisible(escrow: EscrowPort, slug: string): Verify {
     if (predicted && res.contractId && predicted !== res.contractId) {
       throw new AppError("ESCROW", "provider reported another contract than the deploy transaction creates", { predicted, reported: res.contractId });
     }
-    // Its own transaction first: a deploy that never landed created no contract, and
-    // reading the predicted id would fail on every later prepare and wedge the campaign.
-    if (!(await escrow.txSucceeded(res.txHash))) return false;
     const contractId = predicted ?? res.contractId;
     if (!contractId) {
       throw new OpUnresolved(
@@ -244,14 +237,11 @@ function deployVisible(escrow: EscrowPort, slug: string): Verify {
   };
 }
 
-/** Funding is visible once its own transaction landed and the escrow balance covers the budget. */
+/** Funding is visible once the escrow balance covers the budget. */
 function fundVisible(escrow: EscrowPort, contractId: string | null, budget: string): Verify {
-  return async (res: Submitted) => {
+  return async () => {
     if (!contractId) return false;
-    // TW may floor an inexact budget by a stroop (`twStroops`); that fund is the one asked for.
-    const balance = toStroops((await escrow.readOnChain(contractId)).balance);
-    if (balance < toStroops(budget) && !isTwAmount(balance, budget)) return false;
-    return escrow.txSucceeded(res.txHash);
+    return coversBudget((await escrow.readOnChain(contractId)).balance, budget);
   };
 }
 
@@ -260,8 +250,13 @@ function fundVisible(escrow: EscrowPort, contractId: string | null, budget: stri
  * before the budget goes into it: its engagement id, the release signer and
  * resolver the campaign names, and only the close milestone, paying the
  * funder. The adapter checks the platform roles, asset and fee itself.
+ * The app funds an escrow once, so one that holds the budget already takes no
+ * second fund; `covered` says what that means where it is met. Nor does one
+ * that is closed, or is being closed, to get other money back: nobody could be
+ * paid from it.
  */
-async function assertEscrowMatches(escrow: EscrowPort, contractId: string, c: Campaign, earlierFundSent = false): Promise<void> {
+async function assertTakesBudget(escrow: EscrowPort, contractId: string, c: Campaign, covered: (balance: string) => AppError, conn: Db): Promise<void> {
+  await assertNotClosing(c.id, conn);
   const e = await escrow.readOnChain(contractId);
   const wrong: string[] = [];
   if (e.engagementId !== c.slug) wrong.push("engagementId");
@@ -273,21 +268,9 @@ async function assertEscrowMatches(escrow: EscrowPort, contractId: string, c: Ca
   if (wrong.length > 0) {
     throw new AppError("ESCROW", `the deployed escrow does not match this campaign (${wrong.join(", ")}); nothing was built`, { contractId, fields: wrong });
   }
-  // The app funds an escrow once. Money already there came from a transaction it did not prepare.
-  // Dust is not that: anyone can send a contract a fraction of a cent, and it must not lock the funder out.
-  if (!isDust(toStroops(e.balance), toStroops(c.budget))) {
-    if (earlierFundSent) throw AppError.conflict("your earlier fund transaction reached the escrow, so this one was not sent. Reload the page and press Fund again to record it; nothing more leaves your wallet");
-    throw AppError.conflict(`the escrow already holds ${fromStroops(toStroops(e.balance))} USDC from a transaction this app did not record; contact the operator`);
-  }
+  if (showsClose(e)) throw AppError.conflict("the escrow of this campaign is already closed on Stellar, so it takes no budget. Create the campaign again as a new one");
+  if (coversBudget(e.balance, c.budget)) throw covered(fromStroops(toStroops(e.balance)));
 }
-
-/**
- * Under one cent of USDC, and under the campaign's budget: an amount no fund
- * of this app's can be (a fund is the whole budget), so an escrow holding it
- * is treated as unfunded. Anything from a cent up still stops a second fund.
- */
-export const ESCROW_DUST_STROOPS = 100_000n;
-const isDust = (balance: bigint, budget: bigint) => balance < ESCROW_DUST_STROOPS && balance < budget;
 
 /** Record the deployed contract id; the op carries it from prepare or the submit body. */
 function deployConfirmed(campaignId: string, conn: Db): OnConfirmed {
@@ -319,7 +302,7 @@ function assertBeforeDeadline(c: Campaign): void {
 /** Reads what a funder's wallet holds on Stellar. Injected so unit tests need no network. */
 export type FunderAccountReader = (pubkey: string) => Promise<FunderAccount>;
 
-/** Default reader: one Horizon read against the configured testnet host. `timeoutMs` shortens the wait for a page render. */
+/** Default reader: one Horizon read against the configured host. `timeoutMs` shortens the wait for a page render. */
 export function horizonFunderAccountReader(timeoutMs?: number): FunderAccountReader {
   return (pubkey) =>
     readFunderAccount(pubkey, { horizonUrl: env.HORIZON_URL, usdcIssuer: env.USDC_ISSUER, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
@@ -352,6 +335,12 @@ async function assertReady(pubkey: string, budget: string, step: FundingStep, ac
   }
 }
 
+/** What a new deploy or fund is held to: the caps of its funder, and what their wallet holds. */
+export interface FundingGate {
+  limits: FunderLimits;
+  account: FunderAccountReader;
+}
+
 /**
  * Step 1 of funding: build the deploy transaction for the funder's wallet.
  * The caps and the wallet are checked inside `build`, so they run only when a
@@ -361,9 +350,9 @@ async function assertReady(pubkey: string, budget: string, step: FundingStep, ac
  */
 export async function prepareDeploy(
   campaignId: string,
-  actor: { pubkey: string; platformAdmin: string; platformOps: string },
+  actor: FunderActor & { platformAdmin: string; platformOps: string },
   escrow: EscrowPort,
-  gate: { limits: FunderLimits; account: FunderAccountReader },
+  gate: FundingGate,
   conn: Db = db,
 ): Promise<PreparedOp> {
   const c = await campaignOwnedBy(campaignId, actor.pubkey, conn);
@@ -376,10 +365,10 @@ export async function prepareDeploy(
       build: async () => {
         // Here, after a deploy already sent was reconciled: a block stops a new transaction, never that.
         await assertNotBlocked(actor.pubkey, conn);
+        assertCanGoLive(c, actor);
         assertBeforeDeadline(c);
-        // This campaign is not deployed yet, so it is added to what the funder's other campaigns use.
-        await assertWithinLimits(actor.pubkey, c.budget, gate.limits, conn);
         await assertReady(actor.pubkey, c.budget, "deploy", gate.account);
+        await assertWithinLimits(actor.pubkey, c, gate.limits, conn);
         return escrow.buildDeploy({
           engagementId: c.slug,
           title: c.title,
@@ -399,13 +388,14 @@ export async function prepareDeploy(
       verify: deployVisible(escrow, c.slug),
       onConfirmed: deployConfirmed(campaignId, conn),
     },
+    escrow,
     conn,
   );
 }
 
 export async function confirmDeploy(
   input: { campaignId: string; opId: string; signedXdr: string },
-  actor: { pubkey: string },
+  actor: FunderActor,
   escrow: EscrowPort,
   limits: FunderLimits,
   conn: Db = db,
@@ -414,13 +404,17 @@ export async function confirmDeploy(
   // Deploys prepared for several drafts while under the caps must not all go out, so the caps are
   // checked again while this one is still unsent. An op past `intent` gets `submitOp`'s own answer.
   const op = await findOp(input.opId, input.campaignId, conn);
-  // A blocked funder sends nothing new; a deploy already sent is still read back.
-  if (op.status === "intent") await assertNotBlocked(actor.pubkey, conn);
   const fresh = op.status === "intent" && !c.escrowContractId;
-  if (fresh) assertBeforeDeadline(c);
+  await beforeSending(op, async () => {
+    // A blocked funder sends nothing new; a deploy already sent is still read back.
+    if (op.status === "intent") await assertNotBlocked(actor.pubkey, conn);
+    if (!fresh) return;
+    assertCanGoLive(c, actor);
+    assertBeforeDeadline(c);
+  });
   // The caps check and the claim that sends the deploy run under the funder's caps lock: two
   // concurrent confirms take turns, and the second counts the first's deploy as in flight.
-  const claimGuard = { lock: funderCapsLock(actor.pubkey), check: (tx: Db) => assertWithinLimits(actor.pubkey, c.budget, limits, tx) };
+  const claimGuard = { lock: funderCapsLock(actor.pubkey), check: (tx: Db) => assertWithinLimits(actor.pubkey, c, limits, tx) };
   const res = await submitOp({ ...input, expectedKind: "deploy", verify: deployVisible(escrow, c.slug), ...(fresh ? { claimGuard } : {}) }, escrow, conn);
   const contractId = preparedContractId(res.op);
   if (!contractId) throw new AppError("ESCROW", "deploy confirmed but no contract id was recorded", { txHash: res.txHash });
@@ -429,23 +423,46 @@ export async function confirmDeploy(
 }
 
 /**
+ * True when a deploy of this campaign went out and nothing is recorded of it:
+ * no reply came, or its outcome could not be read. Only another press of
+ * Deploy looks it up; until then it counts under the funder's limits
+ * (`funderUsage`).
+ */
+export async function deploySubmitted(campaignId: string, conn: Db = db): Promise<boolean> {
+  return (await opsOf(campaignId, "deploy", conn)).some(stepSent);
+}
+
+/**
  * True when a fund transaction for this campaign has already gone to the
  * network, the op's current one or an earlier one. The budget may be in the escrow while
  * `funded_at` is still empty, and only another prepare reconciles that.
  */
 export async function fundSubmitted(campaignId: string, conn: Db = db): Promise<boolean> {
-  const rows = await conn.select().from(escrowOps).where(and(eq(escrowOps.campaignId, campaignId), eq(escrowOps.kind, "fund")));
-  return rows.some(opWasSent);
+  return (await opsOf(campaignId, "fund", conn)).some(opWasSent);
 }
 
 /**
- * True when a fund transaction of this campaign is on chain or can still get
- * there. A fund that failed stops counting once its envelope has expired: the
- * escrow's own balance then says for good whether it landed.
+ * Whether another press of Fund has something to look up: a fund that went out
+ * (`fundSubmitted`), or one that was only given to the wallet while the escrow
+ * holds the budget. Some wallets send what they sign, and say nothing of it.
+ */
+export async function fundToLookUp(c: Campaign, escrow: EscrowPort, conn: Db = db): Promise<boolean> {
+  const funds = await opsOf(c.id, "fund", conn);
+  if (funds.length === 0 || funds.some(opWasSent)) return funds.length > 0;
+  return c.escrowContractId !== null && coversBudget((await escrow.readOnChain(c.escrowContractId)).balance, c.budget);
+}
+
+/** The row of this step, once it was ever prepared. */
+const opsOf = (campaignId: string, kind: "deploy" | "fund", conn: Db): Promise<EscrowOp[]> =>
+  conn.select().from(escrowOps).where(and(eq(escrowOps.campaignId, campaignId), eq(escrowOps.kind, kind)));
+
+/**
+ * True when a fund transaction of this campaign is recorded as landed or can
+ * still land. A fund that failed stops counting once its envelope has expired:
+ * whether it landed after all is then settled, and Horizon can say.
  */
 export async function fundMayLand(campaignId: string, conn: Db = db): Promise<boolean> {
-  const rows = await conn.select().from(escrowOps).where(and(eq(escrowOps.campaignId, campaignId), eq(escrowOps.kind, "fund")));
-  return rows.some(opMayLand);
+  return (await opsOf(campaignId, "fund", conn)).some((op) => opMayLand(op));
 }
 
 /**
@@ -453,13 +470,14 @@ export async function fundMayLand(campaignId: string, conn: Db = db): Promise<bo
  * inside `build`, which `prepareOp` reaches only after it has asked the chain
  * about a fund that was already sent. A fund that landed is confirmed there
  * and never meets the check: by then the budget has left the wallet, and the
- * wallet would read as short of USDC.
+ * wallet would read as short of USDC. The caps are looked at here as well: a
+ * deploy its wallet sent by itself was recorded without them.
  */
 export async function prepareFund(
   campaignId: string,
-  actor: { pubkey: string },
+  actor: FunderActor,
   escrow: EscrowPort,
-  account: FunderAccountReader,
+  gate: FundingGate,
   conn: Db = db,
 ): Promise<PreparedOp> {
   const c = await campaignOwnedBy(campaignId, actor.pubkey, conn);
@@ -467,41 +485,65 @@ export async function prepareFund(
   if (c.fundedAt) throw AppError.conflict("campaign already funded");
   if (c.closedAt) throw AppError.conflict("campaign is closed");
   const contractId = c.escrowContractId;
-  return prepareOp(
+  const prepared = await prepareOp(
     {
       campaignId,
       kind: "fund",
       keyParts: ["fund", campaignId],
-      build: async () => {
+      build: async (unlessOurs) => {
         // Here, after a fund already sent was reconciled: a block stops a new transaction, never that.
         await assertNotBlocked(actor.pubkey, conn);
+        assertCanGoLive(c, actor);
         assertBeforeDeadline(c);
-        await assertEscrowMatches(escrow, contractId, c);
-        await assertReady(actor.pubkey, c.budget, "fund", account);
+        const covered = (balance: string) => {
+          unlessOurs();
+          return AppError.conflict(filledRefusal(balance));
+        };
+        await assertTakesBudget(escrow, contractId, c, covered, conn);
+        await assertReady(actor.pubkey, c.budget, "fund", gate.account);
+        await assertWithinLimits(actor.pubkey, c, gate.limits, conn);
         return escrow.buildFund(contractId, c.funderPubkey, c.budget, campaignRoles(c));
       },
       verify: fundVisible(escrow, contractId, c.budget),
       onConfirmed: fundConfirmed(campaignId, conn),
     },
+    escrow,
     conn,
   );
+  // Given up in another tab while this one was built: under the lock `abandonCampaign` closes under, which looks for the
+  // row written just now, so one of the two sees the other. A wallet that sends what it signs must not get an envelope for
+  // a campaign that is closed.
+  await withAdvisoryLock(conn, campaignIntakeLock(campaignId), async (tx) => {
+    if ((await getCampaignById(campaignId, tx))?.closedAt) throw AppError.conflict("campaign is closed");
+  });
+  return prepared;
 }
 
 export async function confirmFund(
   input: { campaignId: string; opId: string; signedXdr: string },
-  actor: { pubkey: string },
+  actor: FunderActor,
   escrow: EscrowPort,
+  limits: FunderLimits,
   conn: Db = db,
 ): Promise<{ txHash: string }> {
   const c = await campaignOwnedBy(input.campaignId, actor.pubkey, conn);
-  // An abandoned campaign takes no money, even through a fund that was prepared before it was abandoned.
-  if (c.closedAt) throw AppError.conflict("campaign is closed");
-  // A fund that was built but not yet sent is held to the deadline too; one already sent is only read back.
-  if ((await findOp(input.opId, input.campaignId, conn)).status === "intent") {
+  const op = await findOp(input.opId, input.campaignId, conn);
+  await beforeSending(op, async () => {
+    // An abandoned campaign takes no money, even through a fund that was prepared before it was abandoned.
+    if (c.closedAt) throw AppError.conflict("campaign is closed");
+    // A fund that was built but not yet sent is held to the deadline too; one already sent is only read back.
+    if (op.status !== "intent") return;
+    assertCanGoLive(c, actor);
     assertBeforeDeadline(c);
-    // An earlier fund may have landed since this one was built: the budget never goes in twice.
-    if (c.escrowContractId) await assertEscrowMatches(escrow, c.escrowContractId, c, await fundSubmitted(c.id, conn));
-  }
+    // A fund may have landed since this one was built, an earlier one or this one, by a wallet that sends what it signs:
+    // the budget never goes in twice. Whose it is, the next prepare finds out.
+    if (c.escrowContractId) {
+      const covered = (balance: string) =>
+        new OpUnresolved(`the escrow already holds ${balance} USDC, so this fund was not sent again. Reload the page and press Fund budget to record it; nothing more leaves your wallet`);
+      await assertTakesBudget(escrow, c.escrowContractId, c, covered, conn);
+    }
+    await assertWithinLimits(actor.pubkey, c, limits, conn);
+  });
   // Checked again with the claim, under the lock `abandonCampaign` closes under: a campaign given up meanwhile takes no money.
   const claimGuard = {
     lock: campaignIntakeLock(c.id),
@@ -518,18 +560,27 @@ export async function confirmFund(
 /**
  * Gives up a campaign whose escrow was deployed and never funded, so that it
  * stops counting against its funder's caps. Allowed only while no fund
- * transaction sent for it can still land and the escrow itself, read through the
- * port, holds nothing: the app's records alone would miss a fund signed and
- * sent outside the app. Nothing is written to the chain. A closed campaign
- * cannot be funded afterwards (`prepareFund`, `confirmFund`).
+ * transaction sent for it can still land, none landed by Horizon's word, and
+ * the escrow itself holds nothing: the ledger read alone may come from a node
+ * that is behind, and the app's records alone would miss a fund sent outside
+ * the app. Money that is in there goes back through a close (`prepareClose`)
+ * and the resolver's return. Nothing is written to the chain. A closed
+ * campaign cannot be funded afterwards (`prepareFund`, `confirmFund`).
  */
 export async function abandonCampaign(campaignId: string, actor: { pubkey: string }, escrow: EscrowPort, conn: Db = db): Promise<Campaign> {
   const c = await campaignOwnedBy(campaignId, actor.pubkey, conn);
   if (!c.escrowContractId) throw AppError.conflict("the escrow is not deployed, so there is nothing to abandon");
   if (c.closedAt) throw AppError.conflict("campaign already closed");
   if (c.fundedAt) throw AppError.conflict("campaign is funded; close it to return the budget");
-  // Before the balance is read: from here on no fund sent earlier can change it.
   if (await fundMayLand(campaignId, conn)) throw AppError.conflict("a fund transaction was sent for this campaign; finish funding it, then close it");
+  const funds = await opsOf(campaignId, "fund", conn);
+  // Taken before the balance is read: when none is open here, no fund handed out earlier can change that balance.
+  const handedOut = funds.some((op) => opMayLand(op, true));
+  for (const op of funds) {
+    if (await landedHash(op, escrow)) {
+      throw AppError.conflict("a fund transaction of this campaign reached the escrow. Reload the page and press Fund budget to record it, or close the campaign to get the money back");
+    }
+  }
   let balance: string;
   try {
     balance = (await escrow.readOnChain(c.escrowContractId)).balance;
@@ -538,13 +589,16 @@ export async function abandonCampaign(campaignId: string, actor: { pubkey: strin
     log.warn("escrow read failed before abandon", { campaignId, err: e instanceof Error ? e.message : String(e) });
     throw new AppError("ESCROW", "couldn't read the escrow, try again");
   }
-  // Dust a stranger sent stays in the contract: it was never the funder's, and no fund of this app's is in it (checked below).
-  if (!isDust(toStroops(balance), toStroops(c.budget))) {
-    throw AppError.conflict(`the escrow holds ${fromStroops(toStroops(balance))} USDC, so this campaign cannot be abandoned`);
+  // Less than a cent is not worth the funder's signature: it stays in the contract.
+  if (toStroops(balance) >= ESCROW_DUST_STROOPS) {
+    throw AppError.conflict(
+      `the escrow holds ${fromStroops(toStroops(balance))} USDC, so this campaign cannot be abandoned. Close it instead: the dispute resolver then returns the money to your wallet`,
+    );
   }
-  // Under the lock a fund is claimed for sending with: one sent or confirmed since the checks above leaves the row as it is.
+  if (handedOut) throw AppError.conflict("your wallet was given a fund transaction a moment ago and could still send it. Try again in a few minutes, when it can no longer land");
+  // Under the lock a fund is claimed for sending with: one prepared, sent or confirmed since the checks above leaves the row as it is.
   return withAdvisoryLock(conn, campaignIntakeLock(campaignId), async (tx) => {
-    const [row] = (await fundMayLand(campaignId, tx))
+    const [row] = (await opsOf(campaignId, "fund", tx)).some((op) => opMayLand(op, true))
       ? []
       : await tx
           .update(campaigns)

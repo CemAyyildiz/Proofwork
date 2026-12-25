@@ -2,13 +2,15 @@
 
 import { useEffect, useEffectEvent, useId, useRef, useState, type ReactNode } from "react";
 import { publicEnv } from "@/config/public-env";
-import { truncateMiddle } from "@/lib/format";
+import { checkOnChain, onchainWords, type OnchainResult } from "@/domain/onchain-check";
+import { formatDate, truncateMiddle } from "@/lib/format";
+import { readDecisionTx } from "@/components/onchain-read";
 import { Button, buttonClasses } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 import { useReducedMotion } from "@/components/use-reduced-motion";
 
-/** 0 idle · 1 reading the record · 2 hashing · 3 comparing · 4 done */
-type Step = 0 | 1 | 2 | 3 | 4;
+/** 0 idle · 1 reading the record · 2 hashing · 3 comparing · 4 reading Stellar · 5 done */
+type Step = 0 | 1 | 2 | 3 | 4 | 5;
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -19,24 +21,30 @@ export async function sha256Hex(text: string): Promise<string> {
 
 /**
  * What the seal says once the check is done; null while it is still running.
- * The expected value is the recorded hash from this server, not a Stellar read,
- * so the seal never claims an on-chain match; the reader confirms that in the explorer.
+ * The expected value comes from this server, so a match alone says "recorded
+ * hash". Only `chain`, what the browser read from Stellar itself, may turn
+ * that into "on chain"; an answer that did not come leaves it as it was.
  */
-export function sealFor(computed: string | null, expected: string): { tone: "pass" | "fail"; title: string } | null {
+export function sealFor(computed: string | null, expected: string, chain: OnchainResult | null = null): { tone: "pass" | "fail"; title: string } | null {
   if (computed === null) return null;
   if (computed !== expected) return { tone: "fail", title: "Does not match the recorded hash" };
+  if (chain?.kind === "mismatch") return { tone: "fail", title: "Stellar does not carry this record" };
+  if (chain?.kind === "match") return { tone: "pass", title: "On chain: Stellar carries this record" };
   return { tone: "pass", title: "Matches the recorded hash" };
 }
 
 /**
- * Recomputes SHA-256 of the canonical JSON in the browser with WebCrypto and
- * compares it with the recorded hash, as a three-step proof with a seal.
+ * Recomputes SHA-256 of the canonical JSON in the browser with WebCrypto,
+ * compares it with the recorded hash, and reads the transaction from Stellar
+ * to compare that too, as a four-step proof with a seal. `accounts` are the
+ * ones Proofwork sends decisions from.
  */
-export function HashCheck({ canonicalJson, expectedHash, txHash }: { canonicalJson: string; expectedHash: string; txHash: string | null }) {
+export function HashCheck({ canonicalJson, expectedHash, txHash, accounts }: { canonicalJson: string; expectedHash: string; txHash: string | null; accounts: readonly string[] }) {
   const reduce = useReducedMotion();
   const [step, setStep] = useState<Step>(0);
   const [computed, setComputed] = useState<string | null>(null);
   const [shown, setShown] = useState(0);
+  const [chain, setChain] = useState<OnchainResult | null>(null);
   const [expanded, setExpanded] = useState(false);
   const runRef = useRef(0);
   const recordId = useId();
@@ -65,7 +73,13 @@ export function HashCheck({ canonicalJson, expectedHash, txHash }: { canonicalJs
     setStep(3);
     await wait(instant ? 0 : 500);
     if (!live()) return;
-    setStep(4);
+    if (txHash) {
+      setStep(4);
+      const read = await readDecisionTx(publicEnv.horizonUrl, txHash);
+      if (!live()) return;
+      setChain(checkOnChain({ txHash, canonicalJson, hash: hex, accounts, networkPassphrase: publicEnv.networkPassphrase }, read));
+    }
+    setStep(5);
   }
 
   const start = useEffectEvent((mounted: () => boolean) => {
@@ -86,15 +100,18 @@ export function HashCheck({ canonicalJson, expectedHash, txHash }: { canonicalJs
     setStep(0);
     setComputed(null);
     setShown(0);
+    setChain(null);
     void run(() => true, reduce);
   }
 
-  const done = step === 4;
-  const seal = sealFor(computed, expectedHash);
-  const match = seal?.tone === "pass";
+  const done = step === 5;
+  const seal = sealFor(computed, expectedHash, chain);
+  const match = computed === expectedHash;
   const bytes = new TextEncoder().encode(canonicalJson).length;
-  const state = (n: 1 | 2 | 3): "idle" | "run" | "ok" | "fail" =>
-    step > n || (n === 3 && done) ? (n === 3 && !match ? "fail" : "ok") : step === n ? "run" : "idle";
+  const state = (n: 1 | 2 | 3): "idle" | "run" | "ok" | "fail" => (step > n ? (n === 3 && !match ? "fail" : "ok") : step === n ? "run" : "idle");
+  // Only a real answer from Stellar colours the fourth step: with none it stays idle, neither confirmed nor refuted.
+  const chainState = step === 4 ? "run" : chain?.kind === "mismatch" ? "fail" : chain?.kind === "match" || chain?.kind === "sender-unknown" ? "ok" : "idle";
+  const chainText = chain ? onchainWords(chain) : null;
 
   return (
     <div>
@@ -129,40 +146,47 @@ export function HashCheck({ canonicalJson, expectedHash, txHash }: { canonicalJs
             </>
           }
         >
-          <p className="mt-1 text-[13px] text-white/55">WebCrypto, on your device. Nothing is sent anywhere.</p>
-          <code className={cx("mt-2.5 block min-h-5 break-all font-mono text-[12.5px] leading-[1.6]", done ? (match ? "text-white" : "text-fail") : "text-white/70")}>
+          <p className="mt-1 text-[13px] text-white/55">WebCrypto, on your device.</p>
+          <code className={cx("mt-2.5 block min-h-5 break-all font-mono text-[12.5px] leading-[1.6]", step > 3 ? (match ? "text-white" : "text-fail") : "text-white/70")}>
             {computed ? computed.slice(0, shown) : step >= 2 ? "computing…" : "—"}
           </code>
         </ProofStep>
         <ProofStep n={3} state={state(3)} title="Compare with the recorded hash">
+          <p className="mt-1 text-[13px] text-white/55">The hash Proofwork stored with the decision.</p>
+          <code className="mt-2.5 block break-all font-mono text-[12.5px] leading-[1.6] text-white">{expectedHash}</code>
+        </ProofStep>
+        <ProofStep n={4} state={chainState} title="Read the transaction from Stellar">
           <p className="mt-1 text-[13px] text-white/55">
             {txHash ? (
               <>
-                Then confirm it is the memo_hash of tx{" "}
-                <ExplorerLink txHash={txHash} /> in the explorer.
+                Your browser asks Horizon, Stellar&apos;s public server, for tx <ExplorerLink txHash={txHash} /> and compares its result, memo, entry,
+                sender and network with the record.
               </>
             ) : (
-              "This decision has no transaction yet, so there is no memo to confirm it against."
+              "This decision has no transaction yet, so there is nothing to read."
             )}
           </p>
-          <code className="mt-2.5 block break-all font-mono text-[12.5px] leading-[1.6] text-white">{expectedHash}</code>
+          {chain && chainText ? (
+            <p className={cx("mt-2.5 text-[13px] leading-relaxed [overflow-wrap:anywhere]", chain.kind === "mismatch" ? "text-fail" : "text-white/80")}>
+              <b className="font-semibold">{chainText.title}.</b> {chainText.detail}
+              {chain.kind === "match" || chain.kind === "sender-unknown" ? ` In the ledger since ${formatDate(new Date(chain.at))}.` : null}
+            </p>
+          ) : null}
         </ProofStep>
       </ol>
 
       <div aria-live="polite">
         {done && seal ? (
           <Seal tone={seal.tone} title={seal.title}>
-            {seal.tone === "pass" ? (
-              txHash ? (
-                <>
-                  Confirm it is the memo_hash of tx <ExplorerLink txHash={txHash} /> on Stellar.
-                </>
-              ) : (
-                "Not yet committed to Stellar, so there is no memo to confirm it against."
-              )
-            ) : (
-              "The hash your browser computed differs from the recorded one. Compare both values above."
-            )}
+            {!match
+              ? "The hash your browser computed differs from the recorded one. Compare both values above."
+              : chain?.kind === "match"
+                ? "Your browser read the transaction from Stellar itself, not from Proofwork."
+                : chain?.kind === "mismatch"
+                  ? "Step 4 says what differs. Open the transaction to see it yourself."
+                  : txHash
+                    ? "Checked on your device. Step 4 says why this is not called on chain."
+                    : "Not yet committed to Stellar, so there is no transaction to compare it with."}
           </Seal>
         ) : null}
       </div>

@@ -6,7 +6,7 @@ import { campaigns } from "@/db/schema";
 import { FakeEscrow } from "@/escrow/fake";
 import { confirmDeploy, confirmFund, prepareDeploy, prepareFund } from "@/services/campaign";
 import { confirmClose, prepareClose } from "@/services/payout";
-import { recordSweep, RemainderError, returnRemainder } from "@/services/remainder";
+import { recordOutside, RemainderError, returnRemainder } from "@/services/remainder";
 import { makeTestDb } from "./db";
 import { LIMITS, openGate } from "./funder-wallet";
 
@@ -49,8 +49,8 @@ afterEach(async () => {
 async function funded(): Promise<string> {
   const d = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
   const { contractId } = await confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn);
-  const f = await prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn);
-  await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, conn);
+  const f = await prepareFund(CAMPAIGN, actor, escrow, openGate(), conn);
+  await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, LIMITS, conn);
   return contractId;
 }
 
@@ -138,8 +138,62 @@ describe("returnRemainder", () => {
   it("a sweep accepted without effect throws and records nothing", async () => {
     const contractId = await closed();
     escrow.failNextSubmit("accept-without-effect");
-    await expect(sweep(contractId)).rejects.toMatchObject({ kind: "refused", message: expect.stringMatching(/still holds 100 USDC after [0-9a-f]{64}; nothing was recorded/) });
+    await expect(sweep(contractId)).rejects.toMatchObject({ kind: "refused", message: expect.stringMatching(/Horizon does not report [0-9a-f]{64} as successful; nothing was recorded/) });
+    expect(await balance(contractId)).toBe("100");
     expect((await row())?.remainderTxHash).toBeNull();
+  });
+
+  it("a sweep that landed is recorded although the ledger is still read as it was before", async () => {
+    const contractId = await closed();
+    escrow.lag = 3;
+    const result = await sweep(contractId);
+    expect(result).toEqual({ outcome: "swept", txHash: saidHash(), recorded: true });
+    expect((await row())?.remainderTxHash).toBe(saidHash());
+    expect(said).toContain("balance after: 0 USDC");
+  });
+
+  it("money that arrives while the sweep goes out does not hide it: the first hash is recorded, and the second return is named", async () => {
+    const contractId = await closed();
+    const submit = escrow.submit.bind(escrow);
+    vi.spyOn(escrow, "submit").mockImplementationOnce(async (xdr) => {
+      const res = await submit(xdr);
+      escrow.escrows.get(contractId)!.balance = "0.5";
+      return res;
+    });
+    await expect(sweep(contractId)).resolves.toMatchObject({ outcome: "swept", recorded: true });
+    const first = saidHash();
+    expect((await row())?.remainderTxHash).toBe(first);
+    // Not a second remainder of the campaign, but still the funder's money. The live site's resolver key is in a wallet: the command writes what it signs.
+    await expect(sweep(contractId)).rejects.toMatchObject({
+      kind: "refused",
+      message: expect.stringMatching(new RegExp(`already has remainder .* while the escrow holds 0\\.5 USDC.*: NEXT_PUBLIC_STELLAR_NETWORK=testnet pnpm escrow:direct ${contractId} withdraw$`)),
+    });
+    await expect(sweep(contractId, null)).resolves.toMatchObject({ outcome: "swept", recorded: false });
+    expect(await balance(contractId)).toBe("0");
+    expect((await row())?.remainderTxHash).toBe(first);
+  });
+
+  it("less than a cent left of a return made elsewhere is not swept as if it were the remainder", async () => {
+    const contractId = await closed();
+    const { txHash } = (await sweep(contractId, null)) as { txHash: string };
+    escrow.escrows.get(contractId)!.balance = "0.0000001";
+    const before = escrow.submits;
+    await expect(sweep(contractId)).rejects.toMatchObject({ kind: "empty_unrecorded" });
+    expect(escrow.submits).toBe(before);
+    await recordOutside({ contractId, txHash, say }, escrow, conn);
+    expect((await row())?.remainderTxHash).toBe(txHash);
+  });
+
+  it("a remainder that really is under a cent is still returned", async () => {
+    const contractId = await funded();
+    const roles = escrow.rolesOf(contractId);
+    await escrow.appendMilestones(contractId, [{ description: "s1 x", amount: "99.9999999", receiver: "G_C1" }], roles);
+    await escrow.approveMilestones(contractId, [1]);
+    await escrow.submit((await escrow.buildRelease(contractId, FUNDER, [1]))[0]!.unsignedXdr);
+    await escrow.submit((await escrow.buildDispute(contractId, FUNDER, [0]))[0]!.unsignedXdr);
+    await conn.update(campaigns).set({ closedAt: new Date() });
+    await expect(sweep(contractId)).resolves.toMatchObject({ outcome: "swept", recorded: true });
+    expect(await balance(contractId)).toBe("0");
   });
 
   it("a sweep that landed while its reply was lost is recorded under the hash taken before sending", async () => {
@@ -159,7 +213,7 @@ describe("returnRemainder", () => {
     expect((await row())?.remainderTxHash).toBeNull();
   });
 
-  it("an accepted sweep whose escrow cannot be read afterwards is reported with its hash and not recorded", async () => {
+  it("a sweep Horizon reports is recorded also when the escrow cannot be read afterwards", async () => {
     const contractId = await closed();
     const real = escrow.readOnChain.bind(escrow);
     let reads = 0;
@@ -168,9 +222,18 @@ describe("returnRemainder", () => {
       if (reads > 1) throw new Error("read timed out");
       return real(id);
     });
+    await expect(sweep(contractId)).resolves.toMatchObject({ outcome: "swept", recorded: true });
+    expect(said.some((l) => /could not be read afterwards \(read timed out\)/.test(l))).toBe(true);
+    expect((await row())?.remainderTxHash).toBe(saidHash());
+  });
+
+  it("a sweep that got no reply and that Horizon cannot be asked about says both, with the hash to look up", async () => {
+    const contractId = await closed();
+    escrow.failNextSubmit("throw");
+    vi.spyOn(escrow, "txSucceeded").mockRejectedValue(new Error("Horizon answered 503"));
     const failure = await sweep(contractId).catch((e: unknown) => e);
     expect(failure).toBeInstanceOf(RemainderError);
-    expect(failure).toMatchObject({ kind: "swept_unrecorded", txHash: saidHash() });
+    expect(failure).toMatchObject({ kind: "swept_unrecorded", txHash: saidHash(), message: expect.stringMatching(/send-transaction timed out.*Horizon answered 503/) });
     expect((await row())?.remainderTxHash).toBeNull();
   });
 
@@ -179,7 +242,7 @@ describe("returnRemainder", () => {
     // Reads work; the write of the hash does not.
     const readOnly = new Proxy(conn, {
       get(target, prop) {
-        if (prop === "update") return () => { throw new Error("database went away"); };
+        if (prop === "update" || prop === "transaction") return () => { throw new Error("database went away"); };
         const value = Reflect.get(target, prop) as unknown;
         return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
       },
@@ -245,13 +308,14 @@ describe("returnRemainder", () => {
   });
 });
 
-describe("recordSweep", () => {
-  const record = (contractId: string, txHash = HASH) => recordSweep({ contractId, txHash, say }, escrow, conn);
+describe("recordOutside: a sweep", () => {
+  const record = (contractId: string, txHash = HASH) => recordOutside({ contractId, txHash, say }, escrow, conn);
+  /** The resolver's withdrawal, signed and sent by hand. */
+  const withdraw = async (contractId: string, distributions: Array<{ address: string; amount: string }>) =>
+    (await escrow.submit((await escrow.buildWithdrawRemaining(contractId, resolver.publicKey(), distributions)).unsignedXdr)).txHash;
 
   it("records a sweep made without the database, once the escrow reads empty, and signs nothing", async () => {
     const contractId = await closed();
-    await expect(record(contractId)).rejects.toMatchObject({ kind: "refused", message: expect.stringMatching(/still holds 100 USDC/) });
-    expect((await row())?.remainderTxHash).toBeNull();
     const { txHash } = (await sweep(contractId, null)) as { txHash: string };
     const before = escrow.submits;
     await expect(record(contractId, txHash)).resolves.toMatchObject({ id: CAMPAIGN, remainderTxHash: txHash });
@@ -262,9 +326,10 @@ describe("recordSweep", () => {
   it("refuses another hash once one is recorded, a malformed hash, and an escrow the database does not know", async () => {
     const contractId = await closed();
     await sweep(contractId);
-    // Another transaction that did land: still not the recorded one.
-    escrow.landed.add("b".repeat(64));
-    await expect(record(contractId, "b".repeat(64))).rejects.toMatchObject({ kind: "refused", message: expect.stringMatching(/already recorded/) });
+    // Somebody sends the escrow a cent and the resolver returns it: a sweep, still not the recorded one.
+    await escrow.submit((await escrow.buildFund(contractId, FUNDER, "0.01", escrow.rolesOf(contractId))).unsignedXdr);
+    const second = await withdraw(contractId, [{ address: FUNDER, amount: "0.01" }]);
+    await expect(record(contractId, second)).rejects.toMatchObject({ kind: "refused", message: expect.stringMatching(/already recorded/) });
     await expect(record(contractId, "nope")).rejects.toMatchObject({ kind: "refused" });
     const other = await outsideTheApp(FUNDER);
     await escrow.submit(((await escrow.buildDispute(other, FUNDER, [0]))[0] ?? { unsignedXdr: "" }).unsignedXdr);
@@ -275,7 +340,29 @@ describe("recordSweep", () => {
   it("refuses a hash Horizon does not report as a successful transaction, and records nothing", async () => {
     const contractId = await closed();
     await sweep(contractId, null);
-    await expect(record(contractId, HASH)).rejects.toMatchObject({ kind: "refused", message: expect.stringMatching(/does not report a{64} as a successful transaction/) });
+    await expect(record(contractId, HASH)).rejects.toMatchObject({ kind: "refused", message: expect.stringMatching(/does not report a{64} as a successful/) });
+    expect((await row())?.remainderTxHash).toBeNull();
+  });
+
+  it("records the return although a stranger sent the escrow less than a cent since", async () => {
+    const contractId = await closed();
+    const { txHash } = (await sweep(contractId, null)) as { txHash: string };
+    escrow.escrows.get(contractId)!.balance = "0.0099999";
+    await expect(record(contractId, txHash)).resolves.toMatchObject({ remainderTxHash: txHash });
+  });
+
+  it("refuses a withdrawal that left money in the escrow, or paid somebody else than its funder", async () => {
+    const contractId = await closed();
+    const part = await withdraw(contractId, [{ address: FUNDER, amount: "60" }]);
+    await expect(record(contractId, part)).rejects.toMatchObject({
+      kind: "refused",
+      message: expect.stringMatching(new RegExp(`still holds 40 USDC.*NEXT_PUBLIC_STELLAR_NETWORK=testnet pnpm escrow:direct ${contractId} withdraw`)),
+    });
+    const elsewhere = await withdraw(contractId, [
+      { address: FUNDER, amount: "30" },
+      { address: "G_SOMEBODY", amount: "10" },
+    ]);
+    await expect(record(contractId, elsewhere)).rejects.toMatchObject({ kind: "refused", message: expect.stringMatching(/paid G_SOMEBODY, not only the escrow's funder/) });
     expect((await row())?.remainderTxHash).toBeNull();
   });
 });

@@ -9,7 +9,7 @@ import { idempotencyKey } from "@/lib/ids";
 import { log } from "@/lib/logger";
 import { txHashOf } from "@/lib/tx";
 import { confirmDeploy, confirmFund, prepareDeploy, prepareFund } from "@/services/campaign";
-import { prepareOp, recordServerOp, STALE_SUBMITTED_MS, submitOp } from "@/services/escrow-ops";
+import { prepareOp, recordServerOp, STALE_SUBMITTED_MS, submitOp, type RecordSend } from "@/services/escrow-ops";
 import { confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp } from "@/services/payout";
 import { makeTestDb } from "./db";
 import { LIMITS, openGate } from "./funder-wallet";
@@ -17,6 +17,13 @@ import { LIMITS, openGate } from "./funder-wallet";
 const FUNDER = "G_FUNDER";
 const actor = { pubkey: FUNDER, platformAdmin: "G_ADMIN", platformOps: "G_OPS" };
 const CAMPAIGN = "cmp_1";
+/** What a step answers whose transaction is over without a change: the page says so and does not warn that it may be on chain. */
+const REFUSED = { code: "CONFLICT", message: "Stellar did not take the transaction; nothing was changed. Press again to build a new one", details: { reason: "refused" } };
+/** Two presses of one step at a time: what the second one reads. */
+const CHANGED = "another press or tab changed this step meanwhile. Reload the page and press again";
+const BUSY = "another press is still working on this approval. Wait a minute, then reload the page and press again";
+/** What a step answers that was sent and that Stellar does not show: it can still land, so nobody calls it failed. */
+const STILL_OPEN = { code: "CONFLICT", message: expect.stringMatching(/transaction was sent, but Stellar does not show it yet/), details: { reason: "unresolved" } };
 
 let conn: Db;
 let close: () => Promise<void>;
@@ -53,8 +60,8 @@ async function opRow(id: string) {
 async function funded(): Promise<string> {
   const d = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
   const { contractId } = await confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn);
-  const f = await prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn);
-  await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, conn);
+  const f = await prepareFund(CAMPAIGN, actor, escrow, openGate(), conn);
+  await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, LIMITS, conn);
   return contractId;
 }
 
@@ -113,15 +120,44 @@ describe("wallet-signed ops: prepare → submit", () => {
     expect(await payout(payoutId)).toMatchObject({ status: "released", releaseTxHash: hash });
   });
 
-  it("submit ok but effect not visible: op failed, no payout status written", async () => {
+  it.each([
+    ["accepted by the provider", "accept-without-effect"],
+    ["the reply lost", "throw"],
+  ] as const)("%s and not on chain yet: the step stays open, no payout is written, and the next press looks it up and builds again", async (_name, mode) => {
+    const { payoutId } = await releasable();
+    const op = await prepareRelease();
+    escrow.failNextSubmit(mode);
+    await expect(
+      confirmReleaseOp({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn),
+    ).rejects.toMatchObject({ ...STILL_OPEN, details: { reason: "unresolved", txHash: txHashOf(op.unsignedXdr) } });
+    expect(await opRow(op.opId)).toMatchObject({ status: "submitted", error: STILL_OPEN.message });
+    expect((await payout(payoutId)).status).toBe("approved");
+
+    const asked = vi.spyOn(escrow, "txSucceeded");
+    const again = await prepareRelease();
+    expect(asked).toHaveBeenCalledWith(txHashOf(op.unsignedXdr), { once: true });
+    expect(await opRow(again.opId)).toMatchObject({ status: "intent", error: null, payload: { earlier: [{ unsignedHash: txHashOf(op.unsignedXdr) }] } });
+  });
+
+  it("a transaction that failed in its ledger is over: op failed, nothing was changed", async () => {
     const { payoutId } = await releasable();
     const op = await prepareRelease();
     escrow.failNextSubmit("accept-without-effect");
+    vi.spyOn(escrow, "txFailed").mockResolvedValue(true);
     await expect(
       confirmReleaseOp({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn),
-    ).rejects.toMatchObject({ code: "ESCROW", message: "effect not visible on chain" });
-    expect(await opRow(op.opId)).toMatchObject({ status: "failed", error: "effect not visible on chain" });
+    ).rejects.toMatchObject(REFUSED);
+    expect(await opRow(op.opId)).toMatchObject({ status: "failed", error: "failed in its ledger" });
     expect((await payout(payoutId)).status).toBe("approved");
+  });
+
+  it("nobody can say whether it failed: the step stays open", async () => {
+    await releasable();
+    const op = await prepareRelease();
+    escrow.failNextSubmit("accept-without-effect");
+    vi.spyOn(escrow, "txFailed").mockRejectedValue(new Error("503"));
+    await expect(confirmReleaseOp({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject(STILL_OPEN);
+    expect((await opRow(op.opId)).status).toBe("submitted");
   });
 
   it("submit throws but tx landed: confirmed with the prepared hash, no second release built", async () => {
@@ -136,17 +172,7 @@ describe("wallet-signed ops: prepare → submit", () => {
     expect(await prepareReleaseOp(CAMPAIGN, SELECTED, { pubkey: FUNDER }, escrow, conn)).toEqual([]);
   });
 
-  it("submit throws and tx did not land: op failed, error rethrown", async () => {
-    await releasable();
-    const op = await prepareRelease();
-    escrow.failNextSubmit("throw");
-    await expect(
-      confirmReleaseOp({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn),
-    ).rejects.toThrow(/timed out/);
-    expect(await opRow(op.opId)).toMatchObject({ status: "failed", error: "send-transaction timed out" });
-  });
-
-  it("a throwing verifier never confirms", async () => {
+  it("a verifier that keeps throwing never confirms, and never fails a transaction that landed", async () => {
     await releasable();
     const op = await prepareRelease();
     await expect(
@@ -155,8 +181,8 @@ describe("wallet-signed ops: prepare → submit", () => {
         escrow,
         conn,
       ),
-    ).rejects.toMatchObject({ code: "ESCROW" });
-    expect((await opRow(op.opId)).status).toBe("failed");
+    ).rejects.toMatchObject({ code: "CONFLICT", details: { reason: "unresolved" } });
+    expect(await opRow(op.opId)).toMatchObject({ status: "submitted", error: expect.stringMatching(/does not show it yet/) });
   });
 
   it("kind mismatch: a release XDR submitted as close is rejected before any network call", async () => {
@@ -185,17 +211,17 @@ describe("Trustless Work sign window", () => {
       .toXDR();
   }
 
-  /** A prepared release op whose XDR expires at `maxTime`; `landed` is what the verifier reads. */
+  /** A prepared release op whose XDR expires at `maxTime`; `land` puts it on chain with its effect. */
   async function preparedBounded(maxTime: number) {
     const xdr = bounded(maxTime);
-    const chain = { landed: false };
-    const verify = async () => chain.landed;
+    const verify = async () => escrow.landed.has(txHashOf(xdr));
     const op = await prepareOp(
       { campaignId: CAMPAIGN, kind: "release", keyParts: ["release", CAMPAIGN, 9], build: async () => ({ unsignedXdr: xdr }), verify, onConfirmed: async () => {} },
+      escrow,
       conn,
     );
     const submit = () => submitOp({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: xdr, expectedKind: "release", verify }, escrow, conn);
-    return { op, xdr, chain, submit };
+    return { op, xdr, submit, land: () => void escrow.landed.add(txHashOf(xdr)) };
   }
 
   /** The next escrow submit moves the clock past `maxTime`, then runs `then`. */
@@ -221,6 +247,7 @@ describe("Trustless Work sign window", () => {
     const fresh = bounded(nowSec() + 120);
     const again = await prepareOp(
       { campaignId: CAMPAIGN, kind: "release", keyParts: ["release", CAMPAIGN, 9], build: async () => ({ unsignedXdr: fresh }), verify: async () => false, onConfirmed: async () => {} },
+      escrow,
       conn,
     );
     expect(again.opId).toBe(t.op.opId);
@@ -237,32 +264,41 @@ describe("Trustless Work sign window", () => {
     expect(errors).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ status: 400, body: "tx_too_late" }));
   });
 
-  it("landed beats expired: a failed send whose effect is on chain confirms", async () => {
+  it("landed beats expired: a failed send whose transaction is on chain confirms", async () => {
     const max = nowSec() + 60;
     const t = await preparedBounded(max);
     expireDuringSubmit(max, () => {
-      t.chain.landed = true;
+      t.land();
       return Promise.reject(TW_400());
     });
     await expect(t.submit()).resolves.toMatchObject({ txHash: txHashOf(t.xdr) });
     expect(await opRow(t.op.opId)).toMatchObject({ status: "confirmed", txHash: txHashOf(t.xdr) });
   });
 
-  it("other send failure: original error, op failed with it, log has the TW status and body", async () => {
+  it("refused by the provider: the page reads that nothing was changed, the row and the log keep the provider's error", async () => {
     const t = await preparedBounded(nowSec() + 120);
     const errors = vi.spyOn(log, "error").mockImplementation(() => {});
     vi.spyOn(escrow, "submit").mockRejectedValueOnce(TW_400());
-    await expect(t.submit()).rejects.toMatchObject({ code: "ESCROW", message: "trustless work 400 on /helper/send-transaction" });
+    await expect(t.submit()).rejects.toMatchObject(REFUSED);
     expect(await opRow(t.op.opId)).toMatchObject({ status: "failed", error: "trustless work 400 on /helper/send-transaction" });
-    expect(errors).toHaveBeenCalledWith("escrow op failed", expect.objectContaining({ status: 400, body: "tx_too_late" }));
+    expect(errors).toHaveBeenCalledWith("escrow op failed", expect.objectContaining({ err: "trustless work 400 on /helper/send-transaction", path: "/helper/send-transaction", status: 400, body: "tx_too_late" }));
+  });
+
+  it("an answer that says nothing about the transaction, and Stellar does not show it: left open, and the log keeps what the provider answered", async () => {
+    const t = await preparedBounded(nowSec() + 120);
+    const errors = vi.spyOn(log, "error").mockImplementation(() => {});
+    vi.spyOn(escrow, "submit").mockRejectedValueOnce(new AppError("ESCROW", "Trustless Work is not working", { path: "/helper/send-transaction", status: 503, body: "upstream" }));
+    await expect(t.submit()).rejects.toMatchObject(STILL_OPEN);
+    expect(await opRow(t.op.opId)).toMatchObject({ status: "submitted", error: STILL_OPEN.message });
+    expect(errors.mock.calls).toEqual([
+      ["escrow op left open", { opId: t.op.opId, kind: "release", txHash: txHashOf(t.xdr), err: STILL_OPEN.message, answer: "Trustless Work is not working", path: "/helper/send-transaction", status: 503, body: "upstream" }],
+    ]);
   });
 
   it("no time bound is never treated as expired", async () => {
-    await releasable();
-    const op = await prepareRelease();
-    expect((await confirmReleaseOp({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).txHash).toBe(
-      txHashOf(op.unsignedXdr),
-    );
+    const t = await preparedBounded(0);
+    vi.spyOn(escrow, "submit").mockImplementationOnce(async () => (t.land(), { txHash: txHashOf(t.xdr) }));
+    await expect(t.submit()).resolves.toMatchObject({ txHash: txHashOf(t.xdr) });
   });
 });
 
@@ -293,6 +329,28 @@ describe("prepare reconciles stale and failed rows from chain state", () => {
     const row = await opRow(op.opId);
     expect(row.status).toBe("intent");
     expect((row.payload as { unsignedHash: string }).unsignedHash).toBe(txHashOf(again.unsignedXdr));
+  });
+
+  it("giving a stale row up leaves every other step on its way alone", async () => {
+    await releasable();
+    const op = await prepareRelease();
+    await age(op.opId, "submitted", STALE_SUBMITTED_MS + 1_000);
+    await conn.insert(escrowOps).values({ id: "op_else", campaignId: CAMPAIGN, kind: "release", idempotencyKey: "another", payload: {}, status: "submitted" });
+    const before = await opRow("op_else");
+    await prepareRelease();
+    expect(await opRow("op_else")).toEqual(before);
+  });
+
+  it("a stale row somebody else confirms while the chain is asked keeps that, and no second transaction is built", async () => {
+    await releasable();
+    const op = await prepareRelease();
+    await age(op.opId, "submitted", STALE_SUBMITTED_MS + 1_000);
+    vi.spyOn(escrow, "txSucceeded").mockImplementationOnce(async () => {
+      await conn.update(escrowOps).set({ status: "confirmed", txHash: "f".repeat(64) }).where(eq(escrowOps.id, op.opId));
+      return false;
+    });
+    await expect(prepareRelease()).rejects.toMatchObject({ code: "CONFLICT", message: CHANGED });
+    expect(await opRow(op.opId)).toMatchObject({ status: "confirmed", txHash: "f".repeat(64) });
   });
 
   it("failed row whose tx later shows on chain: confirmed, conflict", async () => {
@@ -339,13 +397,13 @@ describe("prepare reconciles stale and failed rows from chain state", () => {
     expect((await campaign()).closedAt).toBeInstanceOf(Date);
   });
 
-  it("failed close whose tx later shows on chain: confirmed despite late submissions, conflict", async () => {
+  it("a close that lands after its answer: confirmed at the next press despite late submissions, conflict", async () => {
     await funded();
     const op = await prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn);
     escrow.failNextSubmit("throw");
     await expect(confirmClose({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).rejects.toThrow();
-    expect((await opRow(op.opId)).status).toBe("failed");
-    await escrow.submit(op.unsignedXdr); // indexer caught up / tx landed late
+    expect((await opRow(op.opId)).status).toBe("submitted");
+    await escrow.submit(op.unsignedXdr); // tx landed late
     await openSubmissions();
     await expect(prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/already confirmed/) });
     expect(await opRow(op.opId)).toMatchObject({ status: "confirmed", txHash: txHashOf(op.unsignedXdr) });
@@ -364,9 +422,13 @@ describe("prepare reconciles stale and failed rows from chain state", () => {
     await expect(prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({ message: "campaign already closed" });
   });
 
-  it("verifier error before a rebuild: retryable conflict, row untouched, nothing built", async () => {
+  it.each([
+    ["Horizon does not answer", async () => void vi.spyOn(escrow, "txSucceeded").mockRejectedValue(new Error("503"))],
+    ["the escrow cannot be read", async (xdr: string) => void (await escrow.submit(xdr))],
+  ] as const)("%s before a rebuild: retryable conflict, row untouched, nothing built", async (_name, stage) => {
     await releasable();
     const op = await prepareRelease();
+    await stage(op.unsignedXdr);
     await age(op.opId, "submitted", STALE_SUBMITTED_MS + 1_000);
     const before = await opRow(op.opId);
     let built = 0;
@@ -383,6 +445,7 @@ describe("prepare reconciles stale and failed rows from chain state", () => {
           verify: () => Promise.reject(new Error("read failed")),
           onConfirmed: async () => {},
         },
+        escrow,
         conn,
       ),
     ).rejects.toMatchObject({ code: "CONFLICT", message: "could not read chain state; retry" });
@@ -408,6 +471,7 @@ describe("prepare reconciles stale and failed rows from chain state", () => {
           verify: async () => false,
           onConfirmed: async () => {},
         },
+        escrow,
         conn,
       ),
     ).rejects.toMatchObject({ code: "CONFLICT" });
@@ -448,12 +512,12 @@ describe("prepare reconciles stale and failed rows from chain state", () => {
   it("reconciled fund sets fundedAt", async () => {
     const d = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
     await confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn);
-    const f = await prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn);
+    const f = await prepareFund(CAMPAIGN, actor, escrow, openGate(), conn);
     await escrow.submit(f.unsignedXdr);
     await age(f.opId, "submitted", STALE_SUBMITTED_MS + 1_000);
-    await expect(prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/already confirmed/) });
+    await expect(prepareFund(CAMPAIGN, actor, escrow, openGate(), conn)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/already confirmed/) });
     expect((await campaign()).fundedAt).toBeInstanceOf(Date);
-    await expect(prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn)).rejects.toMatchObject({ message: "campaign already funded" });
+    await expect(prepareFund(CAMPAIGN, actor, escrow, openGate(), conn)).rejects.toMatchObject({ message: "campaign already funded" });
   });
 
   it("confirmed deploy whose contract id write was lost: prepare replays it from the op", async () => {
@@ -466,23 +530,137 @@ describe("prepare reconciles stale and failed rows from chain state", () => {
   });
 });
 
-describe("verify closures reject an accepted tx without effect", () => {
-  it("deploy: op failed, escrowContractId stays null", async () => {
+describe("a transaction the provider took and Stellar does not show writes nothing on the campaign", () => {
+  it("deploy: left open, escrowContractId stays null", async () => {
     const d = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
     escrow.failNextSubmit("accept-without-effect");
-    await expect(confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn)).rejects.toMatchObject({ code: "ESCROW" });
-    expect((await opRow(d.opId)).status).toBe("failed");
+    await expect(confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn)).rejects.toMatchObject(STILL_OPEN);
+    expect((await opRow(d.opId)).status).toBe("submitted");
     expect((await campaign()).escrowContractId).toBeNull();
   });
 
-  it("fund: op failed, fundedAt stays null", async () => {
+  it("fund: left open, fundedAt stays null", async () => {
     const d = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
     await confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn);
-    const f = await prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn);
+    const f = await prepareFund(CAMPAIGN, actor, escrow, openGate(), conn);
     escrow.failNextSubmit("accept-without-effect");
-    await expect(confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, conn)).rejects.toMatchObject({ code: "ESCROW" });
-    expect((await opRow(f.opId)).status).toBe("failed");
+    await expect(confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, LIMITS, conn)).rejects.toMatchObject(STILL_OPEN);
+    expect((await opRow(f.opId)).status).toBe("submitted");
     expect((await campaign()).fundedAt).toBeNull();
+  });
+});
+
+/** What a page needs to tell the funder about a step that stopped, beside the sentence itself. */
+describe("what a refused step tells the page", () => {
+  const signed = (op: { opId: string; unsignedXdr: string }) => ({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr });
+  const release = (op: { opId: string; unsignedXdr: string }) => confirmReleaseOp(signed(op), { pubkey: FUNDER }, escrow, conn);
+
+  it("a release found on chain is named with its transaction and milestone", async () => {
+    await releasable();
+    const op = await prepareRelease();
+    escrow.lag = Infinity;
+    await expect(release(op)).rejects.toMatchObject({ details: { reason: "unresolved" } });
+    escrow.catchUp();
+    const landed = { reason: "confirmed", txHash: txHashOf(op.unsignedXdr), milestoneIndex: 1 };
+    await expect(prepareRelease()).rejects.toMatchObject({ code: "CONFLICT", details: landed });
+    // The same answer for a second press of an old page.
+    await conn.update(payouts).set({ status: "approved" });
+    await expect(prepareRelease()).rejects.toMatchObject({ code: "CONFLICT", details: landed });
+    await expect(release(op)).rejects.toMatchObject({ code: "CONFLICT", details: landed });
+  });
+
+  it("a step another request is sending is in progress, for a submit as for a prepare", async () => {
+    await releasable();
+    const op = await prepareRelease();
+    await age(op.opId, "submitted", 0);
+    await expect(prepareRelease()).rejects.toMatchObject({ details: { reason: "in-progress" } });
+    await expect(release(op)).rejects.toMatchObject({ code: "CONFLICT", details: { reason: "in-progress" } });
+  });
+
+  it("a check that stops a step before it is sent says that nothing was sent", async () => {
+    await funded();
+    const op = await prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn);
+    const before = escrow.submits;
+    // A post arrives while the wallet is open.
+    await conn.insert(submissions).values({ id: "sub_9", shortId: "s9", campaignId: CAMPAIGN, contributorPubkey: "G_C9", workUrl: "https://x.com/a/status/9" });
+    await expect(confirmClose(signed(op), { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({ code: "CONFLICT", details: { sent: false } });
+    expect(escrow.submits).toBe(before);
+  });
+
+  it("a check made with the claim says so too, and so does a chain that cannot be read", async () => {
+    await funded();
+    const op = await prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn);
+    const before = escrow.submits;
+    const claimGuard = { lock: "l", check: () => Promise.reject(AppError.conflict("too late")) };
+    await expect(submitOp({ ...signed(op), expectedKind: "dispute", verify: async () => true, claimGuard }, escrow, conn)).rejects.toMatchObject({ message: "too late", details: { sent: false } });
+
+    vi.spyOn(escrow, "readOnChain").mockRejectedValue(new AppError("ESCROW", "no escrow read"));
+    await expect(confirmClose(signed(op), { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({ code: "ESCROW", details: { sent: false } });
+    expect(escrow.submits).toBe(before);
+    expect((await opRow(op.opId)).status).toBe("intent");
+  });
+
+  it("what fails after the send never says that nothing was sent", async () => {
+    await releasable();
+    const op = await prepareRelease();
+    escrow.failNextSubmit("throw");
+    const failed = await release(op).catch((e: unknown) => e);
+    expect(failed).toBeInstanceOf(Error);
+    expect((failed as AppError).details?.["sent"]).toBeUndefined();
+  });
+});
+
+describe("a transaction Stellar refused over its signature", () => {
+  const release = (op: { opId: string; unsignedXdr: string }) =>
+    confirmReleaseOp({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn);
+
+  it.each([
+    ["another-account", /^the wallet signed with another account/],
+    ["too-few", /^this account needs more than one signature/],
+  ] as const)("%s: the funder reads the cause, not the provider's error", async (gap, said) => {
+    await releasable();
+    const op = await prepareRelease();
+    escrow.signatures = gap;
+    escrow.failNextSubmit("refused");
+    await expect(release(op)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(said), details: { reason: "signature" } });
+    const row = await opRow(op.opId);
+    expect(row).toMatchObject({ status: "failed", error: expect.stringMatching(said) });
+    expect(row.error).toContain("Stellar refused it and nothing was changed");
+    // The next press builds a fresh one.
+    escrow.signatures = null;
+    await release(await prepareRelease());
+    expect((await payout("pay_1")).status).toBe("released");
+  });
+
+  it("a copy with the missing signature that lands from elsewhere is still found by the next press", async () => {
+    await releasable();
+    const op = await prepareRelease();
+    escrow.signatures = "too-few";
+    escrow.failNextSubmit("lands-late");
+    await expect(release(op)).rejects.toMatchObject({ details: { reason: "signature" } });
+    escrow.landLate();
+    await expect(prepareRelease()).rejects.toMatchObject({ details: { reason: "confirmed", txHash: txHashOf(op.unsignedXdr) } });
+    expect((await payout("pay_1")).status).toBe("released");
+  });
+
+  it("enough signatures, or an account nobody could read: the refusal stays what it was", async () => {
+    await releasable();
+    const op = await prepareRelease();
+    escrow.failNextSubmit("refused");
+    await expect(release(op)).rejects.toMatchObject(REFUSED);
+
+    const again = await prepareRelease();
+    vi.spyOn(escrow, "signatureGap").mockRejectedValue(new Error("Horizon answered 503"));
+    escrow.failNextSubmit("refused");
+    await expect(release(again)).rejects.toMatchObject(REFUSED);
+    expect(await opRow(again.opId)).toMatchObject({ status: "failed", error: "the network refused the transaction" });
+  });
+
+  it("the account is not read for a step that went through", async () => {
+    await releasable();
+    const asked = vi.spyOn(escrow, "signatureGap");
+    await release(await prepareRelease());
+    expect(asked).not.toHaveBeenCalled();
   });
 });
 
@@ -494,6 +672,17 @@ describe("concurrency", () => {
     const rejected = results.find((r) => r.status === "rejected");
     expect(rejected?.status === "rejected" ? rejected.reason : undefined).toMatchObject({ code: "CONFLICT" });
     expect(await conn.select().from(escrowOps).where(eq(escrowOps.kind, "release"))).toHaveLength(1);
+  });
+
+  it("concurrent confirms of one release: one sends it, the other is told it is in progress", async () => {
+    await releasable();
+    const op = await prepareRelease();
+    const before = escrow.submits;
+    const confirm = () => confirmReleaseOp({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: FUNDER }, escrow, conn);
+    const results = await Promise.allSettled([confirm(), confirm()]);
+    expect(escrow.submits - before).toBe(1);
+    expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: { code: "CONFLICT", details: { reason: "in-progress" } } });
   });
 
   /** Holds the next submit until `release()` is called; `entered` resolves once the row is claimed. */
@@ -529,7 +718,7 @@ describe("concurrency", () => {
     const { again, late, hold, op } = await reusedWhileSubmitting();
     escrow.failNextSubmit("throw");
     hold.release();
-    await expect(late).rejects.toThrow(/timed out/);
+    await expect(late).rejects.toMatchObject(STILL_OPEN);
     const row = await opRow(op.opId);
     expect(row.status).toBe("submitted");
     expect((row.payload as { unsignedHash: string }).unsignedHash).toBe(txHashOf(again.unsignedXdr));
@@ -538,7 +727,7 @@ describe("concurrency", () => {
   it("a late landing submit does not overwrite the reused op", async () => {
     const { again, late, hold, op, payoutId } = await reusedWhileSubmitting();
     hold.release();
-    await expect(late).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/changed concurrently/) });
+    await expect(late).rejects.toMatchObject({ code: "CONFLICT", message: CHANGED });
     const row = await opRow(op.opId);
     expect(row.status).toBe("submitted");
     expect((row.payload as { unsignedHash: string }).unsignedHash).toBe(txHashOf(again.unsignedXdr));
@@ -550,42 +739,63 @@ describe("server-signed ops run at most once", () => {
   const keyParts = ["append", CAMPAIGN, "sub_1"];
   const kind = "append_milestones" as const;
 
-  /** A server op whose effect is "on chain" once `run` has succeeded (or `landed` is set). */
-  function serverOp(opts: { failFirst?: "before-landing" | "after-landing"; delayMs?: number } = {}) {
-    const state = { runs: 0, landed: false };
-    const run = async () => {
+  type Mode =
+    /** Nothing is sent: the provider refused to build it. */
+    | "not-sent"
+    /** Sent and landed. */
+    | "ok"
+    /** Sent and landed, the reply lost. */
+    | "reply-lost"
+    /** Sent, the reply lost, never landed. */
+    | "never-landed"
+    /** Sent and accepted, never landed. */
+    | "accepted-only";
+
+  /** A server op: `modes` says how each run goes, `ok` past the list. Its effect shows once a run landed and `visible` holds. */
+  function serverOp(modes: Mode[] = [], opts: { delayMs?: number } = {}) {
+    const state = { runs: 0, landed: false, visible: true };
+    const hash = (n: number) => String(n).repeat(64);
+    const run = async (beforeSend: RecordSend) => {
+      const mode = modes[state.runs] ?? "ok";
       state.runs += 1;
+      const txHash = hash(state.runs);
       if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs));
-      if (state.runs === 1 && opts.failFirst === "before-landing") throw new Error("boom");
-      state.landed = true;
-      if (state.runs === 1 && opts.failFirst === "after-landing") throw new Error("timed out");
-      return { txHash: `tx_${state.runs}` };
+      if (mode === "not-sent") throw new Error("boom");
+      await beforeSend(txHash, null);
+      if (mode === "ok" || mode === "reply-lost") {
+        escrow.landed.add(txHash);
+        state.landed = true;
+      }
+      if (mode === "reply-lost" || mode === "never-landed") throw new Error("timed out");
+      return { txHash };
     };
-    const call = () => recordServerOp({ campaignId: CAMPAIGN, kind, keyParts, run, verify: async () => state.landed }, conn);
-    return { state, call };
+    const call = () => recordServerOp({ campaignId: CAMPAIGN, kind, keyParts, run, verify: async () => state.landed && state.visible }, escrow, conn);
+    return { state, call, hash };
   }
 
-  async function stageSubmitted(ms: number) {
-    await conn.insert(escrowOps).values({ id: "op_x", campaignId: CAMPAIGN, kind, idempotencyKey: idempotencyKey(keyParts), payload: {}, status: "submitted" });
+  const only = async () => (await conn.select().from(escrowOps))[0];
+
+  async function stageSubmitted(ms: number, sent?: string[]) {
+    await conn.insert(escrowOps).values({ id: "op_x", campaignId: CAMPAIGN, kind, idempotencyKey: idempotencyKey(keyParts), payload: sent ? { sent } : {}, status: "submitted" });
     await age("op_x", "submitted", ms);
   }
 
   it("returns the recorded hash on retry without running again", async () => {
     const op = serverOp();
     await op.call();
-    await expect(op.call()).resolves.toEqual({ txHash: "tx_1" });
+    await expect(op.call()).resolves.toEqual({ txHash: op.hash(1) });
     expect(op.state.runs).toBe(1);
   });
 
   it("in flight: conflict, run not called", async () => {
     await stageSubmitted(1_000);
     const op = serverOp();
-    await expect(op.call()).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/in progress/) });
+    await expect(op.call()).rejects.toMatchObject({ code: "CONFLICT", message: BUSY });
     expect(op.state.runs).toBe(0);
   });
 
   it("concurrent first calls: run executes once, the loser gets 409", async () => {
-    const op = serverOp({ delayMs: 20 });
+    const op = serverOp([], { delayMs: 20 });
     const results = await Promise.allSettled([op.call(), op.call()]);
     expect(op.state.runs).toBe(1);
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
@@ -593,28 +803,86 @@ describe("server-signed ops run at most once", () => {
     expect(rejected?.status === "rejected" ? rejected.reason : undefined).toMatchObject({ code: "CONFLICT" });
   });
 
-  it("a failed op that never landed runs again on retry", async () => {
-    const op = serverOp({ failFirst: "before-landing" });
+  it("the hash is on the row before the transaction is sent", async () => {
+    let atSend: unknown;
+    await recordServerOp(
+      {
+        campaignId: CAMPAIGN,
+        kind,
+        keyParts,
+        run: async (beforeSend) => {
+          await beforeSend("a".repeat(64), 1_900_000_000);
+          atSend = await only();
+          escrow.landed.add("a".repeat(64));
+          return { txHash: "a".repeat(64) };
+        },
+        verify: async () => escrow.landed.has("a".repeat(64)),
+      },
+      escrow,
+      conn,
+    );
+    expect(atSend).toMatchObject({ status: "submitted", payload: { sent: ["a".repeat(64)], until: 1_900_000_000 } });
+  });
+
+  it("a run that sent nothing failed: Horizon is not asked, and the next call runs it", async () => {
+    const op = serverOp(["not-sent"]);
+    const horizon = vi.spyOn(escrow, "txSucceeded");
     await expect(op.call()).rejects.toThrow("boom");
-    await expect(op.call()).resolves.toEqual({ txHash: "tx_2" });
+    expect(await only()).toMatchObject({ status: "failed", error: "boom", txHash: null });
+    expect(horizon).not.toHaveBeenCalled();
+    await expect(op.call()).resolves.toEqual({ txHash: op.hash(2) });
     expect(op.state.runs).toBe(2);
   });
 
-  it("run throws after landing: confirmed, never run again", async () => {
-    const op = serverOp({ failFirst: "after-landing" });
-    await expect(op.call()).resolves.toEqual({ txHash: "" });
-    expect(await opRow((await conn.select().from(escrowOps))[0]?.id ?? "")).toMatchObject({ status: "confirmed" });
-    await expect(op.call()).resolves.toEqual({ txHash: "" });
+  it("a run whose reply was lost after landing: confirmed under its own hash, never run again", async () => {
+    const op = serverOp(["reply-lost"]);
+    await expect(op.call()).resolves.toEqual({ txHash: op.hash(1) });
+    expect(await only()).toMatchObject({ status: "confirmed", txHash: op.hash(1) });
+    await expect(op.call()).resolves.toEqual({ txHash: op.hash(1) });
     expect(op.state.runs).toBe(1);
   });
 
-  it("run returns but the effect is not visible: failed, ESCROW", async () => {
-    const res = recordServerOp({ campaignId: CAMPAIGN, kind, keyParts, run: async () => ({ txHash: "tx_p" }), verify: async () => false }, conn);
-    await expect(res).rejects.toMatchObject({ code: "ESCROW", message: "effect not visible on chain" });
-    expect((await conn.select().from(escrowOps))[0]).toMatchObject({ status: "failed", txHash: "tx_p" });
+  it("a run Stellar does not show is left open, and the next call looks it up and runs it", async () => {
+    const op = serverOp(["never-landed", "accepted-only"]);
+    const errors = vi.spyOn(log, "error").mockImplementation(() => {});
+    await expect(op.call()).rejects.toMatchObject({ ...STILL_OPEN, details: { reason: "unresolved", txHash: op.hash(1) } });
+    expect(errors.mock.calls).toEqual([["server escrow op left open", expect.objectContaining({ txHash: op.hash(1), err: STILL_OPEN.message, answer: "timed out" })]]);
+    expect(await only()).toMatchObject({ status: "submitted", error: STILL_OPEN.message, payload: { sent: [op.hash(1)] } });
+    await expect(op.call()).rejects.toMatchObject(STILL_OPEN);
+    await expect(op.call()).resolves.toEqual({ txHash: op.hash(3) });
+    expect((await only())?.payload).toEqual({ sent: [op.hash(1), op.hash(2), op.hash(3)], until: null });
   });
 
-  it("verifier error before a re-run: retryable conflict, run not called, row untouched", async () => {
+  it("landed but not visible: left open and not run again, then confirmed under the hash that landed", async () => {
+    const op = serverOp();
+    op.state.visible = false;
+    await expect(op.call()).rejects.toMatchObject({ code: "CONFLICT", details: { reason: "unresolved" } });
+    expect(await only()).toMatchObject({ status: "submitted", error: expect.stringMatching(/approve transaction landed .* does not show it yet/) });
+    // Asked again at once: the row says it is open, not that somebody else is sending.
+    await expect(op.call()).rejects.toMatchObject({ details: { reason: "unresolved" } });
+    op.state.visible = true;
+    await expect(op.call()).resolves.toEqual({ txHash: op.hash(1) });
+    expect(op.state.runs).toBe(1);
+    expect(await only()).toMatchObject({ status: "confirmed", error: null });
+  });
+
+  it("nobody can say whether it landed: left open; the next call asks first and runs only once told no", async () => {
+    const op = serverOp(["never-landed"]);
+    const horizon = vi.spyOn(escrow, "txSucceeded").mockRejectedValue(new Error("503"));
+    await expect(op.call()).rejects.toMatchObject({ details: { reason: "unresolved" }, message: expect.stringMatching(/could not be asked/) });
+    await expect(op.call()).rejects.toMatchObject({ code: "CONFLICT", message: "could not read chain state; retry" });
+    expect(op.state.runs).toBe(1);
+    horizon.mockRestore();
+    await expect(op.call()).resolves.toEqual({ txHash: op.hash(2) });
+  });
+
+  it("an effect that is there needs no word from Horizon", async () => {
+    vi.spyOn(escrow, "txSucceeded").mockRejectedValue(new Error("503"));
+    const op = serverOp(["ok"]);
+    await expect(op.call()).resolves.toEqual({ txHash: op.hash(1) });
+  });
+
+  it("chain not readable before a re-run: retryable conflict, run not called, row untouched", async () => {
     await stageSubmitted(STALE_SUBMITTED_MS + 1_000);
     const before = await opRow("op_x");
     let runs = 0;
@@ -629,6 +897,7 @@ describe("server-signed ops run at most once", () => {
         },
         verify: () => Promise.reject(new Error("read failed")),
       },
+      escrow,
       conn,
     );
     await expect(call).rejects.toMatchObject({ code: "CONFLICT", message: "could not read chain state; retry" });
@@ -636,42 +905,73 @@ describe("server-signed ops run at most once", () => {
     expect(await opRow("op_x")).toEqual(before);
   });
 
-  it("taken over while running: the first caller records nothing and gets a conflict", async () => {
-    let landed = false;
+  it("taken over before it sent: nothing goes out, nothing is recorded, conflict", async () => {
+    const sent = vi.fn();
     const call = recordServerOp(
       {
         campaignId: CAMPAIGN,
         kind,
         keyParts,
-        run: async () => {
+        run: async (beforeSend) => {
           // A second caller's stale takeover re-claims the row mid-run.
           await conn.update(escrowOps).set({ updatedAt: new Date(Date.now() + 5_000) }).where(eq(escrowOps.idempotencyKey, idempotencyKey(keyParts)));
-          landed = true;
-          return { txHash: "tx_first" };
+          await beforeSend("a".repeat(64), null);
+          sent();
+          return { txHash: "a".repeat(64) };
         },
-        verify: async () => landed,
+        verify: async () => false,
       },
+      escrow,
       conn,
     );
-    await expect(call).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/changed concurrently/) });
-    expect((await conn.select().from(escrowOps))[0]).toMatchObject({ status: "submitted", txHash: null });
+    await expect(call).rejects.toMatchObject({ code: "CONFLICT", message: CHANGED });
+    expect(sent).not.toHaveBeenCalled();
+    expect(await only()).toMatchObject({ status: "submitted", txHash: null, payload: {} });
   });
 
-  it("stale submitted row that landed: reconciled as confirmed, no re-run", async () => {
+  it("stale submitted row that landed: reconciled as confirmed under the hash kept before the send, no re-run", async () => {
+    const op = serverOp();
+    await stageSubmitted(STALE_SUBMITTED_MS + 1_000, [op.hash(8), op.hash(9)]);
+    escrow.landed.add(op.hash(9));
+    op.state.landed = true;
+    await expect(op.call()).resolves.toEqual({ txHash: op.hash(9) });
+    expect(op.state.runs).toBe(0);
+    expect(await opRow("op_x")).toMatchObject({ status: "confirmed", txHash: op.hash(9) });
+  });
+
+  it("that confirms this row alone, and not over what somebody else wrote meanwhile", async () => {
+    const op = serverOp();
+    await stageSubmitted(STALE_SUBMITTED_MS + 1_000, [op.hash(9)]);
+    escrow.landed.add(op.hash(9));
+    op.state.landed = true;
+    await conn.insert(escrowOps).values({ id: "op_else", campaignId: CAMPAIGN, kind, idempotencyKey: "another", payload: {}, status: "submitted" });
+    const before = await opRow("op_else");
+    const asked = vi.spyOn(escrow, "txSucceeded").mockImplementationOnce(async () => {
+      await conn.update(escrowOps).set({ status: "failed", error: "written meanwhile" }).where(eq(escrowOps.id, "op_x"));
+      return true;
+    });
+    await expect(op.call()).rejects.toMatchObject({ code: "CONFLICT", message: BUSY });
+    expect(await opRow("op_x")).toMatchObject({ status: "failed", error: "written meanwhile" });
+    asked.mockRestore();
+    await expect(op.call()).resolves.toEqual({ txHash: op.hash(9) });
+    expect(op.state.runs).toBe(0);
+    expect(await opRow("op_else")).toEqual(before);
+  });
+
+  it("a row from before hashes were kept, its effect on chain: confirmed without one", async () => {
     await stageSubmitted(STALE_SUBMITTED_MS + 1_000);
     const op = serverOp();
     op.state.landed = true;
     await expect(op.call()).resolves.toEqual({ txHash: "" });
     expect(op.state.runs).toBe(0);
-    expect(await opRow("op_x")).toMatchObject({ status: "confirmed" });
   });
 
   it("stale submitted row that never landed: claimed and run once", async () => {
     await stageSubmitted(STALE_SUBMITTED_MS + 1_000);
-    const op = serverOp({ delayMs: 20 });
+    const op = serverOp([], { delayMs: 20 });
     const results = await Promise.allSettled([op.call(), op.call()]);
     expect(op.state.runs).toBe(1);
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-    expect(await opRow("op_x")).toMatchObject({ status: "confirmed", txHash: "tx_1" });
+    expect(await opRow("op_x")).toMatchObject({ status: "confirmed", txHash: op.hash(1) });
   });
 });

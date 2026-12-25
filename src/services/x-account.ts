@@ -1,12 +1,12 @@
 import "server-only";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, countDistinct, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { env } from "@/config/env";
 import { db, type Db } from "@/db/client";
-import { accounts, campaigns, decisions, submissions, xAccountLinks, xAccounts } from "@/db/schema";
+import { accounts, campaigns, decisions, submissions, xAccountLinks, xAccounts, type Submission } from "@/db/schema";
 import { pubkeySchema } from "@/domain/wallet-auth";
-import { returnSlugSchema, xUserIdSchema, type XOutcome } from "@/domain/x-connect";
+import { campaignOf, returnSlugSchema, WELCOME_RETURN, xReturn, xUserIdSchema, type XOutcome, type XReturn } from "@/domain/x-connect";
 import { AppError, isAppError, isUniqueViolation } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
@@ -31,6 +31,21 @@ function conflict(reason: XConflict): AppError {
 }
 
 /**
+ * Whether a blocked wallet other than this one holds the X account or held it
+ * before. A block follows the X account: it can be connected to no other
+ * wallet, and enters no campaign from the one it had already moved to.
+ */
+export async function heldByBlocked(pubkey: string, xUserId: string, conn: Db): Promise<boolean> {
+  const rows = await conn
+    .select({ pubkey: xAccountLinks.pubkey })
+    .from(xAccountLinks)
+    .innerJoin(accounts, eq(accounts.pubkey, xAccountLinks.pubkey))
+    .where(and(eq(xAccountLinks.xUserId, xUserId), ne(xAccountLinks.pubkey, pubkey), isNotNull(accounts.blockedAt)))
+    .limit(1);
+  return rows.length > 0;
+}
+
+/**
  * Binds the pair, or does nothing when exactly this pair is already bound.
  * Throws CONFLICT with `details.reason` when either side is bound elsewhere;
  * the database decides, so two racing binds cannot both win. A blocked wallet
@@ -43,16 +58,7 @@ export async function bindXAccount(pubkey: string, xUserId: string, conn: Db = d
     // The history row opens with the binding or not at all.
     await conn.transaction(async (tx) => {
       await assertNotBlocked(pk, tx);
-      // A block follows the X account: one a blocked wallet held, now or before, cannot move to a fresh wallet.
-      const tainted = (
-        await tx
-          .select({ pubkey: xAccountLinks.pubkey })
-          .from(xAccountLinks)
-          .innerJoin(accounts, eq(accounts.pubkey, xAccountLinks.pubkey))
-          .where(and(eq(xAccountLinks.xUserId, id), ne(xAccountLinks.pubkey, pk), isNotNull(accounts.blockedAt)))
-          .limit(1)
-      )[0];
-      if (tainted) throw conflict("x_taken");
+      if (await heldByBlocked(pk, id, tx)) throw conflict("x_taken");
       const [bound] = await tx.insert(xAccounts).values({ pubkey: pk, xUserId: id }).returning({ connectedAt: xAccounts.connectedAt });
       await tx.insert(xAccountLinks).values({ id: newId("xln"), pubkey: pk, xUserId: id, linkedAt: bound?.connectedAt ?? new Date() });
     });
@@ -98,7 +104,7 @@ export async function unbindXAccount(actor: { pubkey: string }, conn: Db = db): 
 
     const busy = (
       await tx
-        .select({ title: campaigns.title })
+        .select({ title: campaigns.title, status: submissions.status })
         .from(submissions)
         .innerJoin(campaigns, eq(campaigns.id, submissions.campaignId))
         .where(
@@ -120,7 +126,10 @@ export async function unbindXAccount(actor: { pubkey: string }, conn: Db = db): 
         )
         .limit(1)
     )[0];
-    if (busy) throw AppError.conflict(`You have a submission in review or awaiting payout in ${busy.title}`);
+    if (busy) {
+      const why = busy.status === "decided" ? "has passed" : busy.status === "rejected" ? "can still get its re-review" : "is in review";
+      throw AppError.conflict(`Your post in ${busy.title} ${why}. You can disconnect X once that campaign is closed`);
+    }
 
     await tx.delete(xAccounts).where(eq(xAccounts.pubkey, pk));
     await tx
@@ -132,13 +141,30 @@ export async function unbindXAccount(actor: { pubkey: string }, conn: Db = db): 
   log.info("x account unbind", { wallet: pk });
 }
 
-/** How many wallets other than `exceptPubkey` the X account has ever been bound to. A count only: no address leaves here. */
-export async function xLinkWalletCount(xUserId: string, exceptPubkey: string, conn: Db = db): Promise<number> {
-  const [row] = await conn
-    .select({ n: countDistinct(xAccountLinks.pubkey) })
-    .from(xAccountLinks)
-    .where(and(eq(xAccountLinks.xUserId, xUserId), ne(xAccountLinks.pubkey, exceptPubkey)));
-  return row?.n ?? 0;
+/**
+ * For each submission, by its id, how many wallets other than its
+ * contributor's its X account was ever connected to. One read for all of them.
+ * A count only: no address leaves here.
+ */
+export async function otherWalletsOfX(
+  rows: readonly Pick<Submission, "id" | "xUserId" | "contributorPubkey">[],
+  conn: Db = db,
+): Promise<Map<string, number>> {
+  const xIds = [...new Set(rows.flatMap((r) => (r.xUserId === null ? [] : [r.xUserId])))];
+  const walletsByX = new Map<string, Set<string>>();
+  if (xIds.length > 0) {
+    const links = await conn
+      .selectDistinct({ xUserId: xAccountLinks.xUserId, pubkey: xAccountLinks.pubkey })
+      .from(xAccountLinks)
+      .where(inArray(xAccountLinks.xUserId, xIds));
+    for (const l of links) walletsByX.set(l.xUserId, (walletsByX.get(l.xUserId) ?? new Set()).add(l.pubkey));
+  }
+  return new Map(
+    rows.map((r) => {
+      const wallets = r.xUserId === null ? undefined : walletsByX.get(r.xUserId);
+      return [r.id, wallets ? wallets.size - (wallets.has(r.contributorPubkey) ? 1 : 0) : 0];
+    }),
+  );
 }
 
 // ---- flow state --------------------------------------------------------------
@@ -150,6 +176,11 @@ export async function xLinkWalletCount(xUserId: string, exceptPubkey: string, co
  * by the callback clearing the cookie, not by a used-flow record: a request
  * replaying a copied cookie would pass these checks and reach X, where the
  * single-use authorization code stops it.
+ *
+ * `state` also carries where to return, signed, because X may open the
+ * callback in another browser than the one that holds the cookie. It is read
+ * for that redirect only. Without the cookie nothing is ever bound: anyone can
+ * be sent a link with a valid `state`.
  */
 export const FLOW_COOKIE = "pw_x_flow";
 /** How long a started flow may be finished. */
@@ -161,11 +192,15 @@ export const FLOW_TTL_SECONDS = 10 * 60;
  */
 const FLOW_COOKIE_MAX_AGE_SECONDS = 60 * 60;
 
+/** The longest `state` sent and accepted: the random part, the return target and its signature. X allows 500. */
+const STATE_MAX = 200;
+
 const flowSchema = z.object({
-  st: z.string().min(32).max(64),
+  st: z.string().min(32).max(STATE_MAX),
   cv: z.string().min(43).max(128),
   pk: pubkeySchema,
   slug: returnSlugSchema,
+  next: z.string().optional(),
   exp: z.number().int(),
 });
 type Flow = z.infer<typeof flowSchema>;
@@ -176,11 +211,12 @@ export function flowCookieOptions(): { httpOnly: true; secure: boolean; sameSite
 }
 
 /**
- * Signed with a key derived from SESSION_SECRET for this purpose alone, so a
- * session token never verifies as flow state and flow state never as a session.
+ * Signed with a key derived from SESSION_SECRET for one purpose alone, so a
+ * session token never verifies as flow state, flow state never as a session,
+ * and a return target from `state` never as a flow.
  */
-function sign(body: string): string {
-  const key = createHmac("sha256", env.SESSION_SECRET).update("proofwork:x-flow:v1").digest();
+function sign(body: string, purpose: "x-flow" | "x-return" = "x-flow"): string {
+  const key = createHmac("sha256", env.SESSION_SECRET).update(`proofwork:${purpose}:v1`).digest();
   return createHmac("sha256", key).update(body).digest("base64url");
 }
 
@@ -198,12 +234,19 @@ export interface StartedFlow {
   codeChallenge: string;
 }
 
-export function createFlow(pubkey: string, slug: string, now = Date.now()): StartedFlow {
+/** `state`: random, then the target's slug and, for the welcome flow, the campaign it goes on to, then a signature over all of it. */
+function newState({ slug, next }: XReturn): string {
+  const body = [randomBytes(32).toString("base64url"), slug, campaignOf(next)].filter((part) => part !== null).join(".");
+  return `${body}.${sign(body, "x-return")}`;
+}
+
+export function createFlow(pubkey: string, slug: string, now = Date.now(), next?: string): StartedFlow {
+  const target = xReturn(returnSlugSchema.parse(slug), next);
   const flow: Flow = {
-    st: randomBytes(32).toString("base64url"),
+    st: newState(target),
     cv: randomBytes(32).toString("base64url"),
     pk: pubkeySchema.parse(pubkey),
-    slug: returnSlugSchema.parse(slug),
+    ...target,
     exp: Math.floor(now / 1000) + FLOW_TTL_SECONDS,
   };
   const body = Buffer.from(JSON.stringify(flow)).toString("base64url");
@@ -230,9 +273,21 @@ function readFlow(token: string | undefined): Flow | null {
   return parsed.success ? parsed.data : null;
 }
 
-/** The campaign a signed flow cookie returns to, for answers given before the flow is checked. */
-export function flowSlug(token: string | undefined): string | null {
-  return readFlow(token)?.slug ?? null;
+/** Where a signed flow cookie returns to, for answers given before the flow is checked. */
+export function flowTarget(token: string | undefined): XReturn | null {
+  const flow = readFlow(token);
+  return flow ? xReturn(flow.slug, flow.next) : null;
+}
+
+/** Where a `state` this server signed returns to. For the redirect alone: it proves nothing about who came back. */
+export function stateTarget(state: string | undefined): XReturn | null {
+  const parts = state?.split(".") ?? [];
+  if (parts.length < 3 || parts.length > 4) return null;
+  const sig = parts.pop() ?? "";
+  if (!sameString(sig, sign(parts.join("."), "x-return"))) return null;
+  const [, slug = "", campaign] = parts;
+  if (!returnSlugSchema.safeParse(slug).success) return null;
+  return slug === WELCOME_RETURN && campaign ? { slug, next: `/c/${campaign}#submit` } : { slug };
 }
 
 /**
@@ -254,11 +309,12 @@ export function verifyFlow(
 
 // ---- the two steps -------------------------------------------------------------
 
-export const connectQuerySchema = z.object({ slug: returnSlugSchema });
+/** `next` is judged by `xReturn`: one it refuses is dropped, never a reason not to connect. `wallet` is the one the page with the link shows. */
+export const connectQuerySchema = z.object({ slug: returnSlugSchema, wallet: z.string().optional(), next: z.string().optional() });
 
 /** What X sends back: `code` and `state` on approval, `error` and `state` otherwise. */
 export const callbackQuerySchema = z.object({
-  state: z.string().min(1).max(200).optional(),
+  state: z.string().min(1).max(STATE_MAX).optional(),
   code: z.string().min(1).max(2000).optional(),
   error: z.string().min(1).max(100).optional(),
 });
@@ -279,11 +335,12 @@ export type Started =
   | { to: "x"; url: string; flowToken: string }
   | { to: "campaign"; outcome: XOutcome };
 
-/** Step 1: send a signed-in wallet to X, or say why not. `x` is null when X is not configured. */
-export function startConnect(input: { pubkey: string | null; slug: string; x: XPort | null; now?: number }): Started {
+/** Step 1: send a signed-in wallet to X, or say why not. `shown` is the wallet the page showed, `x` is null when X is not configured. */
+export function startConnect(input: { pubkey: string | null; shown?: string | undefined; slug: string; next?: string; x: XPort | null; now?: number }): Started {
   if (!input.pubkey) return { to: "campaign", outcome: "signin" };
+  if (input.shown !== undefined && input.shown !== input.pubkey) return { to: "campaign", outcome: "other_wallet" };
   if (!input.x) return { to: "campaign", outcome: "unavailable" };
-  const flow = createFlow(input.pubkey, input.slug, input.now);
+  const flow = createFlow(input.pubkey, input.slug, input.now, input.next);
   return { to: "x", url: input.x.authorizeUrl({ state: flow.state, codeChallenge: flow.codeChallenge }), flowToken: flow.token };
 }
 
@@ -312,13 +369,16 @@ export interface FinishInput {
 /**
  * Step 2: X sent the contributor back. Binds only when the flow state holds
  * for the session wallet, the wallet is not blocked and X names the account;
- * X is not called otherwise. `slug` is null when no cookie of ours says where
- * the flow started.
+ * X is not called otherwise. `slug` is null when neither a cookie nor a
+ * `state` of ours says where the flow started. With such a `state` and no
+ * cookie the flow belongs to another browser, and `elsewhere` says so.
  */
-export async function finishConnect(input: FinishInput): Promise<{ slug: string | null; outcome: XOutcome }> {
-  const slug = flowSlug(input.flowToken);
-  const done = (outcome: XOutcome) => ({ slug, outcome });
+export async function finishConnect(input: FinishInput): Promise<{ slug: string | null; next?: string; outcome: XOutcome }> {
+  const held = flowTarget(input.flowToken);
+  const target = held ?? stateTarget(input.query.state);
+  const done = (outcome: XOutcome) => ({ ...(target ?? { slug: null }), outcome });
 
+  if (!held && target) return done("elsewhere");
   if (!input.pubkey) return done("signin");
   const flow = verifyFlow(input.flowToken, { pubkey: input.pubkey, state: input.query.state }, input.now);
   if (!flow) return done("retry");

@@ -3,12 +3,15 @@ import Link from "next/link";
 import { ReviewQueue } from "@/components/review-queue";
 import { SignedOut } from "@/components/signed-out";
 import { buttonClasses } from "@/components/ui/button";
+import { BlockedReviewer } from "@/components/workspace/blocked-wallet";
 import { ax, Label } from "@/components/workspace/kit";
 import { PageHeader } from "@/components/workspace/page-header";
+import { sealedDualReviewEnabled } from "@/config/env";
+import { db } from "@/db/client";
 import { requestNow } from "@/lib/clock";
 import { currentUser } from "@/lib/current-user";
-import { reviewLogCampaigns, reviewQueue } from "@/services/review";
-import { sealedDualReviewEnabled } from "@/config/env";
+import { blockState } from "@/services/moderation";
+import { QUEUE_LIMIT, reviewLogCampaigns, reviewQueue } from "@/services/review";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Review" };
@@ -20,7 +23,12 @@ export default async function ReviewPage() {
   // Campaign-scoped reviewers have no global role but may still download their campaigns' logs.
   const logs = await reviewLogCampaigns(user);
   const reviewer = user.roles.has("reviewer");
-  const queue = reviewer ? await reviewQueue() : [];
+  // The role stays with a blocked wallet, and every decision it sends is refused.
+  const block = reviewer ? await blockState(user.pubkey, db) : null;
+  const waiting = reviewer && !block ? await reviewQueue(user) : [];
+  const queue = waiting.slice(0, QUEUE_LIMIT);
+  // One object per campaign, as the service returns them: React then sends each brief once.
+  const campaigns = new Map(queue.map((q) => [q.campaign.id, { ...q.campaign, deadlineAt: q.campaign.deadlineAt.toISOString(), createdAt: q.campaign.createdAt.toISOString() }]));
   const now = requestNow();
 
   return (
@@ -43,18 +51,24 @@ export default async function ReviewPage() {
         </div>
       ) : null}
 
-      {reviewer ? (
+      {block ? (
+        <BlockedReviewer reason={block.reason} />
+      ) : reviewer ? (
         <ReviewQueue
           now={now}
+          more={waiting.length > QUEUE_LIMIT}
           items={queue.map((q) => ({
             submissionId: q.submissionId,
             shortId: q.shortId,
             workUrl: q.workUrl,
             submittedAt: q.submittedAt.toISOString(),
             status: q.status,
-            campaign: { ...q.campaign, deadlineAt: q.campaign.deadlineAt.toISOString() },
+            postedAt: q.postedAt?.toISOString() ?? null,
+            campaign: campaigns.get(q.campaign.id)!,
             priorDecision: q.priorDecision ? { outcome: q.priorDecision.outcome, reasonCode: q.priorDecision.reasonCode, note: q.priorDecision.note } : null,
             sharedFundingCount: q.sharedFundingCount,
+            funderCreatedWallet: q.funderCreatedWallet,
+            removedPaidPosts: q.removedPaidPosts,
             postMissingSince: q.postMissingSince?.toISOString() ?? null,
             postHiddenSince: q.postHiddenSince?.toISOString() ?? null,
             postLatestId: q.postLatestId,

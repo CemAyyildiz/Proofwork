@@ -11,13 +11,13 @@ function healthy(over: Partial<HealthProbes> = {}, minXlm = 10): HealthProbes {
   return {
     database: async () => undefined,
     appliedMigration: async () => 2000,
-    expectedMigration: { when: 2000, tag: "0022_job_run" },
-    migrationTags: new Map([
-      [1000, "0021_post_hidden"],
-      [2000, "0022_job_run"],
-    ]),
+    journal: [
+      { when: 1000, tag: "0021_post_hidden" },
+      { when: 2000, tag: "0022_job_run" },
+    ],
     redis: async () => undefined,
     horizon: async () => undefined,
+    sorobanRpc: async () => "ok",
     trustlessWork: async () => "ok",
     accounts: [
       { label: "platform-admin", pubkey: ADMIN, minXlm },
@@ -26,6 +26,8 @@ function healthy(over: Partial<HealthProbes> = {}, minXlm = 10): HealthProbes {
     ],
     spendableXlm: async () => "120.5",
     lastSweep: async () => new Date(NOW.getTime() - 10 * 60_000),
+    lastRefusal: async () => null,
+    lastXAnswer: async () => null,
     now: () => NOW,
     timeoutMs: 50,
     ...over,
@@ -48,11 +50,14 @@ describe("checkHealth", () => {
       "schema",
       "redis",
       "horizon",
+      "soroban-rpc",
       "trustless-work",
       "balance:platform-admin",
       "balance:platform-ops",
       "balance:decision-ledger",
       "post-sweep",
+      "escrow-guard",
+      "x",
     ]);
     expect(r.components.every((c) => c.status === "ok")).toBe(true);
   });
@@ -61,6 +66,7 @@ describe("checkHealth", () => {
     ["the database", { database: fail }, "database"],
     ["Redis", { redis: fail }, "redis"],
     ["Horizon", { horizon: fail }, "horizon"],
+    ["the Soroban RPC", { sorobanRpc: fail }, "soroban-rpc"],
     ["Trustless Work", { trustlessWork: fail }, "trustless-work"],
     ["the schema read", { appliedMigration: fail }, "schema"],
     ["the sweep read", { lastSweep: fail }, "post-sweep"],
@@ -120,12 +126,12 @@ describe("checkHealth", () => {
     const low = await checkHealth(healthy({ spendableXlm: async (k) => (k === OPS ? "9.9999999" : "500") }));
     expect(low.ok).toBe(false);
     expect(low.components.filter((c) => c.status === "down").map((c) => c.name)).toEqual(["balance:platform-ops"]);
-    expect(low.components.find((c) => c.name === "balance:platform-ops")?.detail).toBe("GOPS…BBBB has 9.9999999 XLM free, threshold 10");
+    expect(low.components.find((c) => c.name === "balance:platform-ops")?.detail).toBe(`${OPS} has 9.9999999 XLM free, threshold 10`);
 
     expect((await checkHealth(healthy({ spendableXlm: async () => "10" }))).ok).toBe(true);
 
     const missing = await checkHealth(healthy({ spendableXlm: async (k) => (k === LEDGER ? null : "500") }));
-    expect(missing.components.find((c) => c.name === "balance:decision-ledger")?.status).toBe("down");
+    expect(missing.components.find((c) => c.name === "balance:decision-ledger")).toEqual({ name: "balance:decision-ledger", status: "down", detail: `${LEDGER} does not exist on the network` });
   });
 
   it("holds each account to its own threshold", async () => {
@@ -148,6 +154,44 @@ describe("checkHealth", () => {
     expect((await find(healthy({ appliedMigration: async () => null }), "schema"))?.status).toBe("down");
   });
 
+  it("is down when the Soroban RPC serves another network, and says so", async () => {
+    expect(await find(healthy({ sorobanRpc: async () => "other-network" }), "soroban-rpc")).toEqual({
+      name: "soroban-rpc",
+      status: "down",
+      detail: "serves another network than this deployment",
+    });
+  });
+
+  it("is down for a day after the guard refused a transaction built by Trustless Work, naming the step and the check", async () => {
+    const at = (ms: number, summary: unknown = { op: "deploy", check: "wrong contract" }) => healthy({ lastRefusal: async () => ({ at: new Date(NOW.getTime() - ms), summary }) });
+    const day = 24 * 3_600_000;
+    expect(await find(at(35 * 60_000), "escrow-guard")).toEqual({ name: "escrow-guard", status: "down", detail: "refused a transaction 35 min ago: deploy, wrong contract" });
+    expect((await checkHealth(at(day - 1))).ok).toBe(false);
+    expect((await checkHealth(at(day))).ok).toBe(true);
+    // A row whose summary is not the expected shape still counts: the refusal happened.
+    expect(await find(at(60_000, {}), "escrow-guard")).toMatchObject({ status: "down", detail: "refused a transaction 1 min ago" });
+    expect(await find(healthy(), "escrow-guard")).toEqual({ name: "escrow-guard", status: "ok", detail: "nothing refused in the last day" });
+  });
+
+  it("is down while X refuses the app's look-ups, from the last known answer and without asking X", async () => {
+    const at = (summary: unknown) => healthy({ lastXAnswer: async () => ({ at: new Date(NOW.getTime() - 3 * 3_600_000), summary }) });
+    const failedAt = new Date(NOW.getTime() - 12 * 60_000).toISOString();
+    for (const status of [401, 402, 403]) {
+      expect(await find(at({ answer: "found", failedAt, failure: `status ${status}` }), "x")).toEqual({
+        name: "x",
+        status: "down",
+        detail: `X refused the last look-up 12 min ago (status ${status})`,
+      });
+    }
+    // Busy or briefly away: the next look-up may work, and a sweep that keeps failing turns its own component down.
+    for (const failure of ["status 429", "status 503", "unreachable", "body"]) {
+      expect(await find(at({ answer: "found", failedAt, failure }), "x")).toEqual({ name: "x", status: "ok", detail: `no answer 12 min ago (${failure}), not a refusal` });
+    }
+    expect(await find(at({ answer: "found" }), "x")).toEqual({ name: "x", status: "ok", detail: "last answered 180 min ago" });
+    expect(await find(healthy(), "x")).toEqual({ name: "x", status: "ok", detail: "no look-up recorded yet" });
+    expect(await find(healthy({ lastXAnswer: null }), "x")).toEqual({ name: "x", status: "skipped", detail: "no X credentials set" });
+  });
+
   it("skips Redis and the sweep where the deployment has none, without failing", async () => {
     const r = await checkHealth(healthy({ redis: null, lastSweep: null }));
     expect(r.ok).toBe(true);
@@ -163,7 +207,7 @@ describe("checkCore", () => {
       called = true;
       throw new Error("must not be called");
     };
-    const r = await checkCore(healthy({ horizon: touch, trustlessWork: touch, spendableXlm: touch, lastSweep: touch, redis: touch }));
+    const r = await checkCore(healthy({ horizon: touch, sorobanRpc: touch, trustlessWork: touch, spendableXlm: touch, lastSweep: touch, lastRefusal: touch, lastXAnswer: touch, redis: touch }));
     expect(r.ok).toBe(true);
     expect(r.components.map((c) => c.name)).toEqual(["database", "schema"]);
     expect(called).toBe(false);

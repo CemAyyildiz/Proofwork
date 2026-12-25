@@ -2,7 +2,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { Redis } from "@upstash/redis";
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { cronSecret, env, healthMinXlm } from "@/config/env";
+import { cronSecret, env, healthMinXlm, xConfig } from "@/config/env";
+import { NETWORKS } from "@/config/network";
 import { db } from "@/db/client";
 import journal from "@/db/migrations/meta/_journal.json";
 import { getPlatformKeys, getTrustlessWork } from "@/escrow";
@@ -11,7 +12,8 @@ import { clientIp, errorResponse } from "@/lib/http";
 import { log } from "@/lib/logger";
 import { enforce, limiters } from "@/lib/ratelimit";
 import { appliedMigration, checkCore, checkHealth, pingDatabase, type CoreProbes, type HealthReport } from "@/services/health";
-import { lastJobRun } from "@/services/job-run";
+import { lastJobRuns, type JobName } from "@/services/job-run";
+import { probeSorobanRpc } from "@/services/soroban-rpc";
 import { readFunderAccount } from "@/wallet/onboarding";
 
 export const runtime = "nodejs";
@@ -32,19 +34,11 @@ function sameSecret(given: string, secret: string): boolean {
   return timingSafeEqual(digest(given), digest(secret));
 }
 
-/** The newest migration bundled with this build: the database must be at this one or later. */
-function expectedMigration(): { when: number; tag: string } {
-  const last = journal.entries.at(-1);
-  if (!last) throw new Error("migration journal is empty");
-  return { when: last.when, tag: last.tag };
-}
-
 function coreProbes(): CoreProbes {
   return {
     database: () => pingDatabase(db),
     appliedMigration: () => appliedMigration(db),
-    expectedMigration: expectedMigration(),
-    migrationTags: new Map(journal.entries.map((e) => [e.when, e.tag])),
+    journal: journal.entries,
     now: () => new Date(),
     timeoutMs: PROBE_TIMEOUT_MS,
   };
@@ -61,6 +55,8 @@ function runFull(): Promise<HealthReport> {
   const min = healthMinXlm();
   const url = env.UPSTASH_REDIS_REST_URL;
   const token = env.UPSTASH_REDIS_REST_TOKEN;
+  let runs: ReturnType<typeof lastJobRuns> | undefined;
+  const job = async (name: JobName) => (await (runs ??= lastJobRuns(db))).get(name) ?? null;
   return checkHealth({
     ...coreProbes(),
     redis:
@@ -75,6 +71,7 @@ function runFull(): Promise<HealthReport> {
       const res = await fetch(`${env.HORIZON_URL.replace(/\/+$/, "")}/`, { headers: { accept: "application/json" }, signal });
       if (!res.ok) throw new Error(`Horizon answered ${res.status}`);
     },
+    sorobanRpc: (signal) => probeSorobanRpc(env.SOROBAN_RPC_URL, NETWORKS[env.STELLAR_NETWORK].passphrase, { signal }),
     trustlessWork: (signal) => getTrustlessWork().probe(keys.admin, signal),
     accounts: [
       { label: "platform-admin", pubkey: keys.admin, minXlm: min.admin },
@@ -85,7 +82,9 @@ function runFull(): Promise<HealthReport> {
       const a = await readFunderAccount(pubkey, { horizonUrl: env.HORIZON_URL, usdcIssuer: env.USDC_ISSUER, timeoutMs: PROBE_TIMEOUT_MS, fetch: fetchWith(signal) });
       return a.kind === "account" ? a.xlm.spendable : null;
     },
-    lastSweep: cronSecret() === null ? null : () => lastJobRun(db, "post-sweep"),
+    lastSweep: cronSecret() === null ? null : async () => (await job("post-sweep"))?.at ?? null,
+    lastRefusal: () => job("escrow-refused"),
+    lastXAnswer: xConfig() === null ? null : () => job("x-lookup"),
   });
 }
 
@@ -95,16 +94,10 @@ interface Cache {
 }
 const caches: { core?: Cache; full?: Cache } = {};
 
-/** The cached report of `scope` while it is fresh, else undefined. */
-function fresh(scope: "core" | "full"): Promise<HealthReport> | undefined {
-  const c = caches[scope];
-  return c && c.expires > Date.now() ? c.report : undefined;
-}
-
 /** One round of probes per CACHE_MS per instance; concurrent callers share the round in flight. */
 function report(scope: "core" | "full"): Promise<HealthReport> {
-  const hit = fresh(scope);
-  if (hit) return hit;
+  const cached = caches[scope];
+  if (cached && cached.expires > Date.now()) return cached.report;
   const round = scope === "core" ? checkCore(coreProbes()) : runFull();
   const entry = { expires: Date.now() + CACHE_MS, report: round };
   caches[scope] = entry;
@@ -142,29 +135,27 @@ const answer = (body: object, ok: boolean) => NextResponse.json(body, { status: 
 /**
  * GET /api/health. Without an Authorization header, `{ ok }` and nothing
  * else, from the database and schema checks alone: 200 when both are up, 503
- * otherwise, so a public monitor learns no balance, host or version and
- * costs no provider call. A fresh cached answer is returned before the
- * limiter is asked. With `Authorization: Bearer <CRON_SECRET>` (the uptime
- * workflow), every component and its state, limited per address before the
- * secret is compared. Any other Authorization header answers 401.
+ * otherwise, so a public monitor learns no balance, host or version. It is
+ * answered without the rate limiter, whose provider bills each request: the
+ * cache already holds it to one round of the two checks per CACHE_MS and
+ * instance. With `Authorization: Bearer <CRON_SECRET>` (the uptime workflow),
+ * every component and its state, limited per address before the secret is
+ * compared. Any other Authorization header answers 401.
  */
 export async function GET(req: Request): Promise<Response> {
   try {
     const raw = req.headers.get("authorization");
     if (raw === null) {
-      // Served from a fresh round without asking the limiter: a burst costs nothing.
-      const cached = fresh("core");
-      if (!cached) await limit(req);
-      const r = await (cached ?? report("core"));
+      const r = await report("core");
       return answer({ ok: r.ok }, r.ok);
     }
     await limit(req);
     const secret = cronSecret();
     const header = authorization.safeParse(raw);
-    if (secret === null || !header.success || !sameSecret(header.data.slice("Bearer ".length), secret)) throw AppError.unauthenticated();
+    if (secret === null || !header.success || !sameSecret(header.data.slice("Bearer ".length), secret)) throw AppError.unauthenticated("bearer token required");
     const r = await report("full");
     return answer(r, r.ok);
   } catch (e) {
-    return errorResponse(e);
+    return errorResponse(e, req);
   }
 }

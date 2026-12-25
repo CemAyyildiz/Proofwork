@@ -1,18 +1,20 @@
 "use client";
 
-import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { sendJson } from "@/lib/send-json";
+import Link from "next/link";
 import { publicEnv } from "@/config/public-env";
 import { Button } from "@/components/ui/button";
 import { HashChip } from "@/components/ui/hash-chip";
 import { Pill } from "@/components/ui/pill";
+import { RowConfirm } from "./row-confirm";
+import { useAdminAction } from "./use-admin-action";
 
 export interface PendingRequestRow {
   id: string;
   pubkey: string;
   team: string;
   note: string;
+  /** From the wallet's own profile, without the "@". */
+  telegram: string | null;
   requestedAt: string;
 }
 
@@ -38,8 +40,6 @@ export interface AccessLogRow {
   at: string;
 }
 
-type Mutation = { action: "approve" | "reject"; requestId: string } | { action: "revoke"; pubkey: string };
-
 const th = "whitespace-nowrap px-4 py-3 text-left font-mono text-[10.5px] font-medium uppercase tracking-[0.16em] text-white/60 first:pl-6";
 const tdWrap = "px-4 py-4 align-top first:pl-6";
 // `relative` keeps absolutely placed children (the sr-only Revoke header) inside the scroller, so a phone does not scroll the page sideways.
@@ -48,6 +48,10 @@ const h3 = "font-mono text-[11px] font-medium uppercase tracking-[0.18em] text-w
 const empty = "rounded-[22px] border border-dashed border-white/12 px-5 py-7 text-sm text-white/60";
 /** Wallets, times and one-word values stay on one line; a narrow screen scrolls the table sideways instead. */
 const td = `${tdWrap} whitespace-nowrap`;
+
+const pageLink = "text-white/75 underline decoration-white/30 underline-offset-4 hover:text-text";
+/** The admin page on one page of the pending requests, at their section. */
+const requestsPageHref = (page: number | "newest") => `/admin${page === 1 ? "" : `?requests=${page}`}#access-heading`;
 
 function Wallet({ pubkey }: { pubkey: string }) {
   return <HashChip value={pubkey} head={4} tail={4} href={publicEnv.explorerAccountUrl(pubkey)} />;
@@ -62,36 +66,18 @@ export function AdminAccess({
   pending,
   funders,
   log,
-  pendingCut,
+  pendingPage,
   logCut,
 }: {
   pending: PendingRequestRow[];
   funders: FunderAccessRow[];
   log: AccessLogRow[];
-  /** The number of requests shown when more are waiting than the page read; null when all are shown. */
-  pendingCut: number | null;
+  /** Which page of the pending requests `pending` is, how many a page holds and whether more follow; null when all are shown. */
+  pendingPage: { page: number | "newest"; size: number; more: boolean } | null;
   /** The number of entries shown when older ones exist than the page read; null when all are shown. */
   logCut: number | null;
 }) {
-  const router = useRouter();
-  const [busy, setBusy] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  async function run(key: string, body: Mutation) {
-    setBusy(key);
-    setError(null);
-    try {
-      await sendJson("/api/admin/access", body);
-      setConfirming(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "failed");
-    } finally {
-      setBusy(null);
-      // Also after a refusal: it usually means the list on screen is out of date.
-      router.refresh();
-    }
-  }
+  const { busy, error, send } = useAdminAction("/api/admin/access");
 
   return (
     <div className="space-y-12">
@@ -118,14 +104,17 @@ export function AdminAccess({
                   </span>
                 </div>
                 <p className="mt-4 whitespace-pre-wrap break-words text-[15px] leading-relaxed">{r.note}</p>
-                <p className="mt-3 font-mono text-[11.5px] text-black/65">Requested {r.requestedAt}</p>
+                <p className="mt-3 font-mono text-[11.5px] text-black/65">
+                  Requested {r.requestedAt}
+                  {r.telegram ? ` · Telegram @${r.telegram}` : null}
+                </p>
                 <div className="mt-auto flex flex-wrap gap-2.5 pt-5 [&>button:last-child]:border-black/25 [&>button:last-child]:bg-transparent [&>button:last-child]:text-paper-ink [&>button:last-child:hover]:bg-black/5">
                   <Button
                     size="sm"
                     disabled={busy !== null}
                     busy={busy === `approve:${r.id}`}
                     busyLabel="Approving…"
-                    onClick={() => run(`approve:${r.id}`, { action: "approve", requestId: r.id })}
+                    onClick={() => send(`approve:${r.id}`, { action: "approve", requestId: r.id })}
                   >
                     Approve
                   </Button>
@@ -135,7 +124,7 @@ export function AdminAccess({
                     disabled={busy !== null}
                     busy={busy === `reject:${r.id}`}
                     busyLabel="Rejecting…"
-                    onClick={() => run(`reject:${r.id}`, { action: "reject", requestId: r.id })}
+                    onClick={() => send(`reject:${r.id}`, { action: "reject", requestId: r.id })}
                   >
                     Reject
                   </Button>
@@ -144,8 +133,38 @@ export function AdminAccess({
             ))}
           </ul>
         )}
-        {pendingCut !== null ? (
-          <p className="text-[12.5px] text-white/60">Showing the {pendingCut} oldest pending requests. More are waiting and appear as these are decided.</p>
+        {pendingPage !== null ? (
+          <p className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-white/60">
+            {pendingPage.page === "newest" ? (
+              <>
+                <span>Showing the {pending.length} newest pending requests.</span>
+                <Link href={requestsPageHref(1)} className={pageLink}>
+                  Oldest first
+                </Link>
+              </>
+            ) : pendingPage.page === 1 ? (
+              <span>Showing the {pendingPage.size} oldest pending requests.</span>
+            ) : (
+              <>
+                <span>
+                  Showing requests {(pendingPage.page - 1) * pendingPage.size + 1} to {(pendingPage.page - 1) * pendingPage.size + pending.length}, oldest first.
+                </span>
+                <Link href={requestsPageHref(pendingPage.page - 1)} className={pageLink}>
+                  Older requests
+                </Link>
+              </>
+            )}
+            {pendingPage.page !== "newest" && pendingPage.more ? (
+              <Link href={requestsPageHref(pendingPage.page + 1)} className={pageLink}>
+                Newer requests
+              </Link>
+            ) : null}
+            {pendingPage.page !== "newest" ? (
+              <Link href={requestsPageHref("newest")} className={pageLink}>
+                Newest first
+              </Link>
+            ) : null}
+          </p>
         ) : null}
       </section>
 
@@ -175,27 +194,14 @@ export function AdminAccess({
                     <td className={`${tdWrap} min-w-[10rem] font-semibold`}>{f.team ?? <span className="font-normal text-white/60">granted with the script</span>}</td>
                     <td className={td}>{f.grantedAt}</td>
                     <td className="px-4 py-4 pr-6 text-right align-top">
-                      {confirming === f.pubkey ? (
-                        <div className="flex flex-wrap justify-end gap-2.5">
-                          <Button
-                            size="sm"
-                            variant="danger"
-                            disabled={busy !== null}
-                            busy={busy === `revoke:${f.pubkey}`}
-                            busyLabel="Revoking…"
-                            onClick={() => run(`revoke:${f.pubkey}`, { action: "revoke", pubkey: f.pubkey })}
-                          >
-                            Confirm revoke
-                          </Button>
-                          <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => setConfirming(null)}>
-                            Cancel
-                          </Button>
-                        </div>
-                      ) : (
-                        <Button size="sm" variant="danger" disabled={busy !== null} onClick={() => setConfirming(f.pubkey)}>
-                          Revoke
-                        </Button>
-                      )}
+                      <RowConfirm
+                        label="Revoke"
+                        busyLabel="Revoking…"
+                        danger
+                        disabled={busy !== null}
+                        busy={busy === `revoke:${f.pubkey}`}
+                        onConfirm={() => send(`revoke:${f.pubkey}`, { action: "revoke", pubkey: f.pubkey })}
+                      />
                     </td>
                   </tr>
                 ))}
@@ -205,7 +211,7 @@ export function AdminAccess({
         )}
         <p className="text-[12.5px] leading-relaxed text-white/60">
           A revoked wallet can no longer create, deploy or fund a campaign. It keeps final approval, release and close on
-          campaigns it already funded.
+          campaigns it already funded, and can give up one it never funded.
         </p>
       </section>
 

@@ -23,6 +23,8 @@ const livePost: PostAuthorReader = async () => ({ found: true, authorId: "x", la
 const FUNDER = "G_FUNDER";
 const actor = { pubkey: FUNDER, platformAdmin: "G_ADMIN", platformOps: "G_OPS" };
 const CAMPAIGN = "cmp_1";
+/** What a step answers whose transaction Horizon never got to know. */
+const STILL_OPEN = { code: "CONFLICT", message: expect.stringMatching(/transaction was sent, but Stellar does not show it yet/), details: { reason: "unresolved" } };
 
 let conn: Db;
 let close: () => Promise<void>;
@@ -64,8 +66,8 @@ async function deployed(): Promise<string> {
 
 async function funded(): Promise<string> {
   const contractId = await deployed();
-  const f = await prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn);
-  await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, conn);
+  const f = await prepareFund(CAMPAIGN, actor, escrow, openGate(), conn);
+  await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, LIMITS, conn);
   return contractId;
 }
 
@@ -98,11 +100,11 @@ describe("a deploy whose reply is lost", () => {
     expect((await opsOf("deploy")).map((o) => o.status)).toEqual(["submitted"]);
   });
 
-  it("with a predicted contract id that never landed is failed, and the next prepare builds a new deploy", async () => {
+  it("with a predicted contract id that Stellar does not show is left open, and the next prepare builds a new deploy", async () => {
     const d = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
     escrow.failNextSubmit("throw");
-    await expect(confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn)).rejects.toThrow("send-transaction timed out");
-    expect((await opsOf("deploy")).map((o) => o.status)).toEqual(["failed"]);
+    await expect(confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn)).rejects.toMatchObject(STILL_OPEN);
+    expect((await opsOf("deploy")).map((o) => o.status)).toEqual(["submitted"]);
     // The predicted contract was never created: reading it must not block the retry.
     const build = vi.spyOn(escrow, "buildDeploy");
     const again = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
@@ -121,12 +123,13 @@ describe("a deploy whose reply is lost", () => {
     expect(build).toHaveBeenCalledTimes(1);
   });
 
-  it("without a readable contract id that never landed is failed as usual", async () => {
+  it("without a readable contract id that Stellar does not show is left open too, and deployed anew at the next press", async () => {
     escrow.predictDeploy = false;
     const d = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
     escrow.failNextSubmit("throw");
-    await expect(confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn)).rejects.toThrow("send-transaction timed out");
-    expect((await opsOf("deploy")).map((o) => o.status)).toEqual(["failed"]);
+    await expect(confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn)).rejects.toMatchObject(STILL_OPEN);
+    expect((await opsOf("deploy")).map((o) => o.status)).toEqual(["submitted"]);
+    await expect(prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn)).resolves.toMatchObject({ opId: d.opId });
   });
 });
 
@@ -134,16 +137,14 @@ describe("an effect on chain is not a landed transaction", () => {
   it("a deploy whose own transaction Horizon does not report is not confirmed", async () => {
     vi.spyOn(escrow, "txSucceeded").mockResolvedValue(false);
     const d = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
-    await expect(confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn)).rejects.toMatchObject({
-      message: "effect not visible on chain",
-    });
-    expect((await opsOf("deploy")).map((o) => o.status)).toEqual(["failed"]);
+    await expect(confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn)).rejects.toMatchObject(STILL_OPEN);
+    expect((await opsOf("deploy")).map((o) => o.status)).toEqual(["submitted"]);
     expect((await campaign()).escrowContractId).toBeNull();
   });
 
   it("a budget put there by another transaction does not confirm the prepared fund, and no second fund is built", async () => {
     const contractId = await deployed();
-    const f = await prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn);
+    const f = await prepareFund(CAMPAIGN, actor, escrow, openGate(), conn);
     const state = escrow.escrows.get(contractId);
     if (!state) throw new Error("escrow missing");
     const submit = escrow.submit.bind(escrow);
@@ -152,27 +153,43 @@ describe("an effect on chain is not a landed transaction", () => {
       return submit(xdr);
     });
     escrow.failNextSubmit("accept-without-effect");
-    await expect(confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, conn)).rejects.toMatchObject({
-      message: "effect not visible on chain",
-    });
+    await expect(confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, LIMITS, conn)).rejects.toMatchObject(STILL_OPEN);
     expect((await campaign()).fundedAt).toBeNull();
-    expect((await opsOf("fund")).map((o) => [o.status, o.txHash])).toEqual([["failed", null]]);
+    expect((await opsOf("fund")).map((o) => [o.status, o.txHash])).toEqual([["submitted", null]]);
 
     const build = vi.spyOn(escrow, "buildFund");
-    await expect(prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn)).rejects.toMatchObject({
-      code: "CONFLICT",
-      message: expect.stringMatching(/already holds 100 USDC from a transaction this app did not record/),
-    });
+    // As long as the prepared one could still turn up in Horizon, nobody can tell whose money it is.
+    await expect(prepareFund(CAMPAIGN, actor, escrow, openGate(), conn)).rejects.toMatchObject({ details: { reason: "unresolved" } });
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 10 * 60_000 });
+    try {
+      await expect(prepareFund(CAMPAIGN, actor, escrow, openGate(), conn)).rejects.toMatchObject({
+        code: "CONFLICT",
+        message: expect.stringMatching(/already holds 100 USDC from a transaction this app did not record/),
+      });
+    } finally {
+      vi.useRealTimers();
+    }
     expect(build).not.toHaveBeenCalled();
+  });
+
+  it("a fund the wallet sent by itself, without coming back to the app, is recorded at the next press and not built again", async () => {
+    await deployed();
+    const f = await prepareFund(CAMPAIGN, actor, escrow, openGate(), conn);
+    const { txHash } = await escrow.submit(f.unsignedXdr);
+    const build = vi.spyOn(escrow, "buildFund");
+    await expect(prepareFund(CAMPAIGN, actor, escrow, openGate(), conn)).rejects.toMatchObject({ code: "CONFLICT", details: { reason: "confirmed" } });
+    expect(build).not.toHaveBeenCalled();
+    expect((await campaign()).fundedAt).not.toBeNull();
+    expect((await opsOf("fund")).map((o) => [o.status, o.txHash])).toEqual([["confirmed", txHash]]);
   });
 
   it("a stale fund whose own transaction landed is reconciled under its hash", async () => {
     await deployed();
-    const f = await prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn);
+    const f = await prepareFund(CAMPAIGN, actor, escrow, openGate(), conn);
     const { txHash } = await escrow.submit(f.unsignedXdr);
     await conn.update(escrowOps).set({ status: "submitted" }).where(eq(escrowOps.id, f.opId));
     await ageOp(f.opId);
-    await expect(prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn)).rejects.toMatchObject({ message: `fund already confirmed (tx ${txHash})` });
+    await expect(prepareFund(CAMPAIGN, actor, escrow, openGate(), conn)).rejects.toMatchObject({ message: `fund already confirmed (tx ${txHash})` });
     expect((await campaign()).fundedAt).toBeInstanceOf(Date);
   });
 
@@ -196,9 +213,7 @@ describe("an effect on chain is not a landed transaction", () => {
     const landed = vi.spyOn(escrow, "txSucceeded").mockResolvedValue(false);
     const [r] = await prepareReleaseOp(CAMPAIGN, ["sub_1"], { pubkey: FUNDER }, escrow, conn);
     if (!r) throw new Error("no release prepared");
-    await expect(confirmReleaseOp({ campaignId: CAMPAIGN, opId: r.opId, signedXdr: r.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({
-      message: "effect not visible on chain",
-    });
+    await expect(confirmReleaseOp({ campaignId: CAMPAIGN, opId: r.opId, signedXdr: r.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject(STILL_OPEN);
     expect((await conn.select().from(payouts))[0]).toMatchObject({ status: "approved", releaseTxHash: null });
 
     // Once Horizon reports it, the release reconciles under its own hash.
@@ -210,11 +225,9 @@ describe("an effect on chain is not a landed transaction", () => {
 
     vi.spyOn(escrow, "txSucceeded").mockResolvedValue(false);
     const c = await prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn);
-    await expect(confirmClose({ campaignId: CAMPAIGN, opId: c.opId, signedXdr: c.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject({
-      message: "effect not visible on chain",
-    });
+    await expect(confirmClose({ campaignId: CAMPAIGN, opId: c.opId, signedXdr: c.unsignedXdr }, { pubkey: FUNDER }, escrow, conn)).rejects.toMatchObject(STILL_OPEN);
     expect((await campaign()).closedAt).toBeNull();
-    expect((await opsOf("dispute")).map((o) => o.status)).toEqual(["failed"]);
+    expect((await opsOf("dispute")).map((o) => o.status)).toEqual(["submitted"]);
   });
 });
 
@@ -236,13 +249,13 @@ describe("the deployed escrow is checked before the budget goes in", () => {
     if (!state) throw new Error("escrow missing");
     (change as (s: typeof state) => void)(state);
     const build = vi.spyOn(escrow, "buildFund");
-    await expect(prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn)).rejects.toMatchObject({ code: "ESCROW", details: { fields: [field] } });
+    await expect(prepareFund(CAMPAIGN, actor, escrow, openGate(), conn)).rejects.toMatchObject({ code: "ESCROW", details: { fields: [field] } });
     expect(build).not.toHaveBeenCalled();
     expect(await opsOf("fund")).toHaveLength(0);
   });
 
   it("builds the fund for the escrow the campaign asked for", async () => {
     await deployed();
-    await expect(prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn)).resolves.toMatchObject({ kind: "fund" });
+    await expect(prepareFund(CAMPAIGN, actor, escrow, openGate(), conn)).resolves.toMatchObject({ kind: "fund" });
   });
 });

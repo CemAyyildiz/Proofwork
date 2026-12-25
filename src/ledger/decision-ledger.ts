@@ -54,8 +54,20 @@ export interface SignedDecision {
   expiresAt: Date;
 }
 
-/** What Horizon knows about a transaction hash. */
-export type DecisionTxStatus = "success" | "failed" | "not_found";
+/**
+ * What became of a signed transaction. `open`: it may still land, or it may
+ * sit in a ledger Horizon has not taken in yet. `lost`: it is in no ledger
+ * and never will be.
+ */
+export type DecisionTxStatus = "success" | "failed" | "open" | "lost";
+
+/**
+ * How long after an envelope's maxTime Horizon's newest ledger must have
+ * closed before a transaction it does not know counts as lost. The network
+ * takes no transaction after its maxTime; the minute is for a Horizon whose
+ * servers are not all equally far.
+ */
+export const ENVELOPE_EXPIRY_MARGIN_MS = 60_000;
 
 export interface DecisionLedger {
   /**
@@ -71,8 +83,8 @@ export interface DecisionLedger {
    * `DecisionPendingError` when the outcome is not known.
    */
   submit(signed: SignedDecision): Promise<void>;
-  /** Looks a transaction up by hash. Throws `DecisionPendingError` when the network cannot answer. */
-  status(txHash: string): Promise<DecisionTxStatus>;
+  /** Looks a signed transaction up. Throws `DecisionPendingError` when the network cannot answer. */
+  status(signed: Pick<SignedDecision, "txHash" | "expiresAt">): Promise<DecisionTxStatus>;
 }
 
 /** The network refused the transaction; it is not on chain and will not be. */
@@ -145,8 +157,18 @@ export function freeXlmStroops(account: unknown): bigint | null {
 }
 
 
+/**
+ * How long one read of the ledger account or of a transaction may take. The
+ * SDK sets no limit of its own, and a decision reads while it holds the lock
+ * that every other decision waits for. A submit keeps the SDK's 60 seconds.
+ */
+const READ_TIMEOUT_MS = 10_000;
+
 /** Seconds a signed decision transaction stays valid. */
 export const DECISION_TX_TIMEOUT_S = 60;
+
+/** Horizon did not answer before anything was signed. */
+const NOT_ANSWERED = "Stellar did not answer, so nothing was recorded. Try again in a minute";
 
 export class HorizonDecisionLedger implements DecisionLedger {
   private readonly server: Horizon.Server;
@@ -159,10 +181,12 @@ export class HorizonDecisionLedger implements DecisionLedger {
     ledgerSecret: string;
     networkPassphrase: string;
     server?: Horizon.Server;
+    readTimeoutMs?: number;
     /** Held around each sign and submit; the app passes the Postgres advisory lock. Default: one at a time in this process only, not shared with the app. */
     lock?: Serialize;
   }) {
     this.server = opts.server ?? new Horizon.Server(opts.horizonUrl);
+    if (!opts.server) this.server.httpClient.defaults.timeout = opts.readTimeoutMs ?? READ_TIMEOUT_MS;
     this.signer = Keypair.fromSecret(opts.ledgerSecret);
     this.passphrase = opts.networkPassphrase;
     this.lock = opts.lock ?? oneAtATime();
@@ -183,12 +207,12 @@ export class HorizonDecisionLedger implements DecisionLedger {
       account = await this.server.loadAccount(this.signer.publicKey());
     } catch (cause) {
       if (cause instanceof NotFoundError) {
-        throw new AppError("LEDGER", "decision ledger account not found on network", { account: this.publicKey }, { cause });
+        throw new AppError("LEDGER", "the decision ledger account does not exist on this network, so no decision can be recorded; the operator must open it", { account: this.publicKey }, { cause });
       }
-      throw new AppError("LEDGER", "could not load the decision ledger account", { account: this.publicKey, reason: horizonDetail(cause) }, { cause });
+      throw new AppError("LEDGER", NOT_ANSWERED, { account: this.publicKey, reason: horizonDetail(cause) }, { cause });
     }
     const free = freeXlmStroops(account);
-    if (free === null) throw new AppError("LEDGER", "could not read the decision ledger account's XLM balance", { account: this.publicKey });
+    if (free === null) throw new AppError("LEDGER", NOT_ANSWERED, { account: this.publicKey, reason: "no XLM balance in Horizon's answer" });
     if (free < DECISION_MIN_FREE_STROOPS) {
       log.error("decision ledger account low on XLM", { account: this.publicKey, freeXlm: fromStroops(free > 0n ? free : 0n) });
       throw new AppError(
@@ -221,12 +245,20 @@ export class HorizonDecisionLedger implements DecisionLedger {
     }
   }
 
-  async status(txHash: string): Promise<DecisionTxStatus> {
+  async status({ txHash, expiresAt }: Pick<SignedDecision, "txHash" | "expiresAt">): Promise<DecisionTxStatus> {
     try {
-      const tx = await this.server.transactions().transaction(txHash).call();
-      return tx.successful ? "success" : "failed";
+      // How far Horizon is comes first: a ledger it takes in between two requests must not be missed. It is asked only
+      // when this server's clock says the time is over; the word on that is the ledger's own closing time.
+      const lostAfter = expiresAt.getTime() + ENVELOPE_EXPIRY_MARGIN_MS;
+      const over = Date.now() > lostAfter && Date.parse((await this.server.root()).history_latest_ledger_closed_at) > lostAfter;
+      try {
+        const tx = await this.server.transactions().transaction(txHash).call();
+        return tx.successful ? "success" : "failed";
+      } catch (cause) {
+        if (cause instanceof NotFoundError) return over ? "lost" : "open";
+        throw cause;
+      }
     } catch (cause) {
-      if (cause instanceof NotFoundError) return "not_found";
       throw new DecisionPendingError(cause);
     }
   }
@@ -326,7 +358,8 @@ export class FakeDecisionLedger implements DecisionLedger {
     if (!this.commits.some((c) => c.txHash === signed.txHash)) this.commits.push({ txHash: signed.txHash, record });
   }
 
-  async status(txHash: string): Promise<DecisionTxStatus> {
-    return this.commits.some((c) => c.txHash === txHash) ? "success" : "not_found";
+  async status({ txHash, expiresAt }: Pick<SignedDecision, "txHash" | "expiresAt">): Promise<DecisionTxStatus> {
+    if (this.commits.some((c) => c.txHash === txHash)) return "success";
+    return Date.now() > expiresAt.getTime() + ENVELOPE_EXPIRY_MARGIN_MS ? "lost" : "open";
   }
 }

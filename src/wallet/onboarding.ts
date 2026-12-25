@@ -1,12 +1,16 @@
 import { z } from "zod";
 import { publicEnv } from "@/config/public-env";
+import { neededWeight, thresholdsSchema } from "@/domain/signer-weight";
 import { fromStroops, toStroops } from "@/escrow/amount";
+import { OnboardingError } from "./errors";
+
+export { isSignatureRejection, OnboardingError, walletErrorMessage } from "./errors";
 
 /**
  * Wallet onboarding against Horizon on the configured network: read the
  * account, fund it with Friendbot (testnet only), open the USDC trustline. Isomorphic on purpose: the browser
- * drives the flow, and the server reuses `readAccount` to refuse a submission
- * from a wallet that cannot be paid, `readFundingSource` to record which
+ * drives the flow, and the server reuses `canBePaid` to refuse a submission
+ * from a wallet that cannot be paid, or a payout to one, `readFundingSource` to record which
  * account created it, and `readFunderAccount` to refuse an escrow transaction
  * a funder's wallet could not pay for. No key ever passes through here; the
  * wallet's owner signs the trustline.
@@ -18,7 +22,17 @@ import { fromStroops, toStroops } from "@/escrow/amount";
 export type AccountState =
   | { kind: "no-account" }
   | { kind: "no-trustline"; sequence: string }
-  | { kind: "ready" };
+  /** Holds an authorised USDC line. How much it can still take is `canTake`'s question; `sequence` is for raising its limit. */
+  | { kind: "ready"; sequence: string; line: UsdcLine };
+
+/** An account's USDC trustline, as decimal strings. */
+export interface UsdcLine {
+  balance: string;
+  /** The most the line may hold. The owner sets it; a line opened without one gets the highest there is. */
+  limit: string;
+  /** Promised to the account's own open buy offers, so it takes up room. */
+  buyingLiabilities: string;
+}
 
 export interface HorizonConfig {
   horizonUrl: string;
@@ -36,16 +50,8 @@ const SUBMIT_TIMEOUT_MS = 60_000;
 /** Base32 G-address shape. The checksum is Horizon's problem; this only keeps the URL safe. */
 const G_ADDRESS = /^G[A-Z2-7]{55}$/;
 
-export class OnboardingError extends Error {
-  constructor(
-    readonly kind: "unreachable" | "rejected",
-    message: string,
-    options?: { cause?: unknown },
-  ) {
-    super(message, options);
-    this.name = "OnboardingError";
-  }
-}
+/** Horizon prints every balance and liability with up to seven decimals. */
+const horizonAmount = z.string().regex(/^\d+(\.\d{1,7})?$/);
 
 const accountSchema = z.object({
   sequence: z.string().regex(/^\d+$/),
@@ -55,12 +61,12 @@ const accountSchema = z.object({
       asset_code: z.string().optional(),
       asset_issuer: z.string().optional(),
       is_authorized: z.boolean().optional(),
+      balance: horizonAmount.optional(),
+      limit: horizonAmount.optional(),
+      buying_liabilities: horizonAmount.optional(),
     }),
   ),
 });
-
-/** Horizon prints every balance and liability with up to seven decimals. */
-const horizonAmount = z.string().regex(/^\d+(\.\d{1,7})?$/);
 
 const funderAccountSchema = z.object({
   subentry_count: z.number().int().nonnegative(),
@@ -76,6 +82,9 @@ const funderAccountSchema = z.object({
       selling_liabilities: horizonAmount.optional(),
     }),
   ),
+  // Horizon always sends both. Optional, because the health check and preflight read through here too and need neither.
+  thresholds: thresholdsSchema.optional(),
+  signers: z.array(z.object({ key: z.string(), weight: z.number() })).optional(),
 });
 
 /** One base reserve, in stroops: 0.5 XLM. */
@@ -99,6 +108,8 @@ export type FunderAccount =
       xlm: Holding;
       /** The authorised USDC line from the configured issuer, or null when the account has none. */
       usdc: Holding | null;
+      /** The weight of the account's own key, and what a contract call or a trustline asks for. Absent when Horizon named no signers. */
+      signing?: { weight: number; needed: number };
     };
 
 function holding(balance: string, sellingLiabilities: string, reserve = 0n): Holding {
@@ -127,8 +138,26 @@ export function classifyAccount(body: unknown, usdcIssuer: string): AccountState
   const parsed = accountSchema.safeParse(body);
   if (!parsed.success) throw new OnboardingError("unreachable", "unexpected account response from Horizon");
   // An unauthorized line exists but cannot receive, so a release to it would fail on chain.
-  const has = parsed.data.balances.some((b) => b.asset_code === "USDC" && b.asset_issuer === usdcIssuer && b.is_authorized !== false);
-  return has ? { kind: "ready" } : { kind: "no-trustline", sequence: parsed.data.sequence };
+  const { sequence, balances } = parsed.data;
+  const usdc = balances.find((b) => b.asset_code === "USDC" && b.asset_issuer === usdcIssuer && b.is_authorized !== false);
+  if (!usdc) return { kind: "no-trustline", sequence };
+  const { balance, limit, buying_liabilities: buyingLiabilities } = usdc;
+  // Horizon always sends all three; without them nothing is known about the room.
+  if (balance === undefined || limit === undefined || buyingLiabilities === undefined) {
+    throw new OnboardingError("unreachable", "unexpected account response from Horizon");
+  }
+  return { kind: "ready", sequence, line: { balance, limit, buyingLiabilities } };
+}
+
+/** How much USDC a line can still take, never below zero. */
+export function usdcRoom(line: UsdcLine): string {
+  const room = toStroops(line.limit) - toStroops(line.buyingLiabilities) - toStroops(line.balance);
+  return fromStroops(room > 0n ? room : 0n);
+}
+
+/** Whether a line can still take `amount` USDC. A payment above its room fails on chain as a whole. */
+export function canTake(line: UsdcLine, amount: string): boolean {
+  return toStroops(usdcRoom(line)) >= toStroops(amount);
 }
 
 /** One Horizon read. 404 means the account was never funded; any other failure throws `unreachable`. */
@@ -145,8 +174,9 @@ export async function readAccount(address: string, cfg: HorizonConfig): Promise<
  * minus the minimum reserve and selling liabilities. The reserve is two base
  * reserves plus one per subentry; entries the account sponsors for others add
  * to it and entries sponsored for it come off, both zero on an ordinary wallet.
+ * With `address`, also whether that key can sign for the account alone.
  */
-export function funderAccountFrom(body: unknown, usdcIssuer: string): FunderAccount {
+export function funderAccountFrom(body: unknown, usdcIssuer: string, address?: string): FunderAccount {
   const parsed = funderAccountSchema.safeParse(body);
   if (!parsed.success) throw new OnboardingError("unreachable", "unexpected account response from Horizon");
   const acct = parsed.data;
@@ -156,11 +186,16 @@ export function funderAccountFrom(body: unknown, usdcIssuer: string): FunderAcco
   const reserve = BASE_RESERVE * BigInt(Math.max(0, entries));
   // An unauthorized line cannot send, so it counts as no line, as in `classifyAccount`.
   const line = acct.balances.find((b) => b.asset_code === "USDC" && b.asset_issuer === usdcIssuer && b.is_authorized !== false);
+  const signing =
+    address !== undefined && acct.thresholds && acct.signers
+      ? { weight: acct.signers.find((s) => s.key === address)?.weight ?? 0, needed: neededWeight(acct.thresholds) }
+      : null;
   return {
     kind: "account",
     subentries: acct.subentry_count,
     xlm: holding(native.balance, native.selling_liabilities ?? "0", reserve),
     usdc: line ? holding(line.balance, line.selling_liabilities ?? "0") : null,
+    ...(signing ? { signing } : {}),
   };
 }
 
@@ -174,7 +209,7 @@ export async function readFunderAccount(address: string, cfg: HorizonConfig & { 
   const res = await call(cfg.fetch ?? fetch, `${cfg.horizonUrl}/accounts/${address}`, { headers: { accept: "application/json" } }, cfg.timeoutMs);
   if (res.status === 404) return { kind: "no-account" };
   if (!res.ok) throw new OnboardingError("unreachable", `Horizon answered ${res.status}`);
-  return funderAccountFrom(await res.json().catch(() => null), cfg.usdcIssuer);
+  return funderAccountFrom(await res.json().catch(() => null), cfg.usdcIssuer, address);
 }
 
 const firstOperationSchema = z.object({
@@ -205,7 +240,13 @@ export async function readFundingSource(address: string, cfg: Pick<HorizonConfig
   return first.funder !== undefined && G_ADDRESS.test(first.funder) ? first.funder : null;
 }
 
-/** Server-side gate helper: true only when the account exists and trusts USDC. */
+/** Whether `address` can be paid `amount` USDC now: the account exists, trusts USDC, and its line has room for the whole of it. */
+export async function canBePaid(address: string, amount: string, cfg: HorizonConfig): Promise<boolean> {
+  const a = await readAccount(address, cfg);
+  return a.kind === "ready" && canTake(a.line, amount);
+}
+
+/** True when the account exists and trusts USDC, whatever room its line has left. */
 export async function hasUsdcTrustline(address: string, cfg: HorizonConfig): Promise<boolean> {
   return (await readAccount(address, cfg)).kind === "ready";
 }
@@ -227,7 +268,18 @@ export async function fundWithFriendbot(address: string, cfg: { friendbotUrl: st
 }
 
 /**
- * Unsigned `changeTrust` for USDC with the account as source. The SDK is
+ * The most the trustline may cost, in stroops (0.001 XLM). The network takes
+ * its minimum, 100, unless its ledgers are full, and then it refuses a bid of
+ * the minimum.
+ */
+const TRUSTLINE_FEE_STROOPS = "10000";
+/** How long a trustline transaction can be signed and sent. */
+const TRUSTLINE_MINUTES = 5;
+
+/**
+ * Unsigned `changeTrust` for USDC with the account as source. It names no
+ * limit, which means the highest one, so it also raises the limit of a line
+ * that is there already. The SDK is
  * loaded on demand so only a contributor who needs the trustline downloads it.
  */
 export async function buildChangeTrustXdr(
@@ -236,12 +288,33 @@ export async function buildChangeTrustXdr(
   cfg: { usdcIssuer: string; networkPassphrase: string },
 ): Promise<string> {
   checkAddress(address);
-  const { Account, Asset, BASE_FEE, Operation, TransactionBuilder } = await import("@stellar/stellar-sdk");
-  return new TransactionBuilder(new Account(address, sequence), { fee: BASE_FEE, networkPassphrase: cfg.networkPassphrase })
+  const { Account, Asset, Operation, TransactionBuilder } = await import("@stellar/stellar-sdk");
+  return new TransactionBuilder(new Account(address, sequence), { fee: TRUSTLINE_FEE_STROOPS, networkPassphrase: cfg.networkPassphrase })
     .addOperation(Operation.changeTrust({ asset: new Asset("USDC", cfg.usdcIssuer) }))
-    .setTimeout(300)
+    .setTimeout(TRUSTLINE_MINUTES * 60)
     .build()
     .toXDR();
+}
+
+const SHARED_SIGNING =
+  "This account asks for more than one signature, which this page cannot collect. Do this step in the wallet you use for shared signing, then check again here.";
+
+/** Why Stellar refused the signature on an envelope of ours (`tx_bad_auth`), read from the envelope itself, and what helps. */
+async function signatureRefusal(signedXdr: string): Promise<string> {
+  try {
+    const { FeeBumpTransaction, Keypair, TransactionBuilder } = await import("@stellar/stellar-sdk");
+    const tx = TransactionBuilder.fromXDR(signedXdr, publicEnv.networkPassphrase);
+    if (!(tx instanceof FeeBumpTransaction)) {
+      const owner = Keypair.fromPublicKey(tx.source);
+      const own = tx.signatures.filter((s) => s.hint().equals(owner.signatureHint()));
+      if (own.length === 0) return "Your wallet signed with another account than the one connected here. Switch to that account in the wallet and try again.";
+      if (own.some((s) => owner.verify(tx.hash(), s.signature()))) return SHARED_SIGNING;
+      return `Your wallet signed for another network. Switch it to ${publicEnv.networkName} and try again.`;
+    }
+  } catch {
+    // Not an envelope this can read: the general line below still says what to look at.
+  }
+  return "Stellar refused this wallet's signature. Check which account and network the wallet is on, and try again.";
 }
 
 const submitOk = z.object({ hash: z.string().regex(/^[0-9a-f]{64}$/), successful: z.boolean().optional() });
@@ -249,13 +322,25 @@ const submitFail = z.object({
   extras: z.object({ result_codes: z.object({ transaction: z.string().optional(), operations: z.array(z.string()).optional() }) }).optional(),
 });
 
-/** Submits a signed envelope to Horizon and returns the tx hash. A rejected tx throws `rejected` with Horizon's result codes. */
+/** Without an answer, or with a server's error, the transaction may be on its way all the same. */
+const notConfirmed = (cause?: unknown) =>
+  new OnboardingError("unreachable", "Stellar has not confirmed the transaction yet. It may still go through, so check again in a minute.", { cause });
+
+/**
+ * Submits the signed trustline to Horizon and returns the tx hash. A rejected
+ * tx throws `rejected` with what helps, or with Horizon's result codes.
+ */
 export async function submitSignedXdr(signedXdr: string, cfg: { horizonUrl: string; fetch?: typeof fetch }): Promise<string> {
-  const res = await call(cfg.fetch ?? fetch, `${cfg.horizonUrl}/transactions`, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-    body: new URLSearchParams({ tx: signedXdr }).toString(),
-  }, SUBMIT_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await call(cfg.fetch ?? fetch, `${cfg.horizonUrl}/transactions`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body: new URLSearchParams({ tx: signedXdr }).toString(),
+    }, SUBMIT_TIMEOUT_MS);
+  } catch (e) {
+    throw notConfirmed(e);
+  }
   const body: unknown = await res.json().catch(() => null);
   if (res.ok) {
     const ok = submitOk.safeParse(body);
@@ -267,27 +352,16 @@ export async function submitSignedXdr(signedXdr: string, cfg: { horizonUrl: stri
     if (codes?.operations?.includes("op_low_reserve") || codes?.transaction === "tx_insufficient_balance") {
       throw new OnboardingError("rejected", "This wallet needs more XLM: the USDC trustline holds 0.5 XLM, plus the network fee. Send it at least 1 XLM and try again.");
     }
+    if (codes?.transaction === "tx_insufficient_fee") {
+      throw new OnboardingError("rejected", "Stellar is busy and asks for a higher network fee right now. Nothing was charged. Try again in a few minutes.");
+    }
+    if (codes?.transaction === "tx_too_late" || codes?.transaction === "tx_bad_seq") {
+      throw new OnboardingError("rejected", `This transaction is no longer valid. Try again and sign the new one within ${TRUSTLINE_MINUTES} minutes.`);
+    }
+    if (codes?.transaction === "tx_bad_auth") throw new OnboardingError("rejected", await signatureRefusal(signedXdr));
     const detail = [codes?.transaction, ...(codes?.operations ?? [])].filter(Boolean).join(", ");
     throw new OnboardingError("rejected", `Stellar rejected the transaction${detail ? ` (${detail})` : ""}`);
   }
+  if (res.status >= 500) throw notConfirmed();
   throw new OnboardingError("unreachable", `Horizon answered ${res.status}`);
-}
-
-/**
- * True when the wallet reported that the user declined to sign. Wallets Kit
- * normalises wallet errors to `{ code, message }`; Freighter uses code -4 for
- * a user rejection and says "rejected"/"declined" in the message.
- */
-export function isSignatureRejection(e: unknown): boolean {
-  if (!e || typeof e !== "object" || e instanceof OnboardingError) return false;
-  const { code, message } = e as { code?: unknown; message?: unknown };
-  if (code === -4) return true;
-  return typeof message === "string" && /reject|declin|cancel|denied/i.test(message);
-}
-
-/** A message for any thrown value: Wallets Kit rejects with plain `{ code, message }` objects, not Errors. */
-export function walletErrorMessage(e: unknown): string {
-  if (e instanceof Error) return e.message;
-  const message = e && typeof e === "object" ? (e as { message?: unknown }).message : undefined;
-  return typeof message === "string" && message ? message : "wallet error";
 }

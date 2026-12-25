@@ -3,12 +3,15 @@
 import { useRouter } from "next/navigation";
 import { useId, useState, useTransition } from "react";
 import { publicEnv } from "@/config/public-env";
+import { DISCLOSURE } from "@/domain/disclosure";
 import { submissionUrlSchema } from "@/domain/submission-url";
-import { sendJson } from "@/lib/send-json";
+import { makesStale, sendJson } from "@/lib/send-json";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 import { HashChip } from "@/components/ui/hash-chip";
+import { useSay } from "@/components/site/panel-live";
 import { StepRow } from "@/components/site/steps";
+import { useFormError } from "@/components/use-form-error";
 
 /** Below this many characters a half-typed link is not called wrong yet. */
 const HINT_AFTER = 12;
@@ -34,11 +37,12 @@ export function SubmitForm({
   locked?: boolean;
 }) {
   const router = useRouter();
+  const say = useSay();
   const [sending, setSending] = useState(false);
   // Busy until the refreshed page is here, so a second press never meets "you already submitted".
   const [refreshing, startRefresh] = useTransition();
   const busy = sending || refreshing;
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useFormError();
   const [value, setValue] = useState("");
   const hintId = useId();
   const inputId = useId();
@@ -53,9 +57,12 @@ export function SubmitForm({
     const workUrl = String(new FormData(e.currentTarget).get("workUrl") ?? "");
     try {
       await sendJson("/api/submissions", { campaignSlug, workUrl }, { labels: { workUrl: "Link" } });
+      say("Your post was received and waits for review.");
       startRefresh(() => router.refresh());
     } catch (err) {
       setError(err instanceof Error ? err.message : "failed");
+      // The refusal may be news to this page: the post is in from an earlier press, the campaign is closed or its places are taken.
+      if (makesStale(err)) startRefresh(() => router.refresh());
     } finally {
       setSending(false);
     }
@@ -88,7 +95,7 @@ export function SubmitForm({
             placeholder="https://x.com/you/status/…"
             aria-invalid={wrong || undefined}
             aria-describedby={hintId}
-            className="min-w-0 flex-1 bg-transparent font-mono text-sm text-white outline-none placeholder:text-white/30 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+            className="min-w-0 flex-1 bg-transparent font-mono text-base text-white sm:text-sm outline-none placeholder:text-white/30 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
           />
           <svg
             width="18"
@@ -118,8 +125,10 @@ export function SubmitForm({
             <Button type="submit" disabled={!valid} busy={busy} busyLabel="Submitting…" className="mt-3 h-14 w-full text-[15px]">
               Submit for review <span aria-hidden="true">→</span>
             </Button>
-            <p className="mt-3 text-[12.5px] leading-relaxed text-white/55">
-              One submission per wallet, with a post from your connected X account. The post must stay public until the campaign closes.
+            <p className="mt-3 text-[13px] leading-relaxed text-white/80">{DISCLOSURE}</p>
+            <p className="mt-2 text-[12.5px] leading-relaxed text-white/55">
+              One submission per wallet, with a post from your connected X account. The post must stay public until the campaign closes. If it wins, the
+              post&apos;s number, your wallet and the prize are written into the escrow contract on Stellar and stay there.
             </p>
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4 text-[13px] text-white/60">
               <span>Paid in USDC to</span>

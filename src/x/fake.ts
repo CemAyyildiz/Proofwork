@@ -7,7 +7,8 @@ import { POSTS_PER_LOOKUP, type PostAuthor, type XPort } from "./port";
  * `approveAs`, or fails the way the adapter does when X does not answer.
  * `postAuthor` and `postsStatus` answer from the posts added with `addPost`;
  * a post that was never added is one X cannot find. `editPost` adds a newer
- * version, which every older version then names as its latest. `hidePost`
+ * version, which every older version then names as its latest. `addRepost` adds
+ * a post that repeats another one. `hidePost`
  * makes a post answer as hidden (protected or suspended author) until
  * `showPost`.
  */
@@ -25,6 +26,7 @@ export class FakeX implements XPort {
   private postsDown = false;
   /** Posts whose author is protected or suspended: X answers not-authorized. */
   private readonly hidden = new Set<string>();
+  private readonly reposts = new Set<string>();
 
   /** The X account that approves the next connections. */
   approveAs(xUserId: string): void {
@@ -39,6 +41,12 @@ export class FakeX implements XPort {
   /** A public post and the account that wrote it. */
   addPost(postId: string, authorId: string): void {
     this.posts.set(postId, authorId);
+  }
+
+  /** The account reposted somebody's post: a post of its own on X, whose author is the account that reposted. */
+  addRepost(postId: string, authorId: string): void {
+    this.posts.set(postId, authorId);
+    this.reposts.add(postId);
   }
 
   /** The post is edited on X: `newId` is its newest version, by the same author. */
@@ -68,12 +76,20 @@ export class FakeX implements XPort {
     this.hidden.delete(postId);
   }
 
-  private answer(postId: string): PostAuthor {
+  /** `single`: the lookup of one post, the only one that names its versions and says it is a repost. */
+  private answer(postId: string, single = false): PostAuthor {
     if (this.hidden.has(postId)) return { found: false, hidden: true };
     const authorId = this.posts.get(postId);
     if (authorId === undefined) return { found: false, hidden: false };
-    const newest = this.chains.get(postId)?.at(-1);
-    return { found: true, authorId, latestId: newest === undefined || newest === postId ? null : newest };
+    const chain = this.chains.get(postId);
+    const newest = chain?.at(-1);
+    return {
+      found: true,
+      authorId,
+      latestId: newest === undefined || newest === postId ? null : newest,
+      ...(single && chain ? { versions: [...chain] } : {}),
+      ...(single && this.reposts.has(postId) ? { repost: true } : {}),
+    };
   }
 
   /** X stops answering post lookups: the next `postAuthor` and `postsStatus` calls throw. */
@@ -94,7 +110,7 @@ export class FakeX implements XPort {
   async postAuthor(postId: string): Promise<PostAuthor> {
     this.lookedUp.push(postId);
     if (this.postsDown) throw new AppError("X", "x post request failed", { step: "post", reason: "status", status: 503 });
-    return this.answer(postId);
+    return this.answer(postId, true);
   }
 
   async postsStatus(ids: readonly string[]): Promise<Map<string, PostAuthor>> {

@@ -1,7 +1,7 @@
 import { axes, FONT } from "@/components/site/type";
 import { HashChip } from "@/components/ui/hash-chip";
 import { publicEnv } from "@/config/public-env";
-import { toStroops } from "@/escrow/amount";
+import { ESCROW_DUST_STROOPS, toStroops } from "@/escrow/amount";
 import { budgetMeter, formatUsdc } from "@/lib/format";
 
 /** "95 USDC" → "95": the unit is set small beside the figure. */
@@ -11,10 +11,24 @@ function figure(amount: string): string {
 
 const SEGMENTS = 24;
 
-/** True when both are well-formed amounts and differ. An amount we cannot parse is never called a mismatch or a match. */
+/**
+ * The chain holds less than recorded, or at least a cent more. Less than a
+ * cent more is not a mismatch: anyone can send that to the contract. An
+ * amount we cannot parse is never called a mismatch or a match.
+ */
 function differs(live: string, recorded: string): boolean {
   try {
-    return toStroops(live) !== toStroops(recorded);
+    const more = toStroops(live) - toStroops(recorded);
+    return more < 0n || more >= ESCROW_DUST_STROOPS;
+  } catch {
+    return false;
+  }
+}
+
+/** The escrow holds under a cent: nothing a return would send back. */
+function empty(held: string): boolean {
+  try {
+    return toStroops(held) < ESCROW_DUST_STROOPS;
   } catch {
     return false;
   }
@@ -23,6 +37,7 @@ function differs(live: string, recorded: string): boolean {
 /** Live escrow balance, contract link and, once closed, the remainder return. A black card for paper sections. */
 export function EscrowCard({
   contractId,
+  late = false,
   balance,
   loading = false,
   budget,
@@ -31,6 +46,8 @@ export function EscrowCard({
   remainderTxHash,
 }: {
   contractId: string | null;
+  /** The campaign can't be funded any more: one without an escrow gets none. */
+  late?: boolean;
   balance: string | null;
   /** The live read is still in flight: a placeholder, not "unavailable". */
   loading?: boolean;
@@ -58,9 +75,11 @@ export function EscrowCard({
       {!contractId ? (
         <>
           <p className={`mt-4 text-[clamp(2.6rem,6vw,4rem)] leading-[0.9] text-white/70 ${FONT}`} style={{ fontVariationSettings: axes(80, 850) }}>
-            Not funded yet
+            {late ? "Never funded" : "Not funded yet"}
           </p>
-          <p className="mt-3 text-sm text-white/55">The funder has not deployed the escrow for this campaign.</p>
+          <p className="mt-3 text-sm text-white/55">
+            {late ? "No escrow was ever deployed for this campaign." : "The funder has not deployed the escrow for this campaign."}
+          </p>
         </>
       ) : loading ? (
         <div aria-busy="true" className="mt-4 animate-pulse">
@@ -141,7 +160,7 @@ export function EscrowCard({
           <HashChip value={contractId} href={publicEnv.explorerContractUrl(contractId)} />
         </div>
       ) : null}
-      {closed ? <RemainderReturn txHash={remainderTxHash} balance={balance} /> : null}
+      {closed ? <RemainderReturn txHash={remainderTxHash} held={balance ?? recorded} /> : null}
     </div>
   );
 }
@@ -149,9 +168,11 @@ export function EscrowCard({
 /**
  * The hash is recorded only after the resolver's withdraw confirms, so until
  * then the return is pending, never shown as done. An escrow that closed
- * empty has nothing to return and gets no hash.
+ * empty has nothing to return and gets no hash. `held` is the live balance or,
+ * without one, the recorded figure; with neither there is nothing to say.
  */
-function RemainderReturn({ txHash, balance }: { txHash: string | null; balance: string | null }) {
+function RemainderReturn({ txHash, held }: { txHash: string | null; held: string | null }) {
+  if (txHash === null && held === null) return null;
   return (
     <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
       {txHash ? (
@@ -160,7 +181,7 @@ function RemainderReturn({ txHash, balance }: { txHash: string | null; balance: 
           <HashChip value={txHash} href={publicEnv.explorerTxUrl(txHash)} />
         </>
       ) : (
-        <span className="text-[13px] text-white/55">{balance !== null && Number(balance) === 0 ? "Nothing left to return" : "Remainder return pending"}</span>
+        <span className="text-[13px] text-white/55">{held !== null && empty(held) ? "Nothing left to return" : "Remainder return pending"}</span>
       )}
     </div>
   );

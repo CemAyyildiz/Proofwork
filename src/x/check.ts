@@ -10,7 +10,7 @@ import type { XPort } from "./port";
  * so the mapping from X's answer to an exit code can be tested with a fake.
  *
  * Exit codes: 0 found and the author matches · 1 X answered, but the post was
- * not found or another account wrote it · 2 bad arguments · 3 X is not
+ * not found, another account wrote it or it is a repost · 2 bad arguments · 3 X is not
  * configured, the environment is invalid, or X gave no usable answer.
  *
  * No line carries post text, a handle, an account ID or a token: the author's
@@ -48,9 +48,10 @@ export async function xCheck(argv: readonly string[], x: () => XPort | null): Pr
         lines: [author.hidden ? "post not visible: X reports its author as protected or suspended" : "post not found: X reports it as missing or deleted"],
       };
     }
-    return author.authorId === expected
-      ? { exitCode: 0, lines: ["post found", "author matches the expected account"] }
-      : { exitCode: 1, lines: ["post found", "author does not match the expected account"] };
+    const matches = author.authorId === expected;
+    const lines = ["post found", matches ? "author matches the expected account" : "author does not match the expected account"];
+    if (author.repost) return { exitCode: 1, lines: [...lines, "it is a repost of another post, so the app refuses it"] };
+    return { exitCode: matches ? 0 : 1, lines };
   } catch (e) {
     // The adapter's details hold the failed step, the reason and the HTTP status only: no body, no token.
     if (isAppError(e) && e.code === "X") {

@@ -23,6 +23,7 @@ import {
   createCampaignSchema,
   fundingReadiness,
   funderUsage,
+  listCampaignsForFunder,
   prepareDeploy,
   prepareFund,
   slugify,
@@ -131,11 +132,22 @@ describe("createCampaignSchema prizes", () => {
     if (!ok) expect(res.error?.issues).toEqual([expect.objectContaining({ path: ["prizes"], message: "the prizes add up to more than the budget" })]);
   });
 
-  it("49 prizes are accepted, 50 fail with the escrow cap message", () => {
-    expect(createCampaignSchema.safeParse({ ...base, prizes: Array<string>(49).fill("1"), budget: "49" }).success).toBe(true);
-    const res = createCampaignSchema.safeParse({ ...base, prizes: Array<string>(50).fill("1"), budget: "50" });
+  it("a budget that can reach the escrow a stroop short of its prizes is refused, once, with what to do", () => {
+    const res = createCampaignSchema.safeParse({ ...base, prizes: ["0.21", "0.2"], budget: "0.41" });
+    expect(res.error?.issues).toEqual([expect.objectContaining({ path: ["prizes"], message: expect.stringMatching(/^make the budget 0\.01 USDC larger/) })]);
+    expect(createCampaignSchema.safeParse({ ...base, prizes: ["0.21", "0.2"], budget: "0.42" }).success).toBe(true);
+  });
+
+  it("an amount that is not well formed is reported by its own field alone", () => {
+    const res = createCampaignSchema.safeParse({ ...base, prizes: ["1"], budget: "1,5" });
+    expect(res.error?.issues).toEqual([expect.objectContaining({ path: ["budget"] })]);
+  });
+
+  it("as many prizes as fit are accepted, one more is refused with the reason", () => {
+    expect(createCampaignSchema.safeParse({ ...base, prizes: Array<string>(10).fill("1"), budget: "10" }).success).toBe(true);
+    const res = createCampaignSchema.safeParse({ ...base, prizes: Array<string>(11).fill("1"), budget: "11" });
     expect(res.success).toBe(false);
-    expect(res.error?.issues).toEqual([expect.objectContaining({ path: ["prizes"], message: "at most 49 prizes; the escrow holds 49 prize milestones" })]);
+    expect(res.error?.issues).toEqual([expect.objectContaining({ path: ["prizes"], message: "at most 10 prizes; more would not fit into one Stellar transaction" })]);
   });
 
   it("an empty list, a zero prize or a malformed one fails on that prize", () => {
@@ -174,6 +186,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   await close();
@@ -190,8 +203,8 @@ async function deploy(c: Campaign, who = actor, gate = openGate()): Promise<void
 }
 
 async function fund(c: Campaign, who = actor, account: FunderAccountReader = openGate().account): Promise<void> {
-  const f = await prepareFund(c.id, who, escrow, account, conn);
-  await confirmFund({ campaignId: c.id, opId: f.opId, signedXdr: f.unsignedXdr }, who, escrow, conn);
+  const f = await prepareFund(c.id, who, escrow, { limits: LIMITS, account: account }, conn);
+  await confirmFund({ campaignId: c.id, opId: f.opId, signedXdr: f.unsignedXdr }, who, escrow, LIMITS, conn);
 }
 
 /** A campaign whose escrow is deployed: from here it counts against its funder's caps. */
@@ -210,6 +223,16 @@ async function campaignRow(id: string): Promise<Campaign> {
   return c;
 }
 
+describe("a funder's own campaigns", () => {
+  it("come newest first, whatever order they were changed in", async () => {
+    const made = [await draft("40"), await draft("40"), await draft("40")];
+    for (const [days, c] of [[2, made[0]], [1, made[1]], [3, made[2]]] as const) {
+      await conn.update(campaigns).set({ createdAt: new Date(Date.now() - days * 86_400_000) }).where(eq(campaigns.id, c!.id));
+    }
+    expect((await listCampaignsForFunder(FUNDER, conn)).map((c) => c.id)).toEqual([made[1], made[0], made[2]].map((c) => c!.id));
+  });
+});
+
 describe("winner campaign creation", () => {
   it("stores the prize list by place and the largest prize as the reward", async () => {
     const c = await createCampaign(createCampaignSchema.parse({ ...base, prizes: ["20", "50", "30"], budget: "100" }), actor, LIMITS, conn);
@@ -220,27 +243,22 @@ describe("winner campaign creation", () => {
 });
 
 describe("founder-sealed campaign creation", () => {
-  const SEALED_ADMIN = Keypair.random().publicKey();
-
-  it("derives the external release signer from trusted server configuration", async () => {
-    const c = await createCampaign(
-      createCampaignSchema.parse({ ...base, budget: "10", founderSealedReview: true }),
-      { ...actor, sealedReviewEnabled: true, sealedReviewAdmin: SEALED_ADMIN },
-      LIMITS,
-      conn,
-    );
-    expect(c).toMatchObject({ founderSealedReview: true, releaseSignerPubkey: SEALED_ADMIN, funderPubkey: FUNDER });
-    await deploy(c);
-    const state = await escrow.getEscrow((await campaignRow(c.id)).escrowContractId as string);
-    expect(state.roles).toMatchObject({ funder: FUNDER, releaseSigner: SEALED_ADMIN, approver: PLATFORM.ops });
+  it("is refused: a round cannot be finished on the site today, so its submissions would never be decided", async () => {
+    const input = createCampaignSchema.parse({ ...base, budget: "10", founderSealedReview: true });
+    await expect(createCampaign(input, actor, LIMITS, conn)).rejects.toMatchObject({ code: "VALIDATION", message: "founder-sealed review takes no new campaigns" });
+    expect(await campaignRows()).toHaveLength(0);
   });
+});
 
-  it("refuses the mode when disabled or when founder and creator are the same wallet", async () => {
-    const sealedInput = createCampaignSchema.parse({ ...base, budget: "10", founderSealedReview: true });
-    await expect(createCampaign(sealedInput, actor, LIMITS, conn)).rejects.toMatchObject({ code: "VALIDATION" });
-    await expect(
-      createCampaign(sealedInput, { ...actor, sealedReviewEnabled: true, sealedReviewAdmin: FUNDER }, LIMITS, conn),
-    ).rejects.toMatchObject({ code: "VALIDATION" });
+describe("the dispute resolver", () => {
+  it.each(["pubkey", "platformAdmin", "platformOps"] as const)("cannot be a key that acts in the campaign (%s), and nothing is saved", async (whose) => {
+    const wallet = Keypair.random().publicKey();
+    const own = { pubkey: FUNDER, platformAdmin: "G_ADMIN", platformOps: "G_OPS", [whose]: wallet };
+    const input = createCampaignSchema.parse({ ...base, budget: "10", disputeResolverPubkey: wallet });
+    await expect(createCampaign(input, own, LIMITS, conn)).rejects.toMatchObject({
+      code: "VALIDATION",
+      message: "dispute resolver must be a neutral key, not the funder or a platform key",
+    });
     expect(await campaignRows()).toHaveLength(0);
   });
 });
@@ -283,7 +301,7 @@ describe("per-funder caps", () => {
     await deployed("10");
     await expect(draft("10")).rejects.toMatchObject({
       code: "CONFLICT",
-      message: "open-campaign limit reached: this wallet has 2 of 2 open campaigns in use, close one first",
+      message: "open-campaign limit reached: this wallet has 2 of 2 open campaigns in use: close one first, or abandon one that was never funded",
       details: { caps: [{ cap: "open_campaigns", limit: "2", used: "2" }] },
     });
     expect(await campaignRows()).toHaveLength(2);
@@ -325,13 +343,11 @@ describe("per-funder caps", () => {
     expect(await funderUsage(FUNDER, conn)).toEqual({ openCampaigns: 0, openBudget: "0" });
     await deploy(a);
     await deploy(b);
-    const gate = openGate();
-    await expect(prepareDeploy(c.id, actor, escrow, gate, conn)).rejects.toMatchObject({
+    await expect(prepareDeploy(c.id, actor, escrow, openGate(), conn)).rejects.toMatchObject({
       code: "CONFLICT",
       message: expect.stringContaining("this wallet has 2 of 2 open campaigns in use"),
     });
-    // Refused before the wallet was read and before anything was recorded for the third campaign.
-    expect(gate.account.reads).toBe(0);
+    // Refused before anything was recorded for the third campaign.
     expect((await opRows()).filter((o) => o.campaignId === c.id)).toEqual([]);
     expect((await campaignRow(c.id)).escrowContractId).toBeNull();
   });
@@ -364,14 +380,12 @@ describe("per-funder caps", () => {
     expect((await campaignRow(c.id)).escrowContractId).not.toBeNull();
   });
 
-  it("deploys prepared while under the cap cannot all be submitted: the cap is checked again before a signed deploy is sent", async () => {
-    const [a, b, c] = [await draft("10"), await draft("10"), await draft("10")];
-    // All three are prepared while nothing is open, so each passes the check at prepare.
-    const prepared = [];
-    for (const x of [a, b, c]) prepared.push(await prepareDeploy(x.id, actor, escrow, openGate(), conn));
-    const [pa, pb, pc] = prepared;
-    if (!pa || !pb || !pc) throw new Error("prepare failed");
-    await confirmDeploy({ campaignId: a.id, opId: pa.opId, signedXdr: pa.unsignedXdr }, actor, escrow, LIMITS, conn);
+  it("a deploy prepared while under the cap is refused once another one took the last place: the cap is checked again before it is sent", async () => {
+    await deployed("10");
+    const [b, c] = [await draft("10"), await draft("10")];
+    // Both are prepared while one place is left, so each passes the check at prepare.
+    const pb = await prepareDeploy(b.id, actor, escrow, openGate(), conn);
+    const pc = await prepareDeploy(c.id, actor, escrow, openGate(), conn);
     await confirmDeploy({ campaignId: b.id, opId: pb.opId, signedXdr: pb.unsignedXdr }, actor, escrow, LIMITS, conn);
     expect(escrow.submits).toBe(2);
 
@@ -431,11 +445,36 @@ describe("per-funder caps", () => {
     await deploy(c, actor, { ...openGate(), limits: tight });
     await expect(draft("10", actor, tight)).rejects.toMatchObject({
       message:
-        "open-campaign limit reached: this wallet has 1 of 1 open campaigns in use, close one first; " +
+        "open-campaign limit reached: this wallet has 1 of 1 open campaigns in use: close one first, or abandon one that was never funded; " +
         "open-budget limit exceeded: this wallet has 20 of 25 USDC in use, which leaves no room for a 10 USDC campaign",
     });
     const wide = { maxOpenCampaigns: 5, maxOpenBudget: "1000" };
     await expect(draft("400", actor, wide)).resolves.toMatchObject({ budget: "400.0000000" });
+  });
+});
+
+describe("the escrow a campaign gets", () => {
+  it("is asked for with the campaign's own roles: the funder pays and releases, Proofwork approves, its resolver settles", async () => {
+    const c = await draft("50");
+    const build = vi.spyOn(escrow, "buildDeploy");
+    await deploy(c);
+    expect(build).toHaveBeenCalledExactlyOnceWith({
+      engagementId: c.slug,
+      title: c.title,
+      description: c.brief,
+      signer: FUNDER,
+      roles: { funder: FUNDER, releaseSigner: FUNDER, approver: PLATFORM.ops, platformAdmin: PLATFORM.admin, platformOps: PLATFORM.ops, disputeResolver: c.disputeResolverPubkey },
+      closeMilestone: { description: `campaign close · ${c.slug}`, amount: "0.0000001" },
+    });
+  });
+
+  it("is not recorded while the contract answers for another campaign", async () => {
+    const c = await draft("50");
+    const d = await prepareDeploy(c.id, actor, escrow, openGate(), conn);
+    const read = escrow.readOnChain.bind(escrow);
+    vi.spyOn(escrow, "readOnChain").mockImplementation(async (id) => ({ ...(await read(id)), engagementId: "another-campaign" }));
+    await expect(confirmDeploy({ campaignId: c.id, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn)).rejects.toMatchObject({ code: "CONFLICT", details: { reason: "unresolved" } });
+    expect((await campaignRow(c.id)).escrowContractId).toBeNull();
   });
 });
 
@@ -458,12 +497,12 @@ describe("a campaign past its deadline", () => {
   it("is not funded: neither a new fund nor one prepared before the deadline goes out", async () => {
     const a = await deployed("20");
     const b = await deployed("20");
-    const prepared = await prepareFund(a.id, actor, escrow, openGate().account, conn);
+    const prepared = await prepareFund(a.id, actor, escrow, openGate(), conn);
     const submits = escrow.submits;
     await expire(a.id);
-    await expect(confirmFund({ campaignId: a.id, opId: prepared.opId, signedXdr: prepared.unsignedXdr }, actor, escrow, conn)).rejects.toMatchObject(refusal);
+    await expect(confirmFund({ campaignId: a.id, opId: prepared.opId, signedXdr: prepared.unsignedXdr }, actor, escrow, LIMITS, conn)).rejects.toMatchObject(refusal);
     await expire(b.id);
-    await expect(prepareFund(b.id, actor, escrow, openGate().account, conn)).rejects.toMatchObject(refusal);
+    await expect(prepareFund(b.id, actor, escrow, openGate(), conn)).rejects.toMatchObject(refusal);
     expect(escrow.submits).toBe(submits);
     expect((await campaignRow(a.id)).fundedAt).toBeNull();
   });
@@ -474,8 +513,9 @@ describe("abandoning a deployed campaign that was never funded", () => {
     const a = await deployed("60");
     const b = await deployed("40");
     await expect(draft("10")).rejects.toMatchObject({ code: "CONFLICT" });
-    // A fund prepared before the campaign is abandoned, never signed.
-    const stale = await prepareFund(a.id, actor, escrow, openGate().account, conn);
+    // A fund prepared before the campaign is abandoned, never signed and by now expired.
+    const stale = await prepareFund(a.id, actor, escrow, openGate(), conn);
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5 * 60_000 });
     const submits = escrow.submits;
 
     const closed = await abandonCampaign(a.id, actor, escrow, conn);
@@ -490,8 +530,8 @@ describe("abandoning a deployed campaign that was never funded", () => {
     expect((await campaignRow(c.id)).escrowContractId).not.toBeNull();
 
     // No money goes into the abandoned one, by a new fund or by the one prepared earlier.
-    await expect(prepareFund(a.id, actor, escrow, openGate().account, conn)).rejects.toMatchObject({ code: "CONFLICT", message: "campaign is closed" });
-    await expect(confirmFund({ campaignId: a.id, opId: stale.opId, signedXdr: stale.unsignedXdr }, actor, escrow, conn)).rejects.toMatchObject({
+    await expect(prepareFund(a.id, actor, escrow, openGate(), conn)).rejects.toMatchObject({ code: "CONFLICT", message: "campaign is closed" });
+    await expect(confirmFund({ campaignId: a.id, opId: stale.opId, signedXdr: stale.unsignedXdr }, actor, escrow, LIMITS, conn)).rejects.toMatchObject({
       code: "CONFLICT",
       message: "campaign is closed",
     });
@@ -510,7 +550,7 @@ describe("abandoning a deployed campaign that was never funded", () => {
 
   it.each(["submitted", "failed", "confirmed"] as const)("is refused when a fund transaction was sent and its record is %s", async (status) => {
     const c = await deployed("50");
-    const f = await prepareFund(c.id, actor, escrow, openGate().account, conn);
+    const f = await prepareFund(c.id, actor, escrow, openGate(), conn);
     await conn.update(escrowOps).set({ status }).where(eq(escrowOps.id, f.opId));
     await expect(abandonCampaign(c.id, actor, escrow, conn)).rejects.toMatchObject({
       code: "CONFLICT",
@@ -519,25 +559,25 @@ describe("abandoning a deployed campaign that was never funded", () => {
     expect((await campaignRow(c.id)).closedAt).toBeNull();
   });
 
-  it("dust a stranger sent to the escrow locks nothing: under a cent it can still be funded or abandoned, from a cent up it cannot", async () => {
+  it("is refused from a cent up, when somebody's money would be left behind, and not for less", async () => {
     const c = await deployed("50");
     const state = escrow.escrows.get((await campaignRow(c.id)).escrowContractId ?? "");
     if (!state) throw new Error("escrow missing");
 
     state.balance = "0.01";
-    await expect(prepareFund(c.id, actor, escrow, openGate().account, conn)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("already holds 0.01 USDC") });
-    await expect(abandonCampaign(c.id, actor, escrow, conn)).rejects.toMatchObject({ code: "CONFLICT", message: "the escrow holds 0.01 USDC, so this campaign cannot be abandoned" });
+    await expect(abandonCampaign(c.id, actor, escrow, conn)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("the escrow holds 0.01 USDC, so this campaign cannot be abandoned") });
 
     state.balance = "0.0099999";
-    await expect(prepareFund(c.id, actor, escrow, openGate().account, conn)).resolves.toMatchObject({ opId: expect.any(String) });
-    // That prepared fund was never sent, so the campaign can still be walked away from.
+    // A fund that was prepared, never sent and has expired is no reason to keep it either.
+    await prepareFund(c.id, actor, escrow, openGate(), conn);
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5 * 60_000 });
     await abandonCampaign(c.id, actor, escrow, conn);
     expect((await campaignRow(c.id)).closedAt).not.toBeNull();
   });
 
   it("is refused when the escrow holds money the app has no record of: a fund signed and sent outside the app", async () => {
     const c = await deployed("50");
-    const f = await prepareFund(c.id, actor, escrow, openGate().account, conn);
+    const f = await prepareFund(c.id, actor, escrow, openGate(), conn);
     // The prepared transaction reaches the network without the app: its record stays `intent`.
     await escrow.submit(f.unsignedXdr);
     expect((await opRows()).find((o) => o.id === f.opId)?.status).toBe("intent");
@@ -545,7 +585,7 @@ describe("abandoning a deployed campaign that was never funded", () => {
 
     await expect(abandonCampaign(c.id, actor, escrow, conn)).rejects.toMatchObject({
       code: "CONFLICT",
-      message: "the escrow holds 50 USDC, so this campaign cannot be abandoned",
+      message: expect.stringContaining("a fund transaction of this campaign reached the escrow"),
     });
     expect((await campaignRow(c.id)).closedAt).toBeNull();
     expect(await funderUsage(FUNDER, conn)).toEqual({ openCampaigns: 1, openBudget: "50" });
@@ -565,18 +605,31 @@ describe("abandoning a deployed campaign that was never funded", () => {
     expect((await abandonCampaign(c.id, actor, escrow, conn)).closedAt).toBeInstanceOf(Date);
   });
 
-  it("is refused when a fund is sent while the escrow is being read, and the campaign stays open", async () => {
+  it("is refused when a fund is prepared while the escrow is being read, and the campaign stays open", async () => {
     const c = await deployed("50");
-    const f = await prepareFund(c.id, actor, escrow, openGate().account, conn);
     const read = escrow.readOnChain.bind(escrow);
-    // The funder's fund goes out between the app's own checks and its write.
-    vi.spyOn(escrow, "readOnChain").mockImplementation(async (id) => {
-      await conn.update(escrowOps).set({ status: "submitted" }).where(eq(escrowOps.id, f.opId));
-      return read(id);
+    // The funder presses Fund in another tab, between the app's own checks and its write.
+    vi.spyOn(escrow, "readOnChain").mockImplementationOnce(async (id) => {
+      const before = await read(id);
+      await prepareFund(c.id, actor, escrow, openGate(), conn);
+      return before;
     });
     await expect(abandonCampaign(c.id, actor, escrow, conn)).rejects.toMatchObject({ code: "CONFLICT", message: "campaign changed; reload and try again" });
     expect((await campaignRow(c.id)).closedAt).toBeNull();
     expect(await funderUsage(FUNDER, conn)).toEqual({ openCampaigns: 1, openBudget: "50" });
+  });
+
+  it.each(["fundedAt", "closedAt"] as const)("is refused when %s is written while the escrow is being read, and what was written stays", async (column) => {
+    const c = await deployed("50");
+    const read = escrow.readOnChain.bind(escrow);
+    const at = new Date(Date.now() - 60_000);
+    vi.spyOn(escrow, "readOnChain").mockImplementationOnce(async (id) => {
+      const before = await read(id);
+      await conn.update(campaigns).set({ [column]: at }).where(eq(campaigns.id, c.id));
+      return before;
+    });
+    await expect(abandonCampaign(c.id, actor, escrow, conn)).rejects.toMatchObject({ code: "CONFLICT", message: "campaign changed; reload and try again" });
+    expect(await campaignRow(c.id)).toMatchObject({ fundedAt: null, closedAt: null, [column]: at });
   });
 
   it("is refused for a draft, and for a wallet that does not own the campaign", async () => {
@@ -694,8 +747,8 @@ describe("readiness gate on deploy and fund", () => {
     const d = await prepareDeploy(c.id, actor, escrow, gateFor(account), conn);
     expect(d.unsignedXdr).not.toBe("");
     await confirmDeploy({ campaignId: c.id, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn);
-    const f = await prepareFund(c.id, actor, escrow, account, conn);
-    await confirmFund({ campaignId: c.id, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, conn);
+    const f = await prepareFund(c.id, actor, escrow, { limits: LIMITS, account: account }, conn);
+    await confirmFund({ campaignId: c.id, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, LIMITS, conn);
     expect((await campaignRow(c.id)).fundedAt).toBeInstanceOf(Date);
     expect(seen).toEqual([FUNDER, FUNDER]);
     expect(await fundingReadiness(FUNDER, "50", "deploy", ready().account)).toEqual({ status: "ready", usdc: "50", xlm: "5" });
@@ -706,6 +759,7 @@ describe("readiness gate on deploy and fund", () => {
     ["no trustline", wallet(null, "5"), /no USDC trustline\. Add the USDC trustline/],
     ["short of USDC", wallet("49.9999999", "5"), /has 49\.9999999 USDC to spend and the budget is 50 USDC.*faucet\.circle\.com/],
     ["short of XLM", wallet("50", "0.2"), /has 0\.2 XLM free for network fees and needs 1 XLM/],
+    ["a second signature", { ...wallet("50", "5"), signing: { weight: 1, needed: 2 } }, /counts for 1 and an escrow transaction needs 2/],
   ])("%s: the deploy is refused with what is missing, and no op is recorded", async (_label, account, message) => {
     const c = await draft("50");
     const reader = reading(account);
@@ -726,7 +780,7 @@ describe("readiness gate on deploy and fund", () => {
   it("short of USDC: the fund is refused too, and no fund op is recorded", async () => {
     const c = await deployed("50");
     const reader = reading(wallet("12.5", "5"));
-    await expect(prepareFund(c.id, actor, escrow, reader, conn)).rejects.toMatchObject({
+    await expect(prepareFund(c.id, actor, escrow, { limits: LIMITS, account: reader }, conn)).rejects.toMatchObject({
       code: "CONFLICT",
       message: expect.stringMatching(/^your wallet is not ready to fund the budget\. The wallet has 12\.5 USDC to spend and the budget is 50 USDC\./),
       details: { missing: [{ item: "usdc", have: "12.5", need: "50" }] },
@@ -737,7 +791,7 @@ describe("readiness gate on deploy and fund", () => {
 
   it("a fund needs the fee of one transaction only", async () => {
     const c = await deployed("50");
-    await expect(prepareFund(c.id, actor, escrow, reading(wallet("50", "0.6")), conn)).resolves.toMatchObject({ kind: "fund" });
+    await expect(prepareFund(c.id, actor, escrow, { limits: LIMITS, account: reading(wallet("50", "0.6")) }, conn)).resolves.toMatchObject({ kind: "fund" });
   });
 
   it("Horizon down: readiness is not checked, deploy and fund are refused with a try-again message, and the failure is logged", async () => {
@@ -752,7 +806,7 @@ describe("readiness gate on deploy and fund", () => {
     expect(await opRows()).toEqual([]);
 
     await deploy(c);
-    await expect(prepareFund(c.id, actor, escrow, down, conn)).rejects.toMatchObject({ code: "LEDGER", message: expect.stringContaining("try again") });
+    await expect(prepareFund(c.id, actor, escrow, { limits: LIMITS, account: down }, conn)).rejects.toMatchObject({ code: "LEDGER", message: expect.stringContaining("try again") });
     expect((await opRows()).filter((o) => o.kind === "fund")).toEqual([]);
     expect(warn).toHaveBeenCalledWith("funder wallet read failed", { wallet: FUNDER, step: "fund", err: "Horizon answered 503" });
     expect(warn).toHaveBeenCalledTimes(3);
@@ -766,13 +820,13 @@ describe("readiness gate on deploy and fund", () => {
 
   it("a fund already on chain is reconciled without reading the wallet, which the budget has left", async () => {
     const c = await deployed("50");
-    const f = await prepareFund(c.id, actor, escrow, ready().account, conn);
+    const f = await prepareFund(c.id, actor, escrow, ready(), conn);
     // The transaction lands, but the server never records the answer: the op stays `submitted`.
     await escrow.submit(f.unsignedXdr);
     await conn.update(escrowOps).set({ status: "submitted", updatedAt: new Date(Date.now() - STALE_SUBMITTED_MS - 1000) }).where(eq(escrowOps.id, f.opId));
 
     const emptied = reading(wallet("0", "5"));
-    await expect(prepareFund(c.id, actor, escrow, emptied, conn)).rejects.toMatchObject({
+    await expect(prepareFund(c.id, actor, escrow, { limits: LIMITS, account: emptied }, conn)).rejects.toMatchObject({
       code: "CONFLICT",
       message: expect.stringContaining("fund already confirmed"),
     });
@@ -783,16 +837,16 @@ describe("readiness gate on deploy and fund", () => {
 
   it("a fund that failed without landing is rebuilt only for a wallet that is ready", async () => {
     const c = await deployed("50");
-    const f = await prepareFund(c.id, actor, escrow, ready().account, conn);
+    const f = await prepareFund(c.id, actor, escrow, ready(), conn);
     await conn.update(escrowOps).set({ status: "failed", error: "send-transaction timed out" }).where(eq(escrowOps.id, f.opId));
 
-    await expect(prepareFund(c.id, actor, escrow, reading(wallet("0", "5")), conn)).rejects.toMatchObject({
+    await expect(prepareFund(c.id, actor, escrow, { limits: LIMITS, account: reading(wallet("0", "5")) }, conn)).rejects.toMatchObject({
       code: "CONFLICT",
       message: expect.stringContaining("not ready to fund the budget"),
     });
     expect((await opRows()).find((o) => o.id === f.opId)?.status).toBe("failed");
 
-    const rebuilt = await prepareFund(c.id, actor, escrow, ready().account, conn);
+    const rebuilt = await prepareFund(c.id, actor, escrow, ready(), conn);
     expect(rebuilt.opId).toBe(f.opId);
     expect((await opRows()).find((o) => o.id === f.opId)?.status).toBe("intent");
   });
@@ -925,7 +979,6 @@ describe("caps and readiness through the routes and pages", () => {
     expect(empty).toContain("0 USDC of 250 USDC in use, 250 USDC left");
     expect(empty).toContain("A campaign starts to count when its escrow is deployed and stops when it is closed.");
     expect(empty).toContain("be created while a limit is reached");
-    expect(empty).not.toContain("Drafts do not count");
 
     const { id } = await created("40");
     // A draft counts for nothing until its escrow is deployed.
@@ -1075,7 +1128,7 @@ describe("caps and readiness through the routes and pages", () => {
 
     const html = await campaignPage(spare.slug);
     expect(html).toContain("Ready");
-    expect(html).toContain("be deployed while a limit is reached: open-campaign limit reached: this wallet has 3 of 3 open campaigns in use, close one first.");
+    expect(html).toContain("be deployed while a limit is reached: open-campaign limit reached: this wallet has 3 of 3 open campaigns in use: close one first, or abandon one that was never funded.");
     expect(disabled(html, "1 · Deploy escrow")).toBe(true);
 
     // A draft that fits shows no such line and can deploy.
@@ -1095,10 +1148,10 @@ describe("caps and readiness through the routes and pages", () => {
     expect(disabled(html, "1 · Deploy escrow")).toBe(true);
   });
 
-  it("deploys prepared while under the cap: the fourth signed deploy is refused at submit and never sent", async () => {
-    const drafts = [await created("10"), await created("10"), await created("10"), await created("10")];
+  it("two deploys prepared for the last place under the cap: the second signed one is refused at submit and never sent", async () => {
+    for (let i = 0; i < 2; i++) await escrowStep((await created("10")).id, "deploy");
     const prepared = [];
-    for (const d of drafts) {
+    for (const d of [await created("10"), await created("10")]) {
       const res = await escrowCall(d.id, { action: "prepare", kind: "deploy" });
       expect(res.status).toBe(200);
       prepared.push({ id: d.id, ...((await res.json()) as { opId: string; unsignedXdr: string }) });
@@ -1107,7 +1160,7 @@ describe("caps and readiness through the routes and pages", () => {
     for (const p of prepared) {
       statuses.push((await escrowCall(p.id, { action: "submit", kind: "deploy", opId: p.opId, signedXdr: p.unsignedXdr })).status);
     }
-    expect(statuses).toEqual([200, 200, 200, 409]);
+    expect(statuses).toEqual([200, 409]);
     expect(escrow.submits).toBe(3);
     expect(await funderUsage(FUNDER, conn)).toEqual({ openCampaigns: 3, openBudget: "30" });
   });
@@ -1183,8 +1236,60 @@ describe("caps and readiness through the routes and pages", () => {
     await escrow.submit(unsignedXdr);
     const holds = await escrowCall(id, { action: "abandon" });
     expect(holds.status).toBe(409);
-    expect(await holds.json()).toMatchObject({ error: "CONFLICT", message: "the escrow holds 50 USDC, so this campaign cannot be abandoned" });
+    expect(await holds.json()).toMatchObject({ error: "CONFLICT", message: expect.stringContaining("a fund transaction of this campaign reached the escrow") });
     expect((await campaignRow(id)).closedAt).toBeNull();
+  });
+
+  it("an unfunded escrow that holds somebody's money offers Close instead of Abandon, beside the fund step, and says who returns it", async () => {
+    const { id, slug } = await created("50");
+    await escrowStep(id, "deploy");
+    expect(await campaignPage(slug)).not.toContain("Close campaign");
+    const held = escrow.escrows.get((await campaignRow(id)).escrowContractId ?? "")!;
+    held.balance = "0.0099999";
+    expect(await campaignPage(slug)).toContain("Abandon this campaign instead");
+
+    held.balance = "1";
+    const html = await campaignPage(slug);
+    expect(disabled(html, "2 · Fund budget")).toBe(false);
+    expect(html).not.toContain("Abandon this campaign");
+    expect(disabled(html, "Close campaign")).toBe(false);
+    expect(html).toContain("This escrow holds 1 USDC although the campaign was never funded. If you fund it, that money comes back with the remainder. If you give the campaign up, close it");
+    // The whole budget is there, and no wallet was ever given a fund of this campaign: it gets no other.
+    held.balance = "50.0000000";
+    const full = await campaignPage(slug);
+    expect(full).toContain("The escrow already holds 50 USDC from a transaction this app did not record. Close the campaign to get it back, or write to the operator.");
+    expect(full).not.toContain("Fund budget");
+    // Once one was, this may be that fund, whose reply was lost.
+    held.balance = "1";
+    expect((await escrowCall(id, { action: "prepare", kind: "fund" })).status).toBe(200);
+    held.balance = "50";
+    expect(await campaignPage(slug)).toContain("This escrow holds 50 USDC and no fund of this campaign is recorded. If you sent it from here, press Fund budget first: that records it and nothing more leaves your wallet.");
+    held.balance = "1";
+    // After the deadline there is no fund step to speak of.
+    const deadlineAt = (await campaignRow(id)).deadlineAt;
+    await conn.update(campaigns).set({ deadlineAt: new Date(Date.now() - 60_000) }).where(eq(campaigns.id, id));
+    const late = await campaignPage(slug);
+    expect(late).toContain("This escrow holds 1 USDC although the campaign was never funded. To get the money back, close it: the dispute resolver then returns the money to your wallet");
+    expect(late).not.toContain("If you fund it");
+    await conn.update(campaigns).set({ deadlineAt }).where(eq(campaigns.id, id));
+
+    const prepared = await payoutsCall(id, { action: "prepare", kind: "close" });
+    expect(prepared.status).toBe(200);
+    const { ops } = (await prepared.json()) as { ops: Array<{ opId: string; unsignedXdr: string }> };
+    expect((await payoutsCall(id, { action: "submit", kind: "close", opId: ops[0]?.opId, signedXdr: ops[0]?.unsignedXdr })).status).toBe(200);
+    const after = await campaignPage(slug);
+    expect(after).toContain("The dispute resolver returns what this escrow holds to your wallet.");
+    expect(after).not.toContain("Close campaign");
+    await conn.update(campaigns).set({ remainderTxHash: "a".repeat(64) }).where(eq(campaigns.id, id));
+    expect(await campaignPage(slug)).toContain("What this escrow held went back to your wallet.");
+  });
+
+  it("an unfunded escrow that cannot be read keeps Abandon: the server reads it again before anything changes", async () => {
+    const { id, slug } = await created("50");
+    await escrowStep(id, "deploy");
+    vi.spyOn((await import("@/lib/logger")).log, "warn").mockImplementation(() => undefined);
+    vi.spyOn(escrow, "readOnChain").mockRejectedValue(new Error("rpc unreachable"));
+    expect(await campaignPage(slug)).toContain("Abandon this campaign instead");
   });
 
   it("abandon is refused for a funded campaign, a draft, another wallet, and a wallet without the funder role", async () => {
@@ -1273,9 +1378,27 @@ describe("caps and readiness through the routes and pages", () => {
   it("approve, release and close are limited per wallet: the 301st call in ten minutes answers 429", async () => {
     const { id } = await created("50");
     const statuses: number[] = [];
-    for (let i = 0; i < 301; i++) statuses.push((await payoutsCall(id, { action: "prepare", kind: "close" })).status);
+    for (let i = 0; i < 301; i++) statuses.push((await payoutsCall(id, { action: "submit", kind: "close", opId: "op_none", signedXdr: "AAAA" })).status);
     expect(new Set(statuses.slice(0, 300))).not.toContain(429);
     expect(statuses[300]).toBe(429);
+  });
+
+  it("asking for a release or a close to sign has a smaller limit: the 61st in ten minutes answers 429 and asks Trustless Work for nothing", async () => {
+    const { id } = await created("50");
+    await escrowStep(id, "deploy");
+    await escrowStep(id, "fund");
+    const built = vi.spyOn(escrow, "buildDispute");
+    const prepare = () => payoutsCall(id, { action: "prepare", kind: "close" });
+    let op: { opId: string; unsignedXdr: string } | undefined;
+    for (let i = 0; i < 60; i++) {
+      const res = await prepare();
+      expect(res.status).toBe(200);
+      op = ((await res.json()) as { ops: Array<{ opId: string; unsignedXdr: string }> }).ops[0];
+    }
+    expect((await prepare()).status).toBe(429);
+    expect(built).toHaveBeenCalledTimes(60);
+    // What the wallet has already signed still goes out.
+    expect((await payoutsCall(id, { action: "submit", kind: "close", opId: op?.opId, signedXdr: op?.unsignedXdr })).status).toBe(200);
   });
 
   /** One rubric-passed submission `sub_1` on the campaign. */
@@ -1362,7 +1485,7 @@ describe("caps and readiness through the routes and pages", () => {
       vi.useRealTimers();
     }
     expect(BALANCE_TIMEOUT_MS).toBe(10_000);
-    expect(balanceWarning(stderr)).toMatchObject({ level: "warn", slug, err: "balance read timed out after 10000 ms" });
+    expect(balanceWarning(stderr)).toMatchObject({ level: "warn", slug, err: "read timed out after 10000 ms" });
   });
 
   it("a winner campaign's passes get a place picker, locked until the deadline, and no tick-all button", async () => {
@@ -1408,7 +1531,7 @@ describe("caps and readiness through the routes and pages", () => {
     await conn.update(submissions).set({ status: "rejected", postMissingAt: new Date(), postRemovedAt: new Date(), withdrawnAt: new Date() }).where(eq(submissions.id, "sub_1"));
     await conn.update(submissions).set({ postMissingAt: new Date() }).where(eq(submissions.id, "sub_2"));
     const html = await campaignPage(slug);
-    expect(html).toContain("Post removed from X");
+    expect(html).toContain("Post removed");
     expect(html).not.toContain('href="https://x.com/a/status/1"');
     expect(html).toContain("Post not found on X");
     expect(html).toContain('href="https://x.com/a/status/2"');
@@ -1429,7 +1552,7 @@ describe("caps and readiness through the routes and pages", () => {
 
     await conn.update(submissions).set({ status: "rejected", postLatestId: "1841300000000000000", postRemovedAt: new Date(), withdrawnAt: new Date() }).where(eq(submissions.id, "sub_1"));
     html = await campaignPage(slug);
-    expect(html).toContain("Post removed from X");
+    expect(html).toContain("Post removed");
     expect(html).not.toContain("Edited after submission");
     expect(html).not.toContain("/i/status/");
   });
@@ -1478,7 +1601,7 @@ describe("caps and readiness through the routes and pages", () => {
 
     const html = await campaignPage(slug);
     expect(html).toContain("Submissions and payouts");
-    expect(html).not.toContain("Wallet readiness");
+    expect(html).not.toContain("Before you ");
 
     expect((await payoutsCall(id, { action: "approve", winners: [{ submissionId: "sub_1", place: 1 }] })).status).toBe(200);
     for (const kind of ["release", "close"] as const) {
@@ -1586,7 +1709,7 @@ describe("caps and readiness through the routes and pages", () => {
     it("an empty list names the connected wallet and says campaigns are listed under the wallet that funded them", async () => {
       const html = await campaignsPage();
       expect(text(html)).toContain(`No campaigns funded by ${shortKey(FUNDER)}. Campaigns are listed under the wallet that funded them.`);
-      expect(html).toContain(`aria-label="${FUNDER}"`);
+      expect(html).toContain(`title="${FUNDER}"`);
       expect(html).toContain('href="/campaigns/new"');
     });
 
@@ -1601,7 +1724,7 @@ describe("caps and readiness through the routes and pages", () => {
       expect(page).toContain("Share the link");
       expect(page).toContain("Waits on Contributors");
       expect(page).toContain("Signed in with");
-      expect(html).toContain(`aria-label="${FUNDER}"`);
+      expect(html).toContain(`title="${FUNDER}"`);
     });
 
     const contest = { prizes: ["50", "30", "20"], rewardAmount: "50", budget: "100" };
@@ -1705,7 +1828,7 @@ describe("caps and readiness through the routes and pages", () => {
       expect(row).toContain("Closed");
       expect(page).toContain("Return remainder");
       expect(page).toContain("Waits on Resolver");
-      expect(html).toContain(`aria-label="${RESOLVER}"`);
+      expect(html).toContain(`title="${RESOLVER}"`);
       expect(html).not.toContain("Close campaign");
     });
 
@@ -1719,7 +1842,7 @@ describe("caps and readiness through the routes and pages", () => {
       expect(page).toContain("Funded 50 USDC");
       expect(page).toContain("Paid 5 USDC in 1 payout");
       expect(page).toContain("Returned Remainder to the funder");
-      for (const tx of [TX("e"), RELEASE_TX(`${c.id}_s0`), TX("f"), TX("d")]) expect(html).toContain(`aria-label="${tx}"`);
+      for (const tx of [TX("e"), RELEASE_TX(`${c.id}_s0`), TX("f"), TX("d")]) expect(html).toContain(`title="${tx}"`);
     });
 
     it("an expired draft or unfunded campaign says the deadline passed and is not nudged to deploy or fund; abandon stays", async () => {
@@ -1731,7 +1854,7 @@ describe("caps and readiness through the routes and pages", () => {
       expect(draftView.row).toContain("Next: Deadline passed");
       expect(draftView.row).not.toContain("Deploy");
       expect(draftView.html).not.toContain("1 · Deploy escrow");
-      expect(draftView.html).not.toContain("Wallet readiness");
+      expect(draftView.html).not.toContain("Before you ");
 
       const a = await seeded({ deadlineAt: past, escrowContractId: "C_EXPIRED" });
       const unfunded = await both(a);
@@ -1806,7 +1929,7 @@ describe("a fund Trustless Work converted a stroop short", () => {
 
   it("two stroops short is not", async () => {
     const c = await fundedAs("0.4099998");
-    await expect(fund(c)).rejects.toMatchObject({ code: "ESCROW", message: "effect not visible on chain" });
+    await expect(fund(c)).rejects.toMatchObject({ code: "CONFLICT", details: { reason: "unresolved" } });
     expect((await campaignRow(c.id)).fundedAt).toBeNull();
   });
 });

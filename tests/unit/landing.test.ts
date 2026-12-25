@@ -8,9 +8,7 @@ import { sha256Hex } from "@/components/hash-check";
 import {
   EVIDENCE_TXS,
   landingEvidence,
-  SPIKE_CONTRACT,
   SPIKE_FUND,
-  SPIKE_LEDGER_VALUE,
   SPIKE_RECORD,
   SPIKE_RELEASE,
   type ChainDecision,
@@ -34,14 +32,13 @@ describe("verify playground record", () => {
     expect(EVIDENCE).toContain(SPIKE_RECORD.canonicalJson);
     expect(EVIDENCE).toContain(`tx/${SPIKE_RECORD.txHash}`);
     expect(EVIDENCE).toContain(`key=${SPIKE_RECORD.ledgerKey}`);
-    expect(EVIDENCE).toContain(SPIKE_CONTRACT);
+    expect(EVIDENCE).toContain("CCDKBF7H5NOMNHBLYP7DFMAPBUA4YJ2DMOLETHIDNKKMLAX2PZC33WBF");
   });
 
   it("shows the manage_data value the ledger writer produces", () => {
     const record = JSON.parse(SPIKE_RECORD.canonicalJson) as DecisionRecord;
-    expect(SPIKE_LEDGER_VALUE).toBe(ledgerValue(record).toString("utf8"));
     // Read from Horizon for tx 1be85aa3…d19e on 2026-09-25.
-    expect(SPIKE_LEDGER_VALUE).toBe("v1|PASS|R00_PASS|6a72919fdfbd4426");
+    expect(ledgerValue(record).toString("utf8")).toBe("v1|PASS|R00_PASS|6a72919fdfbd4426");
   });
 
   it("uses only transaction hashes from the README evidence", () => {
@@ -101,7 +98,7 @@ function homeData(network: StellarNetwork, chain: ChainDecision | null): HomeDat
     network: NETWORKS[network].name,
     latestDecision: chain ? "/verify/d_main" : null,
     evidence: landingEvidence(network, chain),
-    totals: { paid: "12", payouts: 2, decisions: 3, campaigns: 1, registered: 9, xVerified: 4, paidContributors: 2 },
+    totals: { paid: "12", payouts: 2, decisions: 3, campaigns: 1, registered: 9, xVerified: 4, paidContributors: 2, fundedBy: null },
     payouts: [{ amount: "6", campaign: "Launch week", slug: "launch-week", hash: "eeeeee…eeeeee", href: explorer.tx("e".repeat(64)), ago: "1 hour ago" }],
     bounties: [],
     cta: { href: "/explore", label: "Find a bounty" },
@@ -116,6 +113,7 @@ describe("landing evidence by network", () => {
       memoHash: SPIKE_RECORD.memoHash,
       txHash: SPIKE_RECORD.txHash,
       href: `https://stellar.expert/explorer/testnet/tx/${SPIKE_RECORD.txHash}`,
+      accounts: [],
     });
     expect(ev?.txs.map((t) => t.hash)).toEqual(EVIDENCE_TXS.map((t) => t.hash));
     for (const t of ev?.txs ?? []) expect(t.href).toBe(`https://stellar.expert/explorer/testnet/tx/${t.hash}`);
@@ -123,8 +121,8 @@ describe("landing evidence by network", () => {
 
   it("shows the latest mainnet decision with mainnet links, and nothing before the first one", () => {
     expect(landingEvidence("mainnet", null)).toBeNull();
-    const ev = landingEvidence("mainnet", MAINNET);
-    expect(ev?.record).toEqual({ canonicalJson: MAINNET_RECORD, memoHash: MAINNET.decisionHash, txHash: MAINNET.txHash, href: `https://stellar.expert/explorer/public/tx/${MAINNET.txHash}` });
+    const ev = landingEvidence("mainnet", MAINNET, ["G_LEDGER"]);
+    expect(ev?.record).toEqual({ canonicalJson: MAINNET_RECORD, memoHash: MAINNET.decisionHash, txHash: MAINNET.txHash, href: `https://stellar.expert/explorer/public/tx/${MAINNET.txHash}`, accounts: ["G_LEDGER"] });
     for (const t of ev?.txs ?? []) expect(t.href).toBe(`https://stellar.expert/explorer/public/tx/${t.hash}`);
     expect(JSON.stringify(ev)).not.toMatch(/testnet|spike/i);
   });
@@ -147,7 +145,7 @@ describe("landing page render", () => {
     const html = renderToStaticMarkup(createElement(Home, { data: homeData("mainnet", null) }));
     expect(html).not.toMatch(/testnet/i);
     expect(html).not.toContain("Don’t trust us. Check.");
-    expect(html).not.toContain("Recompute SHA-256");
+    expect(html).not.toContain("Recorded hash");
     expect(html).not.toContain(SPIKE_RECORD.txHash);
     expect(html).toContain("Try the rubric.");
   });

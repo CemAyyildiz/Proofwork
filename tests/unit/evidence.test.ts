@@ -141,14 +141,13 @@ describe("campaign evidence dump", () => {
 
   it("renders stellar.expert links, marks a missing hash, and leaks no URLs or full wallets", async () => {
     const md = renderCampaignEvidence(await loadCampaignEvidence(conn, "live-1"), {
-      siteUrl: "https://proofwork.online",
       generatedAt: new Date("2026-09-26T00:00:00Z"),
     });
     for (const c of ["0", "f", "4", "6", "7", "8", "e", "a", "b"]) {
       expect(md).toContain(`(https://stellar.expert/explorer/testnet/tx/${hex(c)})`);
     }
     expect(md).toContain(`| 1 | ${NO_HASH} | s1aaaaaa · GCN7…Y2M4 |`);
-    expect(md).toContain("| s2bbbbbb | pw:s2bbbbbb | first | FAIL | R06_SPAM | `3333333333333333…` | not committed | [verify](https://proofwork.online/verify/dec_3) |");
+    expect(md).toContain("| s2bbbbbb | pw:s2bbbbbb | first | FAIL | R06_SPAM | `3333333333333333…` | not committed | [verify](https://testnet.proofwork.online/verify/dec_3) |");
     expect(md).toContain(`https://stellar.expert/explorer/testnet/contract/${CONTRACT}`);
     // The funding wallet in full, linked: for a team-run campaign it shows who funded it.
     expect(md).toContain(`| Funder wallet | [\`${FUNDER}\`](https://stellar.expert/explorer/testnet/account/${FUNDER}) |`);
@@ -184,22 +183,34 @@ describe("campaign evidence dump", () => {
     expect(cell("a|b `c` [d](e)\nf")).toBe("a\\|b \\`c\\` \\[d\\](e) f");
   });
 
+  it("a dispute the resolver settled says whose prize it was and what they got", async () => {
+    const carol = `GDCAROL${"A".repeat(45)}CARL`;
+    await conn.insert(submissions).values({ id: "sub_3", shortId: "s3cccccc", campaignId: CAMPAIGN, contributorPubkey: carol, workUrl: "https://x.com/carol/status/3", status: "paid" });
+    await conn.insert(payouts).values({ id: "pay_3", submissionId: "sub_3", milestoneIndex: 4, amount: "4", status: "released", releaseTxHash: hex("9") });
+    await op("resolve", ["resolve", CAMPAIGN, 4], hex("9"), { payload: { milestoneIndex: 4 } });
+    const settled = async () => (await loadCampaignEvidence(conn, "live-1")).ops.get("resolve")?.[0]?.detail;
+    expect(await settled()).toBe("s3cccccc · GDCA…CARL · 4 USDC to the contributor · milestone 4");
+    await conn.update(payouts).set({ status: "failed", releaseTxHash: null }).where(eq(payouts.id, "pay_3"));
+    expect(await settled()).toBe("s3cccccc · GDCA…CARL · nothing to the contributor · milestone 4");
+    expect(renderCampaignEvidence(await loadCampaignEvidence(conn, "live-1"), { generatedAt: new Date("2026-09-26T00:00:00Z") })).toContain("### Resolve dispute");
+  });
+
   it("a winner campaign lists its prizes by place instead of a reward, and each release names its place", async () => {
     await conn.update(campaigns).set({ prizes: ["10", "6", "4"] }).where(eq(campaigns.id, CAMPAIGN));
     await conn.update(payouts).set({ place: 1 }).where(eq(payouts.id, "pay_1"));
     const e = await loadCampaignEvidence(conn, "live-1");
     expect(e.ops.get("release")?.[0]?.detail).toBe("s1aaaaaa · GCN7…Y2M4 · 1st place · 10 USDC · milestone 1");
-    const md = renderCampaignEvidence(e, { siteUrl: "https://proofwork.online", generatedAt: new Date("2026-09-26T00:00:00Z") });
+    const md = renderCampaignEvidence(e, { generatedAt: new Date("2026-09-26T00:00:00Z") });
     expect(md).toContain("| Prizes by place | 1st 10 USDC · 2nd 6 USDC · 3rd 4 USDC |");
     expect(md).not.toContain("Reward per approved submission");
 
     await conn.update(campaigns).set({ prizes: ["5", "5", "5"] }).where(eq(campaigns.id, CAMPAIGN));
-    const equal = renderCampaignEvidence(await loadCampaignEvidence(conn, "live-1"), { siteUrl: "https://proofwork.online", generatedAt: new Date("2026-09-26T00:00:00Z") });
+    const equal = renderCampaignEvidence(await loadCampaignEvidence(conn, "live-1"), { generatedAt: new Date("2026-09-26T00:00:00Z") });
     expect(equal).toContain("| Prizes by place | 3 × 5 USDC |");
   });
 
   it("a per-post campaign keeps its reward row", async () => {
-    const md = renderCampaignEvidence(await loadCampaignEvidence(conn, "live-1"), { siteUrl: "https://proofwork.online", generatedAt: new Date("2026-09-26T00:00:00Z") });
+    const md = renderCampaignEvidence(await loadCampaignEvidence(conn, "live-1"), { generatedAt: new Date("2026-09-26T00:00:00Z") });
     expect(md).toContain("| Reward per approved submission | 10 USDC |");
   });
 
@@ -211,7 +222,6 @@ describe("campaign evidence dump", () => {
 describe("where a dump may be written", () => {
   const page = async (fileName?: string) =>
     renderCampaignEvidence(await loadCampaignEvidence(conn, "live-1"), {
-      siteUrl: "https://proofwork.online",
       generatedAt: new Date("2026-09-26T00:00:00Z"),
       ...(fileName === undefined ? {} : { fileName }),
     });

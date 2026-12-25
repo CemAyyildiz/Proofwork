@@ -81,6 +81,30 @@ export const NETWORKS: Record<StellarNetwork, NetworkFacts> = {
   },
 };
 
+/**
+ * Every account a decision of the public sites was sent from: here, and in
+ * README under "Verify a decision yourself", so that a reader does not have to
+ * take the address from the page that is being checked. `/verify` accepts these
+ * and the account in use. When DECISION_LEDGER_SECRET is replaced, add the new
+ * address here and leave the old one: the older decisions still name it.
+ */
+export const LEDGER_ACCOUNTS: Record<StellarNetwork, readonly string[]> = {
+  testnet: ["GC4AVTIGOKNIMZ4B2MDNM4F53WGHBIIA3POQMGXCXEUDQSIEFY3N4B6C"],
+  mainnet: ["GB3EVUWGXUUNLAMBSAKQVDCCCG6ASJYZNADQ7LBIDRFK4LMQRUI4QEFF"],
+};
+
+/**
+ * Wallets Proofwork itself funds campaigns from, so the public totals can say
+ * how many campaigns were paid for by Proofwork and how many by other teams.
+ * Only wallets whose campaigns README already shows. Empty on testnet, where
+ * the test wallets are not listed: the totals then say nothing about it.
+ */
+export const PROOFWORK_FUNDERS: Record<StellarNetwork, readonly string[]> = {
+  testnet: [],
+  // Funder of both mainnet deploys above.
+  mainnet: ["GBZUBTIN7IQUDGWB5P45TANUIDVSAAEVJI5LH44N7772BMZK6Q6PNTFN"],
+};
+
 /** An unset or blank value means testnet; anything else must name a network. */
 export function parseNetwork(value: string | undefined): StellarNetwork {
   const v = value?.trim() ?? "";
