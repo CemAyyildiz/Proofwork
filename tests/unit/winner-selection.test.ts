@@ -2,7 +2,7 @@ import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
 import { campaigns, decisions, escrowOps, payouts, submissions } from "@/db/schema";
-import { FakeEscrow } from "@/escrow/fake";
+import { FakeEscrow, type SendFailure } from "@/escrow/fake";
 import { confirmDeploy, confirmFund, prepareDeploy, prepareFund, submissionCountsFor } from "@/services/campaign";
 import { approveForPayout, approveWinners, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp, type Winner } from "@/services/payout";
 import { POST_RECHECK_MS } from "@/domain/post-state";
@@ -53,20 +53,21 @@ afterEach(async () => {
 async function funded(): Promise<string> {
   const d = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
   const { contractId } = await confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn);
-  const f = await prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn);
-  await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, conn);
+  const f = await prepareFund(CAMPAIGN, actor, escrow, openGate(), conn);
+  await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, LIMITS, conn);
   return contractId;
 }
 
-async function pass(n: number): Promise<string> {
+async function decided(n: number, outcome: "PASS" | "FAIL"): Promise<string> {
   const id = `sub_${n}`;
-  await conn.insert(submissions).values({ id, shortId: `s${n}`, campaignId: CAMPAIGN, contributorPubkey: `G_C${n}`, workUrl: `https://x.com/a/status/${n}`, status: "decided" });
+  const status = outcome === "PASS" ? "decided" : "rejected";
+  await conn.insert(submissions).values({ id, shortId: `s${n}`, campaignId: CAMPAIGN, contributorPubkey: `G_C${n}`, workUrl: `https://x.com/a/status/${n}`, status });
   await conn.insert(decisions).values({
     id: `dec_${n}`,
     submissionId: id,
     reviewerPubkey: "G_REV",
-    outcome: "PASS",
-    reasonCode: "R00_PASS",
+    outcome,
+    reasonCode: outcome === "PASS" ? "R00_PASS" : "R06_SPAM",
     signals: {},
     note: "",
     canonicalJson: "{}",
@@ -75,6 +76,8 @@ async function pass(n: number): Promise<string> {
   });
   return id;
 }
+
+const pass = (n: number) => decided(n, "PASS");
 
 /** Funded, with `count` passes, and the deadline moved into the past unless `open`. */
 async function contest(count: number, open = false): Promise<{ contractId: string; ids: string[] }> {
@@ -112,9 +115,9 @@ describe("approveWinners", () => {
     const ms = (await escrow.getEscrow(contractId)).milestones;
     expect(ms.slice(1).map((m) => [m.description, m.amount, m.receiver])).toEqual(
       expect.arrayContaining([
-        ["s3 #1 https://x.com/a/status/3", "50", "G_C3"],
-        ["s1 #2 https://x.com/a/status/1", "30", "G_C1"],
-        ["s5 #3 https://x.com/a/status/5", "20", "G_C5"],
+        ["s3 #1 https://x.com/i/status/3", "50", "G_C3"],
+        ["s1 #2 https://x.com/i/status/1", "30", "G_C1"],
+        ["s5 #3 https://x.com/i/status/5", "20", "G_C5"],
       ]),
     );
     expect(await payoutOf("sub_3")).toMatchObject({ place: 1, amount: "50.0000000", status: "approved" });
@@ -271,9 +274,104 @@ describe("approveWinners", () => {
     });
   });
 
+  it("a post that failed the rubric gets no place, alone or beside a pass, and nothing is written", async () => {
+    const { contractId } = await contest(1);
+    await decided(2, "FAIL");
+    for (const winners of [[w(2, 1)], [w(1, 1), w(2, 2)]]) {
+      await expect(award(winners)).rejects.toMatchObject({ code: "CONFLICT", message: "s2 has not passed the rubric" });
+    }
+    // The status alone does not make a pass either: the decision itself has to be one.
+    await conn.update(submissions).set({ status: "decided" }).where(eq(submissions.id, "sub_2"));
+    await expect(award([w(2, 1)])).rejects.toMatchObject({ code: "CONFLICT", message: "s2 has not passed the rubric" });
+    expect(await conn.select().from(payouts)).toEqual([]);
+    expect(await appends()).toEqual([]);
+    expect((await escrow.getEscrow(contractId)).milestones).toHaveLength(1);
+  });
+
+  it("a release recorded while the same place is approved again stays recorded", async () => {
+    await contest(1);
+    await award([w(1, 1)]);
+    const update = conn.update.bind(conn);
+    let released = false;
+    vi.spyOn(conn, "update").mockImplementation(((table: Parameters<typeof conn.update>[0]) => {
+      // The second run's first write to the payout: the release lands just before it.
+      if (table === payouts && !released) {
+        released = true;
+        void update(payouts).set({ status: "released", releaseTxHash: "h_release" }).where(eq(payouts.submissionId, "sub_1")).execute();
+      }
+      return update(table);
+    }) as typeof conn.update);
+    await award([w(1, 1)]);
+    expect(released).toBe(true);
+    expect(await payoutOf("sub_1")).toMatchObject({ status: "released", releaseTxHash: "h_release" });
+  });
+
   it("only the funder gives places", async () => {
     await contest(1);
     await expect(approveWinners(CAMPAIGN, [w(1, 1)], { pubkey: "G_OTHER" }, escrow, conn, livePost)).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+});
+
+describe("a platform step that breaks half-way while places are given", () => {
+  const steps = ["appendMilestones", "markDelivered", "approveMilestones"] as const;
+  const failures: SendFailure[] = ["landed-then-throw", "throw", "refused", "accept-without-effect", "lands-late"];
+
+  it.each(steps.flatMap((step) => failures.map((how) => [step, how] as const)))("%s, %s: pressed again, each winner has one milestone, their own place and prize", async (step, how) => {
+    const { contractId, ids } = await contest(3);
+    const winners = [w(3, 1), w(1, 3)];
+    const real = escrow[step].bind(escrow) as (...args: unknown[]) => Promise<unknown>;
+    vi.spyOn(escrow, step as "appendMilestones").mockImplementationOnce((async (...args: unknown[]) => {
+      escrow.failNextServerOp(how);
+      return real(...args);
+    }) as typeof escrow.appendMilestones);
+
+    // What the page does with an error: it says so, and the funder presses again.
+    let presses = 0;
+    for (;;) {
+      presses += 1;
+      const done = await award(winners).then(() => true, () => false);
+      escrow.landLate();
+      if (done) break;
+      expect(presses).toBeLessThan(4);
+    }
+
+    const { milestones } = await escrow.getEscrow(contractId);
+    const given = milestones.slice(1).map((m) => [m.description, m.amount, m.receiver, m.approved]);
+    expect(given.sort()).toEqual([
+      ["s1 #3 https://x.com/i/status/1", "20", "G_C1", true],
+      ["s3 #1 https://x.com/i/status/3", "50", "G_C3", true],
+    ]);
+    for (const [submissionId, place, amount] of [["sub_1", 3, "20.0000000"], ["sub_3", 1, "50.0000000"]] as const) {
+      const row = await payoutOf(submissionId);
+      expect(row).toMatchObject({ status: "approved", place, amount });
+      expect(milestones[row?.milestoneIndex ?? 0]?.description).toMatch(new RegExp(`^s${submissionId.slice(4)} #${place} `));
+    }
+
+    await releaseAll(ids);
+    expect((await escrow.getEscrow(contractId)).balance).toBe("30");
+    await closeCampaign();
+    expect((await conn.select().from(payouts)).map((p) => p.status)).toEqual(["released", "released"]);
+  });
+});
+
+describe("an approval whose prize is on the escrow already when Stellar does not show the next step", () => {
+  it.each(["markDelivered", "approveMilestones"] as const)("%s: the funder reads that the prize stands and to press again", async (step) => {
+    await contest(2);
+    const real = escrow[step].bind(escrow) as (...args: unknown[]) => Promise<unknown>;
+    vi.spyOn(escrow, step as "markDelivered").mockImplementationOnce((async (...args: unknown[]) => {
+      escrow.failNextServerOp("accept-without-effect");
+      return real(...args);
+    }) as typeof escrow.markDelivered);
+
+    await expect(award([w(1, 1)])).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "the payout for s1 is on the escrow, but the next step of its approval is not confirmed yet. Reload the page in a minute and press again to go on from there",
+      details: { reason: "unresolved" },
+    });
+    // The place is given: it can go to nobody else any more, and the next press finishes it.
+    await expect(award([w(2, 1)])).rejects.toThrow("place 1 is already given to s1");
+    await award([w(1, 1)]);
+    expect(await payoutOf("sub_1")).toMatchObject({ status: "approved", place: 1 });
   });
 });
 

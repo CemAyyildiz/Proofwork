@@ -25,7 +25,6 @@ const envSchema = z.object({
   DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/, error: "DATABASE_URL must be a postgres:// or postgresql:// URL" }),
 });
 
-const SITE_URL = "https://proofwork.online";
 const EVIDENCE_DIR = resolve(import.meta.dirname, "..", "docs", "evidence");
 
 function fail(message: string): never {
@@ -50,7 +49,7 @@ async function main(): Promise<void> {
   try {
     const conn = drizzle({ client, schema });
     const evidence = await loadCampaignEvidence(conn, args.data.slug);
-    writeFileSync(out, renderCampaignEvidence(evidence, { siteUrl: SITE_URL, generatedAt: new Date(), fileName: args.data.name }));
+    writeFileSync(out, renderCampaignEvidence(evidence, { generatedAt: new Date(), fileName: args.data.name }));
     process.stdout.write(`wrote ${out}\n`);
   } catch (e) {
     if (e instanceof AppError) fail(e.message);

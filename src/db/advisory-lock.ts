@@ -129,6 +129,10 @@ export function advisoryLock(conn: Db, name: string): Serialize {
 /** Lock name of the decision ledger account: one decision transaction signed and sent at a time. */
 export const DECISION_LEDGER_LOCK = "decision-ledger";
 
+/** Lock names of the two accounts that sign escrow steps for every campaign: one transaction of each at a time. */
+export const PLATFORM_ADMIN_LOCK = "platform-admin";
+export const PLATFORM_OPS_LOCK = "platform-ops";
+
 /** Lock name for one funder's open-campaign and open-budget caps. */
 export function funderCapsLock(pubkey: string): string {
   return `funder-caps:${pubkey}`;
@@ -137,4 +141,12 @@ export function funderCapsLock(pubkey: string): string {
 /** Lock name for one campaign's intake: a new submission and an early close take turns. */
 export function campaignIntakeLock(campaignId: string): string {
   return `campaign-intake:${campaignId}`;
+}
+
+/**
+ * Holds one X post for the rest of `tx`: submissions of its versions, each
+ * with an ID of its own, take turns. `oldestId` is the ID of its first version.
+ */
+export async function holdPostLock(tx: Db, oldestId: string): Promise<void> {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`x-post:${oldestId}`}))`);
 }

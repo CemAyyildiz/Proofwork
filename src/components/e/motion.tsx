@@ -77,6 +77,31 @@ export function useSeen<T extends Element>(): [RefObject<T | null>, boolean] {
   return [ref, seen];
 }
 
+/**
+ * True while a list item should wait out of sight before it rises in. The
+ * server sends every item visible, so the list is there before the page's
+ * script and without it; after that, only an item still below the fold is
+ * hidden until it is scrolled to. Off under reduced motion.
+ */
+export function useRise<T extends Element>(): [RefObject<T | null>, boolean] {
+  const ref = useRef<T>(null);
+  const [waiting, setWaiting] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const io = new IntersectionObserver((entries) => {
+      const e = entries.at(-1);
+      if (!e) return;
+      const below = !e.isIntersecting && e.boundingClientRect.top >= window.innerHeight;
+      setWaiting(below);
+      if (!below) io.disconnect();
+    }, { rootMargin: "0px 0px -15% 0px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  return [ref, waiting];
+}
+
 let clockNow = 0;
 function subscribeClock(onChange: () => void) {
   clockNow = Date.now();

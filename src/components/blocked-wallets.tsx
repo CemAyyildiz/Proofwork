@@ -1,11 +1,12 @@
 "use client";
 
-import { useRouter } from "next/navigation";
-import { useId, useState } from "react";
-import { sendJson } from "@/lib/send-json";
+import Link from "next/link";
+import { useId } from "react";
 import { publicEnv } from "@/config/public-env";
 import { Button } from "@/components/ui/button";
 import { HashChip } from "@/components/ui/hash-chip";
+import { RowConfirm } from "./row-confirm";
+import { useAdminAction } from "./use-admin-action";
 
 export interface BlockedWalletRow {
   pubkey: string;
@@ -13,6 +14,10 @@ export interface BlockedWalletRow {
   blockedAt: string;
   /** The ops wallet that blocked it. */
   blockedBy: string | null;
+  /** The X accounts it has or had, each with the address of its profile. */
+  xAccounts: Array<{ id: string; href: string }>;
+  /** Funded campaigns of this wallet that are not closed. */
+  campaigns: Array<{ slug: string; title: string }>;
 }
 
 const field =
@@ -25,6 +30,29 @@ function Wallet({ pubkey }: { pubkey: string }) {
   return <HashChip value={pubkey} head={4} tail={4} href={publicEnv.explorerAccountUrl(pubkey)} />;
 }
 
+/** What the block does to the campaigns this wallet funds. The money in their escrows stays the funder's to pay out and close. */
+function HeldCampaigns({ campaigns }: { campaigns: BlockedWalletRow["campaigns"] }) {
+  return (
+    <div className="max-w-[62ch] space-y-1.5 text-[13.5px] leading-relaxed text-white/75">
+      <p>
+        Funds{" "}
+        {campaigns.map((c, i) => (
+          <span key={c.slug}>
+            {i > 0 ? ", " : null}
+            <Link href={`/c/${c.slug}`} className="underline decoration-white/30 underline-offset-4 hover:text-text">
+              {c.title}
+            </Link>
+          </span>
+        ))}
+        .
+      </p>
+      <p>
+        {campaigns.length === 1 ? "It takes" : "Each takes"} no new posts and can give no new prizes while this wallet is blocked. The funder can still release prizes already approved and close it. The dispute
+        resolver then returns the rest of the budget to the funder, on this page.
+      </p>
+    </div>
+  );
+}
 
 /**
  * The operator's block form and the blocked wallets. Each change is one
@@ -39,35 +67,15 @@ export function BlockedWallets({
   /** The number of wallets shown when more are blocked than the page read; null when all are shown. */
   cut: number | null;
 }) {
-  const router = useRouter();
-  const [busy, setBusy] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { busy, error, send } = useAdminAction("/api/admin/block", { pubkey: "Wallet", reason: "Reason" });
   const pubkeyId = useId();
   const reasonId = useId();
-
-  async function send(key: string, method: "POST" | "DELETE", body: Record<string, unknown>): Promise<boolean> {
-    setBusy(key);
-    setError(null);
-    try {
-      await sendJson("/api/admin/block", body, { method, labels: { pubkey: "Wallet", reason: "Reason" } });
-      setConfirming(null);
-      return true;
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "failed");
-      return false;
-    } finally {
-      setBusy(null);
-      // Also after a refusal: it usually means the list on screen is out of date.
-      router.refresh();
-    }
-  }
 
   async function onBlock(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const form = e.currentTarget;
     const f = new FormData(form);
-    if (await send("block", "POST", { pubkey: String(f.get("pubkey") ?? "").trim(), reason: f.get("reason") })) form.reset();
+    if (await send("block", { pubkey: String(f.get("pubkey") ?? "").trim(), reason: f.get("reason") })) form.reset();
   }
 
   return (
@@ -103,6 +111,20 @@ export function BlockedWallets({
                 <div className="min-w-0 space-y-2">
                   <Wallet pubkey={b.pubkey} />
                   <p className="whitespace-pre-wrap break-words text-[14.5px] leading-relaxed">{b.reason}</p>
+                  {b.xAccounts.length > 0 ? (
+                    <p className="text-[13.5px] leading-relaxed text-white/75">
+                      Has or had {b.xAccounts.length === 1 ? "X account" : "X accounts"}{" "}
+                      {b.xAccounts.map((x, i) => (
+                        <span key={x.id}>
+                          {i > 0 ? ", " : null}
+                          <a href={x.href} target="_blank" rel="noopener noreferrer" className="font-mono text-[12.5px] underline decoration-white/30 underline-offset-4 hover:text-text">
+                            {x.id}
+                          </a>
+                        </span>
+                      ))}
+                    </p>
+                  ) : null}
+                  {b.campaigns.length > 0 ? <HeldCampaigns campaigns={b.campaigns} /> : null}
                   <p className="flex flex-wrap items-center gap-2 font-mono text-[11.5px] text-white/60">
                     Blocked {b.blockedAt}
                     {b.blockedBy ? (
@@ -113,26 +135,13 @@ export function BlockedWallets({
                     ) : null}
                   </p>
                 </div>
-                {confirming === b.pubkey ? (
-                  <div className="flex flex-wrap gap-2.5">
-                    <Button
-                      size="sm"
-                      disabled={busy !== null}
-                      busy={busy === `unblock:${b.pubkey}`}
-                      busyLabel="Unblocking…"
-                      onClick={() => send(`unblock:${b.pubkey}`, "DELETE", { pubkey: b.pubkey })}
-                    >
-                      Confirm unblock
-                    </Button>
-                    <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => setConfirming(null)}>
-                      Cancel
-                    </Button>
-                  </div>
-                ) : (
-                  <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => setConfirming(b.pubkey)}>
-                    Unblock
-                  </Button>
-                )}
+                <RowConfirm
+                  label="Unblock"
+                  busyLabel="Unblocking…"
+                  disabled={busy !== null}
+                  busy={busy === `unblock:${b.pubkey}`}
+                  onConfirm={() => send(`unblock:${b.pubkey}`, { pubkey: b.pubkey }, "DELETE")}
+                />
               </li>
             ))}
           </ul>

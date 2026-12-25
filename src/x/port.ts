@@ -3,8 +3,8 @@
  * the post-author lookups, one post or a batch. Services depend on this
  * interface; only `api.ts` knows X's endpoints.
  *
- * Only numeric IDs cross it: an X account ID and, for a post, the ID of its
- * newest version. The access token, the handle, the display name and the text
+ * Only numeric IDs cross it: an X account ID and, for a post, the IDs of its
+ * versions, with a yes when it is a repost. The access token, the handle, the display name and the text
  * of a post stay inside the adapter and are dropped before a method returns.
  */
 export interface XPort {
@@ -39,5 +39,11 @@ export const POSTS_PER_LOOKUP = 100;
  * `resource-not-found` (missing or deleted), true is
  * `not-authorized-for-resource` (protected or suspended author). Only the
  * first can ever make a post count as removed.
+ *
+ * `versions` and `repost` come from `postAuthor` alone. `versions` holds the
+ * IDs of all versions of an edited post, oldest first; absent when it was never
+ * edited or X did not say. `repost` is true only when X says the post repeats
+ * another one; absent means "not one" or "X did not say", so it is never read
+ * as proof that a post is original.
  */
-export type PostAuthor = { found: true; authorId: string; latestId: string | null } | { found: false; hidden: boolean };
+export type PostAuthor = { found: true; authorId: string; latestId: string | null; versions?: readonly string[]; repost?: true } | { found: false; hidden: boolean };

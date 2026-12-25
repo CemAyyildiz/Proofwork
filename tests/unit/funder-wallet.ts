@@ -17,6 +17,7 @@ export function horizonAccount(usdc: string | null, xlm = "10000.0000000", issue
     asset_code: "USDC",
     asset_issuer: issuer,
     balance: usdc,
+    limit: "922337203685.4775807",
     buying_liabilities: "0.0000000",
     selling_liabilities: "0.0000000",
     is_authorized: true,

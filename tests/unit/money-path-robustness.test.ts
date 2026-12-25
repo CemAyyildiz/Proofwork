@@ -69,6 +69,8 @@ describe("money routes run under the most Vercel Hobby allows", () => {
   it("an approve run stops starting picks a safety margin before the route's limit", () => {
     expect(MONEY_ROUTE_MAX_DURATION_S).toBe(300);
     expect(APPROVE_TIME_BUDGET_MS).toBe(300_000 - MONEY_ROUTE_MARGIN_MS);
+    // Build and send at Trustless Work's 30 s limit, then up to 20 s for Horizon and 20 s for the ledger read.
+    expect(MONEY_ROUTE_MARGIN_MS).toBeGreaterThanOrEqual(2 * 30_000 + 2 * 20_000);
     expect(APPROVE_CHUNK).toBe(MAX_PICKS_PER_APPROVE);
   });
 });
@@ -311,20 +313,54 @@ describe("campaign deadline bounds", () => {
 });
 
 describe("the public campaign page's escrow balance", () => {
-  it("is read from the ledger, never Trustless Work, and cached per contract id for 60 s", async () => {
+  /** `chain` is what the ledger holds for each contract; null = the read fails. */
+  function ledger(chain: Record<string, string | null>) {
     const escrow = new FakeEscrow();
     world.escrow = escrow;
+    cache.store.clear();
     const tw = vi.spyOn(escrow, "getEscrow");
-    const ledger = vi.spyOn(escrow, "readOnChain").mockImplementation(async (id: string) => ({ balance: id === "C_ONE" ? "40" : "7" }) as Awaited<ReturnType<FakeEscrow["readOnChain"]>>);
+    const read = vi.spyOn(escrow, "readOnChain").mockImplementation(async (id: string) => {
+      const balance = chain[id];
+      if (balance === null || balance === undefined) throw new Error("rpc down");
+      return { balance } as Awaited<ReturnType<FakeEscrow["readOnChain"]>>;
+    });
+    return { read, tw };
+  }
+  const AT = Date.UTC(2026, 11, 24, 10, 0, 0);
+
+  it("is read from the ledger, never Trustless Work, and shared by the views of one minute", async () => {
+    const { read, tw } = ledger({ C_ONE: "40", C_TWO: "7" });
     const { cachedEscrowBalance, ESCROW_BALANCE_TTL_S } = await import("@/services/escrow-balance");
     expect(cache.calls).toContainEqual({ keyParts: ["escrow-balance"], options: { revalidate: ESCROW_BALANCE_TTL_S } });
     expect(ESCROW_BALANCE_TTL_S).toBe(60);
-    expect(await cachedEscrowBalance("C_ONE")).toBe("40");
-    expect(await cachedEscrowBalance("C_ONE")).toBe("40");
-    expect(await cachedEscrowBalance("C_TWO")).toBe("7");
-    expect(ledger).toHaveBeenCalledTimes(2);
+    expect(await cachedEscrowBalance("C_ONE", "40", AT)).toBe("40");
+    expect(await cachedEscrowBalance("C_ONE", "40", AT + 59_000)).toBe("40");
+    expect(await cachedEscrowBalance("C_TWO", "7", AT)).toBe("7");
+    expect(read).toHaveBeenCalledTimes(2);
     expect(tw).not.toHaveBeenCalled();
     expect(readFileSync("src/app/(public)/c/[slug]/page.tsx", "utf8")).not.toMatch(/getEscrow\(\)/);
+  });
+
+  // Next's cache hands out an entry of any age once more before it reads again, so an old one must not be found at all.
+  it("never comes from an earlier minute: a view an hour later reads the ledger, and a failed read is not covered by the old figure", async () => {
+    const chain: Record<string, string | null> = { C_ONE: "0" };
+    const { read } = ledger(chain);
+    const { cachedEscrowBalance } = await import("@/services/escrow-balance");
+    expect(await cachedEscrowBalance("C_ONE", "0", AT)).toBe("0");
+    chain["C_ONE"] = "50";
+    expect(await cachedEscrowBalance("C_ONE", "0", AT + 3_600_000)).toBe("50");
+    expect(read).toHaveBeenCalledTimes(2);
+    chain["C_ONE"] = null;
+    await expect(cachedEscrowBalance("C_ONE", "0", AT + 7_200_000)).rejects.toThrow("rpc down");
+  });
+
+  it("is read again within the minute once our own record changed: a fund, a release or a return", async () => {
+    const chain: Record<string, string | null> = { C_ONE: "50" };
+    ledger(chain);
+    const { cachedEscrowBalance } = await import("@/services/escrow-balance");
+    expect(await cachedEscrowBalance("C_ONE", "50", AT)).toBe("50");
+    chain["C_ONE"] = "40";
+    expect(await cachedEscrowBalance("C_ONE", "40", AT + 1_000)).toBe("40");
   });
 
   it("a fast read leaves no timer behind; a slow one times out", async () => {

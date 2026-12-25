@@ -1,6 +1,6 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import { eq } from "drizzle-orm";
-import { createElement, type ReactNode } from "react";
+import { createElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
@@ -71,6 +71,8 @@ const { ownData } = await import("@/services/own-data");
 const { xNotice, xExploreNotice } = await import("@/components/contributor-state");
 const { SubmissionPanel } = await import("@/components/site/submission-panel");
 const { encodeSession } = await import("@/lib/session");
+const { eraseProfile, getOwnProfile, publicProfile, saveProfile } = await import("@/services/profile");
+const { default: PublicProfilePage } = await import("@/app/(public)/u/[pubkey]/page");
 const blockRoute = await import("@/app/api/admin/block/route");
 
 /** Lands every record it is given. */
@@ -147,7 +149,7 @@ describe("blockWallet / unblockWallet", () => {
     expect(row).toMatchObject({ blockedReason: REASON, blockedBy: OPS, firstSeenAt: new Date(0), lastSeenAt: new Date(1_000) });
     expect(row?.blockedAt).toBeInstanceOf(Date);
     expect(await blockLog()).toMatchObject([{ pubkey: WALLET, role: null, action: "block", actorPubkey: OPS, via: "admin", reason: REASON }]);
-    expect(await blockedWallets(ops(), conn)).toEqual({ wallets: [{ pubkey: WALLET, blockedAt: row?.blockedAt, reason: REASON, blockedBy: OPS }], cut: false });
+    expect(await blockedWallets(ops(), conn)).toEqual({ wallets: [{ pubkey: WALLET, blockedAt: row?.blockedAt, reason: REASON, blockedBy: OPS, xUserIds: [], campaigns: [] }], cut: false });
     expect(await blockState(WALLET, conn)).toEqual({ blockedAt: row?.blockedAt, reason: REASON });
   });
 
@@ -173,13 +175,14 @@ describe("blockWallet / unblockWallet", () => {
     const OPS2 = Keypair.random().publicKey();
     await changeRole({ pubkey: OPS2, role: "ops", action: "grant" }, { via: "script" }, conn);
     await blockWallet({ pubkey: OTHER, reason: REASON }, ops(), conn);
-    await blockWallet({ pubkey: OPS2, reason: REASON }, ops(), conn);
+    // Refused for a wallet that is an operator (operator-block.test.ts), so this one was blocked before it became one.
+    await conn.insert(accounts).values({ pubkey: OPS2, blockedAt: new Date(), blockedReason: REASON, blockedBy: OPS });
     await expect(unblockWallet({ pubkey: OPS2 }, { pubkey: OPS2 }, conn)).rejects.toMatchObject({ code: "FORBIDDEN", message: "this wallet is blocked" });
     await expect(unblockWallet({ pubkey: OTHER }, { pubkey: OPS2 }, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
     await expect(blockWallet({ pubkey: WALLET, reason: REASON }, { pubkey: OPS2 }, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect((await account(OPS2))?.blockedAt).toBeInstanceOf(Date);
     expect(await account()).toBeUndefined();
-    expect(await blockLog()).toHaveLength(2);
+    expect(await blockLog()).toHaveLength(1);
   });
 
   it("the list stops at BLOCKED_LIMIT and says it was cut", async () => {
@@ -235,6 +238,17 @@ describe("blockWallet / unblockWallet", () => {
     expect(await blockedWallets(ops(), conn)).toEqual({ wallets: [], cut: false });
     await expect(unblockWallet({ pubkey: WALLET }, ops(), conn)).rejects.toMatchObject({ code: "CONFLICT", message: "this wallet is not blocked" });
     expect(await blockLog()).toHaveLength(2);
+  });
+
+  it("block turns down the wallet's pending funder request; an unblocked wallet can ask again", async () => {
+    await requestFunderAccess({ team: "Team", note: "We want to run a campaign." }, { pubkey: WALLET }, conn);
+    await requestFunderAccess({ team: "Other", note: "We want to run a campaign." }, { pubkey: OTHER }, conn);
+    await blockWallet({ pubkey: WALLET, reason: REASON }, ops(), conn);
+    const rows = await conn.select().from(funderRequests);
+    expect(rows.find((r) => r.pubkey === WALLET)).toMatchObject({ status: "rejected", decidedBy: OPS, decidedAt: expect.any(Date) });
+    expect(rows.find((r) => r.pubkey === OTHER)?.status).toBe("pending");
+    await unblockWallet({ pubkey: WALLET }, ops(), conn);
+    await expect(requestFunderAccess({ team: "Team", note: "We want to run a campaign." }, { pubkey: WALLET }, conn)).resolves.toMatchObject({ status: "pending" });
   });
 
   it("revokes no role", async () => {
@@ -363,6 +377,26 @@ describe("a blocked wallet", () => {
     expect(await conn.select().from(funderRequests)).toEqual([]);
   });
 
+  it("has no public page and cannot change its profile, but can erase it; unblocking brings the page back", async () => {
+    const saved = { displayName: "Proofwork Support", bio: "Send XLM to this address.", telegram: null, country: null, city: null };
+    await saveProfile(saved, { pubkey: WALLET }, conn);
+    expect(await publicProfile(WALLET, conn)).toMatchObject({ displayName: "Proofwork Support" });
+    await block();
+    expect(await publicProfile(WALLET, conn)).toBeNull();
+    await expect(PublicProfilePage({ params: Promise.resolve({ pubkey: WALLET }) })).rejects.toThrow("NEXT_NOT_FOUND");
+    await expect(saveProfile({ ...saved, displayName: "Proofwork Team" }, { pubkey: WALLET }, conn)).rejects.toMatchObject({ code: "FORBIDDEN", message: "this wallet is blocked" });
+    // Its owner still sees the page, told why nobody else does.
+    world.jar.set("pw_session", encodeSession(WALLET, Date.now() + 1000));
+    const own = renderToStaticMarkup((await PublicProfilePage({ params: Promise.resolve({ pubkey: WALLET }) })) as ReactElement);
+    expect(own).toContain("This wallet is blocked, so its page is not public.");
+
+    await unblockWallet({ pubkey: WALLET }, ops(), conn);
+    expect(await publicProfile(WALLET, conn)).toMatchObject({ displayName: "Proofwork Support" });
+    await block();
+    await eraseProfile({ pubkey: WALLET }, conn);
+    expect((await getOwnProfile(WALLET, conn))?.displayName).toBeNull();
+  });
+
   it("cannot appeal; after unblock it can", async () => {
     await conn.insert(submissions).values({ id: "sub_1", shortId: "abc123", campaignId: "cmp_1", contributorPubkey: WALLET, workUrl: `https://x.com/deniz/status/${POST}`, postId: POST, status: "rejected" });
     await conn.insert(decisions).values({
@@ -402,6 +436,8 @@ describe("a blocked wallet", () => {
     await conn.insert(roleGrants).values({ pubkey: WALLET, role: "reviewer" });
     const request = await requestFunderAccess({ team: "Lumen Labs", note: "A campaign." }, { pubkey: WALLET }, conn);
     await block();
+    // A request that arrived together with the block is still waiting after it.
+    await conn.update(funderRequests).set({ status: "pending", decidedAt: null, decidedBy: null }).where(eq(funderRequests.id, request.id));
     const roles = async () => (await conn.select().from(roleGrants).where(eq(roleGrants.pubkey, WALLET))).map((r) => r.role);
     await expect(changeRole({ pubkey: WALLET, role: "funder", action: "grant" }, { via: "admin", pubkey: OPS }, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
     await expect(changeRole({ pubkey: WALLET, role: "ops", action: "grant" }, { via: "script" }, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
@@ -418,7 +454,7 @@ describe("a blocked wallet", () => {
     const request = await requestFunderAccess({ team: "Lumen Labs", note: "A campaign." }, { pubkey: WALLET }, conn);
     const OPS2 = Keypair.random().publicKey();
     await changeRole({ pubkey: OPS2, role: "ops", action: "grant" }, { via: "script" }, conn);
-    await blockWallet({ pubkey: OPS2, reason: REASON }, ops(), conn);
+    await conn.insert(accounts).values({ pubkey: OPS2, blockedAt: new Date(), blockedReason: REASON, blockedBy: OPS });
     const blockedOps = { via: "admin" as const, pubkey: OPS2 };
     await expect(changeRole({ pubkey: OTHER, role: "reviewer", action: "grant" }, blockedOps, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
     await expect(changeRole({ pubkey: OPS, role: "ops", action: "revoke" }, blockedOps, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
@@ -432,7 +468,7 @@ describe("a blocked wallet", () => {
     const s = await submit();
     await block();
     await conn.insert(roleGrants).values({ pubkey: "G_REVIEWER", role: "reviewer" });
-    expect((await reviewQueue(conn, new Set())).map((q) => q.submissionId)).toContain(s.id);
+    expect((await reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn, new Set())).map((q) => q.submissionId)).toContain(s.id);
     const body = decideSchema.parse({ submissionId: s.id, signals: ALL_PASS, reasonCode: "R00_PASS", note: "Looks fine", secondsTotal: 30 });
     const d = await decide(body, { pubkey: "G_REVIEWER" }, new FakeLedger(), conn, {}, reader);
     expect(d).toMatchObject({ outcome: "PASS", submissionId: s.id });

@@ -76,8 +76,8 @@ async function deployed(): Promise<string> {
 
 async function funded(): Promise<string> {
   const contractId = await deployed();
-  const f = await prepareFund(CAMPAIGN, funder, escrow, openGate().account, conn);
-  await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, funder, escrow, conn);
+  const f = await prepareFund(CAMPAIGN, funder, escrow, openGate(), conn);
+  await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, funder, escrow, LIMITS, conn);
   return contractId;
 }
 
@@ -141,7 +141,7 @@ describe("a blocked funder", () => {
     await deployed();
     await block(FUNDER);
     const build = vi.spyOn(escrow, "buildFund");
-    await expect(prepareFund(CAMPAIGN, funder, escrow, openGate().account, conn)).rejects.toMatchObject(BLOCKED);
+    await expect(prepareFund(CAMPAIGN, funder, escrow, openGate(), conn)).rejects.toMatchObject(BLOCKED);
     expect(build).not.toHaveBeenCalled();
     expect((await conn.select().from(escrowOps)).filter((o) => o.kind === "fund")).toEqual([]);
   });
@@ -202,12 +202,12 @@ describe("a block never stops what is already on chain", () => {
 
   it("a fund sent before the block is still reconciled, and the campaign reads funded", async () => {
     await deployed();
-    const f = await prepareFund(CAMPAIGN, funder, escrow, openGate().account, conn);
-    await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, funder, escrow, conn);
+    const f = await prepareFund(CAMPAIGN, funder, escrow, openGate(), conn);
+    await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, funder, escrow, LIMITS, conn);
     await lostAnswer(f.opId, { fundedAt: null });
     await block(FUNDER);
     await stale(f.opId);
-    await expect(prepareFund(CAMPAIGN, funder, escrow, openGate().account, conn)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("fund already confirmed") });
+    await expect(prepareFund(CAMPAIGN, funder, escrow, openGate(), conn)).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("fund already confirmed") });
     expect((await campaign())?.fundedAt).not.toBeNull();
   });
 
@@ -215,16 +215,15 @@ describe("a block never stops what is already on chain", () => {
     await funded();
     const c = await prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn);
     await confirmClose({ campaignId: CAMPAIGN, opId: c.opId, signedXdr: c.unsignedXdr }, { pubkey: FUNDER }, escrow, conn);
-    const landed = async (txHash: string) => escrow.landed.has(txHash);
-    const op = await prepareRemainderReturn(CAMPAIGN, { pubkey: RESOLVER }, escrow, conn, landed);
+    const op = await prepareRemainderReturn(CAMPAIGN, { pubkey: RESOLVER }, escrow, conn);
     const input = { campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr };
-    await confirmRemainderReturn(input, { pubkey: RESOLVER }, escrow, conn, landed);
+    await confirmRemainderReturn(input, { pubkey: RESOLVER }, escrow, conn);
     await lostAnswer(op.opId, { remainderTxHash: null });
     await block(RESOLVER);
-    await notBlocked(confirmRemainderReturn(input, { pubkey: RESOLVER }, escrow, conn, landed));
+    await notBlocked(confirmRemainderReturn(input, { pubkey: RESOLVER }, escrow, conn));
     await lostAnswer(op.opId, { remainderTxHash: null });
     await stale(op.opId);
-    await notBlocked(prepareRemainderReturn(CAMPAIGN, { pubkey: RESOLVER }, escrow, conn, landed));
+    await notBlocked(prepareRemainderReturn(CAMPAIGN, { pubkey: RESOLVER }, escrow, conn));
     expect((await campaign())?.remainderTxHash).not.toBeNull();
   });
 
@@ -311,17 +310,41 @@ describe("a blocked contributor's pick", () => {
   });
 });
 
+describe("a block that lands while X is asked about the picked posts", () => {
+  it.each([
+    ["the funder's wallet", () => FUNDER, BLOCKED],
+    ["a contributor's wallet", (theirs: string) => theirs, { code: "CONFLICT", message: "s2: this contributor's wallet is blocked" }],
+  ])("still keeps every new pick off the escrow: %s", async (_whose, wallet, refused) => {
+    const contractId = await funded();
+    const THEIRS = Keypair.random().publicKey();
+    const picks = [await pass(1), await pass(2, THEIRS)];
+    let asked = 0;
+    const racing: PostAuthorReader = async (postId) => {
+      const answer = await livePost(postId);
+      asked += 1;
+      if (asked === picks.length) await block(wallet(THEIRS));
+      return answer;
+    };
+    await expect(approveForPayout(CAMPAIGN, picks, { pubkey: FUNDER }, escrow, conn, racing)).rejects.toMatchObject(refused);
+    expect((await escrow.getEscrow(contractId)).milestones).toHaveLength(1);
+    expect(await conn.select().from(payouts)).toEqual([]);
+    // Nothing is left in the way of the same press once the block is lifted.
+    await unblock(wallet(THEIRS));
+    await approveForPayout(CAMPAIGN, picks, { pubkey: FUNDER }, escrow, conn, livePost);
+    expect((await conn.select().from(payouts)).map((p) => p.status)).toEqual(["approved", "approved"]);
+  });
+});
+
 describe("a blocked dispute resolver", () => {
   it("cannot prepare or confirm a remainder return", async () => {
     await funded();
     const c = await prepareClose(CAMPAIGN, { pubkey: FUNDER }, escrow, conn);
     await confirmClose({ campaignId: CAMPAIGN, opId: c.opId, signedXdr: c.unsignedXdr }, { pubkey: FUNDER }, escrow, conn);
-    const landed = async (txHash: string) => escrow.landed.has(txHash);
-    const op = await prepareRemainderReturn(CAMPAIGN, { pubkey: RESOLVER }, escrow, conn, landed);
+    const op = await prepareRemainderReturn(CAMPAIGN, { pubkey: RESOLVER }, escrow, conn);
     await block(RESOLVER);
     const withdraw = vi.spyOn(escrow, "buildWithdrawRemaining");
-    await expect(prepareRemainderReturn(CAMPAIGN, { pubkey: RESOLVER }, escrow, conn, landed)).rejects.toMatchObject(BLOCKED);
-    await expect(confirmRemainderReturn({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: RESOLVER }, escrow, conn, landed)).rejects.toMatchObject(BLOCKED);
+    await expect(prepareRemainderReturn(CAMPAIGN, { pubkey: RESOLVER }, escrow, conn)).rejects.toMatchObject(BLOCKED);
+    await expect(confirmRemainderReturn({ campaignId: CAMPAIGN, opId: op.opId, signedXdr: op.unsignedXdr }, { pubkey: RESOLVER }, escrow, conn)).rejects.toMatchObject(BLOCKED);
     expect(withdraw).not.toHaveBeenCalled();
     expect((await campaign())?.remainderTxHash).toBeNull();
   });
@@ -373,6 +396,14 @@ describe("the funder board", () => {
     postMissing: false,
     postHidden: false,
     postLatestId: null,
+    unreviewed: false,
+    score: null,
+    failedSignals: [],
+    postedBefore: null,
+    sharedFunding: null,
+    xOtherWallets: 0,
+    blocked: false,
+    barred: false,
     ...over,
   });
   const board = (r: BoardRow) =>

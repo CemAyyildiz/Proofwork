@@ -2,9 +2,12 @@ import "server-only";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { isAllowedOrigin } from "@/config/env";
-import { AppError, httpStatus, isAppError, type ErrorCode } from "./errors";
+import { AppError, httpStatus, INTERNAL_MESSAGE, isAppError, type ErrorCode } from "./errors";
+import { capital, clause } from "./format";
 import { describeError, log } from "./logger";
+import { PAGE_WALLET_HEADER } from "./page-wallet";
 import { enforce, limiters } from "./ratelimit";
+import { readSession } from "./session";
 
 /** `application/json`, with a charset parameter or without. */
 const JSON_CONTENT_TYPE = /^application\/json\s*(?:;\s*charset=[A-Za-z0-9._-]+\s*)?$/i;
@@ -37,22 +40,40 @@ export async function assertSameSiteWrite(req: Request): Promise<void> {
   throw AppError.forbidden("cross-site request refused");
 }
 
+/**
+ * Refuses a request from a page that shows another wallet than the one signed
+ * in to the browser now (src/lib/page-wallet.ts): what the visitor pressed was
+ * meant for the wallet they see. A request that names none passes.
+ */
+async function assertPageWallet(req: Request): Promise<void> {
+  const shown = req.headers.get(PAGE_WALLET_HEADER);
+  if (shown === null) return;
+  const session = await readSession();
+  if (session && session.pk !== shown) {
+    // No route has run yet, so a step a wallet signed was not sent.
+    throw new AppError("CONFLICT", "This page was opened with another wallet than the one signed in to this browser now. Reload it, then try again.", { sent: false });
+  }
+}
+
 /** Postgres stores no NUL character in text, so a body holding one is refused here rather than failing in a query. */
 function refuseNul(_key: string, value: unknown): unknown {
   if (typeof value === "string" && value.includes("\0")) throw new SyntaxError("NUL character");
   return value;
 }
 
-/**
- * Route-handler wrapper: refuses cross-site writes, parses the JSON body with
- * a zod schema, maps AppError to a status code, and never leaks internals on 500.
- */
 type Handler<I> = (input: I, req: Request) => Promise<Response | object>;
 
-export function jsonRoute<S extends z.ZodTypeAny>(schema: S, handler: Handler<z.infer<S>>): (req: Request) => Promise<Response> {
+/**
+ * Route-handler wrapper: refuses cross-site writes and pages of another
+ * wallet, parses the JSON body with a zod schema, maps AppError to a status
+ * code, and never leaks internals on 500. `anyWallet` is for the routes that
+ * sign in and out: they are pressed on a page of any wallet.
+ */
+export function jsonRoute<S extends z.ZodTypeAny>(schema: S, handler: Handler<z.infer<S>>, { anyWallet = false } = {}): (req: Request) => Promise<Response> {
   return async (req) => {
     try {
       await assertSameSiteWrite(req);
+      if (!anyWallet) await assertPageWallet(req);
       let raw: unknown = {};
       if (req.method !== "GET") {
         const text = await req.text();
@@ -70,7 +91,7 @@ export function jsonRoute<S extends z.ZodTypeAny>(schema: S, handler: Handler<z.
       const out = await handler(parsed.data, req);
       return out instanceof Response ? out : NextResponse.json(out);
     } catch (e) {
-      return errorResponse(e);
+      return errorResponse(e, req);
     }
   };
 }
@@ -96,14 +117,14 @@ export function parseRouteId(raw: string): string {
 const CLIENT_DETAILS: Partial<Record<ErrorCode, readonly string[]>> = {
   VALIDATION: ["issues"],
   RATE_LIMITED: ["retryAfter", "resetAt"],
-  // Funder caps, missing wallet items, and which side of an X binding is taken: the 409 copy names these.
-  CONFLICT: ["caps", "missing", "reason"],
+  // Funder caps, missing wallet items, which side of an X binding is taken, and what became of a step: the 409 copy names these.
+  CONFLICT: ["caps", "missing", "reason", "txHash", "milestoneIndex"],
   // "blocked".
   FORBIDDEN: ["reason"],
 };
 
-/** Detail keys any error may show: `finished`, the submission ids an approve request finished on chain before it failed. */
-const ANY_CODE_DETAILS: readonly string[] = ["finished"];
+/** Detail keys any error may show: `finished`, the submission ids an approve request finished on chain before it failed, and `sent`, false when a step was stopped before its transaction went out. */
+const ANY_CODE_DETAILS: readonly string[] = ["finished", "sent"];
 
 const issueSchema = z.object({ path: z.array(z.unknown()), message: z.string() });
 
@@ -116,27 +137,68 @@ function clientIssues(value: unknown): unknown {
   });
 }
 
-/** The client-safe part of an error's details, or null; whatever is held back is logged. */
-function clientDetails(e: AppError): Record<string, unknown> | null {
-  if (!e.details) return null;
+/** The client-safe part of an error's details, or null, and whether anything was held back. */
+function clientDetails(e: AppError): { shown: Record<string, unknown> | null; held: boolean } {
+  if (!e.details) return { shown: null, held: false };
   const allowed = [...(CLIENT_DETAILS[e.code] ?? []), ...ANY_CODE_DETAILS];
   const out: Record<string, unknown> = {};
   for (const key of allowed) {
     const value = key === "issues" ? clientIssues(e.details[key]) : e.details[key];
     if (value !== undefined) out[key] = value;
   }
-  const held = Object.keys(e.details).filter((k) => !allowed.includes(k));
-  if (held.length > 0) log.warn("error details kept server-side", { code: e.code, message: e.message, details: e.details });
-  return Object.keys(out).length > 0 ? out : null;
+  return { shown: Object.keys(out).length > 0 ? out : null, held: Object.keys(e.details).some((k) => !allowed.includes(k)) };
 }
 
-/** Maps a thrown error to a JSON error response; never leaks internals on 500, nor details outside `CLIENT_DETAILS`. */
-export function errorResponse(e: unknown): Response {
+/** Which request an error line belongs to: no query string, headers or body. The id finds it again in the platform's own log. */
+function requestFields(req: Request | undefined): Record<string, unknown> {
+  if (!req) return {};
+  return { method: req.method, path: new URL(req.url).pathname, requestId: req.headers.get("x-vercel-id") };
+}
+
+/** The rate limiter logs its own outage (`enforce`) and gives no cause; every other UNAVAILABLE carries one. */
+const alreadyLogged = (e: AppError) => e.code === "UNAVAILABLE" && e.cause === undefined;
+
+/**
+ * Maps a thrown error to a JSON error response; never leaks internals on 500,
+ * nor details outside `CLIENT_DETAILS`. Every answer of 500 or above leaves
+ * one error line that names the request, so it can be found afterwards.
+ */
+export function errorResponse(e: unknown, req?: Request): Response {
   if (isAppError(e)) {
-    return NextResponse.json({ error: e.code, message: e.message, details: clientDetails(e) }, { status: httpStatus(e.code) });
+    const status = httpStatus(e.code);
+    const { shown, held } = clientDetails(e);
+    const fields = { code: e.code, message: e.message, ...requestFields(req), ...(held ? { details: e.details } : {}) };
+    if (status >= 500) {
+      if (!alreadyLogged(e)) log.error("request failed", { ...fields, ...(e.cause === undefined ? {} : { cause: describeError(e.cause) }) });
+    } else if (held) {
+      log.warn("error details kept server-side", fields);
+    }
+    return NextResponse.json({ error: e.code, message: e.message, details: shown }, { status });
   }
-  log.error("unhandled route error", { err: describeError(e) });
-  return NextResponse.json({ error: "INTERNAL", message: "internal error" }, { status: 500 });
+  log.error("unhandled route error", { code: "INTERNAL", err: describeError(e), ...requestFields(req) });
+  return NextResponse.json({ error: "INTERNAL", message: INTERNAL_MESSAGE }, { status: 500 });
+}
+
+const ENTITIES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+const asText = (value: string) => value.replace(/[&<>"]/g, (c) => ENTITIES[c]!);
+
+/**
+ * `errorResponse` for a route that plain links open to download a file. A
+ * browser shows what such a link answers in place of the page it was on, so a
+ * visitor whose sign-in has ended is sent to `page`, which asks for the
+ * wallet, and any other refusal is a page of its own with the message and the
+ * way back. A request that asks for no page gets JSON.
+ */
+export async function downloadErrorResponse(e: unknown, req: Request, page: string): Promise<Response> {
+  if (!req.headers.get("accept")?.includes("text/html")) return errorResponse(e, req);
+  if (isAppError(e) && e.code === "UNAUTHENTICATED") return redirectTo(page);
+  const answer = errorResponse(e, req);
+  const { message } = (await answer.json()) as { message: string };
+  return new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>No file · Proofwork</title></head>` +
+      `<body><h1>The file could not be downloaded.</h1><p>${asText(clause(capital(message)))}.</p><p><a href="${asText(page)}">Back to the page</a></p></body></html>`,
+    { status: answer.status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } },
+  );
 }
 
 /**

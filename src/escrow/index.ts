@@ -3,11 +3,12 @@ import { Asset, Keypair } from "@stellar/stellar-sdk";
 import { env } from "@/config/env";
 import { NETWORKS } from "@/config/network";
 import { db } from "@/db/client";
-import { advisoryLock, DECISION_LEDGER_LOCK } from "@/db/advisory-lock";
+import { advisoryLock, DECISION_LEDGER_LOCK, PLATFORM_ADMIN_LOCK, PLATFORM_OPS_LOCK } from "@/db/advisory-lock";
 import { HorizonDecisionLedger } from "@/ledger/decision-ledger";
-import { hasUsdcTrustline } from "@/wallet/onboarding";
+import { recordJobRun } from "@/services/job-run";
+import { canBePaid } from "@/wallet/onboarding";
 import { sorobanEscrowReader } from "./chain-read";
-import { horizonTxLanded } from "./horizon";
+import { horizonAccount, horizonNumberRead, horizonTxLanded, horizonTxRead } from "./horizon";
 import type { EscrowPort } from "./port";
 import { TrustlessWorkAdapter } from "./trustless-work/adapter";
 import { TrustlessWorkClient } from "./trustless-work/client";
@@ -48,7 +49,14 @@ function wire(): Wiring {
       deployer: env.TW_DEPLOYER,
       chain: sorobanEscrowReader(env.SOROBAN_RPC_URL, new Asset("USDC", env.USDC_ISSUER).contractId(networkPassphrase)),
       txLanded: horizonTxLanded(env.HORIZON_URL),
-      receiverReady: (address) => hasUsdcTrustline(address, { horizonUrl: env.HORIZON_URL, usdcIssuer: env.USDC_ISSUER }),
+      txRead: horizonTxRead(env.HORIZON_URL),
+      numberRead: horizonNumberRead(env.HORIZON_URL),
+      accountBody: horizonAccount(env.HORIZON_URL),
+      receiverReady: (address, amount) => canBePaid(address, amount, { horizonUrl: env.HORIZON_URL, usdcIssuer: env.USDC_ISSUER }),
+      // Every campaign's steps are signed from these two accounts, in every instance.
+      turns: { admin: advisoryLock(db, PLATFORM_ADMIN_LOCK), ops: advisoryLock(db, PLATFORM_OPS_LOCK) },
+      // Either Trustless Work changed what it builds or somebody is changing its answers: /api/health shows it.
+      onRefused: (refusal) => recordJobRun(db, "escrow-refused", new Date(), refusal),
     }),
     ledger,
     platformKeys: { admin: platformAdmin.publicKey(), ops: platformOps.publicKey(), ledger: ledger.publicKey },

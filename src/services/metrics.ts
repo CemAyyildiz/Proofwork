@@ -39,7 +39,7 @@ export const SUMMARY_FIGURES: ReadonlyArray<{ key: SummaryKey; label: string; de
   { key: "active1d", label: "Active, 1 day", definition: "Accounts whose last sign-in was in the last 24 hours." },
   { key: "active7d", label: "Active, 7 days", definition: "Accounts whose last sign-in was in the last 7 days." },
   { key: "active30d", label: "Active, 30 days", definition: "Accounts whose last sign-in was in the last 30 days." },
-  { key: "xVerified", label: "X-verified", definition: "Rows in x_account: wallets with a connected X account." },
+  { key: "xVerified", label: "X connected", definition: "Rows in x_account: wallets with a connected X account." },
   { key: "contributors", label: "Contributors", definition: "Distinct submitters." },
   { key: "approved", label: "Approved", definition: "Submissions with a PASS decision." },
   { key: "paidUsers", label: "Paid users", definition: "Distinct contributors with a released payout." },

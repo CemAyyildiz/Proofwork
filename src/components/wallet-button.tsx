@@ -2,15 +2,19 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, useTransition, type KeyboardEvent } from "react";
 import { publicEnv } from "@/config/public-env";
 import { profileTabPath, promptTarget } from "@/domain/profile";
 import { Avatar } from "@/components/profile/avatar";
 import { shortKey } from "@/lib/format";
+import { pageWallet } from "@/lib/page-wallet";
+import { signedOut } from "@/lib/signed-out";
+import { isSignatureRejection, walletErrorMessage } from "@/wallet/errors";
 import { login, logout, WalletCancelled } from "@/wallet/kit";
-import { isSignatureRejection, walletErrorMessage } from "@/wallet/onboarding";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
+import { useFocusNext } from "@/components/use-focus-next";
+import { useSignedOut } from "@/components/use-form-error";
 
 const COPIED_MS = 1500;
 
@@ -18,7 +22,7 @@ const itemClass =
   "flex w-full items-center justify-between gap-3 rounded-full px-3.5 py-2.5 text-left text-sm font-medium text-text-2 hover:bg-white/5 hover:text-text focus-visible:bg-white/5 focus-visible:text-text";
 
 export function WalletButton({
-  pubkey,
+  pubkey: rendered,
   className,
   menuPlacement = "down",
   variant = "primary",
@@ -34,7 +38,14 @@ export function WalletButton({
   inlineError?: boolean;
 }) {
   const router = useRouter();
-  const [busy, setBusy] = useState(false);
+  // The page was rendered for this wallet, but its sign-in may have ended since: then it is offered again, in place.
+  const over = useSignedOut();
+  const pubkey = over ? null : rendered;
+  const [leaving, setLeaving] = useState(false);
+  const [working, setWorking] = useState(false);
+  const [refreshing, startRefresh] = useTransition();
+  // Busy until the next page is here, so a second press never opens the wallet list again.
+  const busy = working || refreshing;
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState<"idle" | "copied" | "failed">("idle");
@@ -42,19 +53,31 @@ export function WalletButton({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuId = useId();
+  const focusNext = useFocusNext();
+  const [connectId, walletId] = [`${menuId}-connect`, `${menuId}-wallet`];
+
+  /** The refresh after a press is still part of it. */
+  const busyLabel = leaving ? "Disconnecting…" : working ? "Waiting for wallet…" : "Signing in…";
 
   /** Runs a wallet action; when it names a path, goes there. The refresh re-reads the session on every layout, the shared ones included. */
-  async function run(action: () => Promise<string | null>) {
-    setBusy(true);
+  async function run(what: "sign-in" | "disconnect", action: () => Promise<string | null>) {
+    setLeaving(what === "disconnect");
+    setWorking(true);
     setError(null);
+    // Off while it runs, the button loses the focus: it goes to the one that is there afterwards.
+    const [before, after] = what === "sign-in" ? [connectId, walletId] : [walletId, connectId];
     try {
       const to = await action();
-      if (to) router.push(to);
-      router.refresh();
+      focusNext(after);
+      startRefresh(() => {
+        if (to) router.push(to);
+        router.refresh();
+      });
     } catch (e) {
+      focusNext(before);
       if (!(e instanceof WalletCancelled)) setError(isSignatureRejection(e) ? "Signature cancelled in your wallet." : walletErrorMessage(e));
     } finally {
-      setBusy(false);
+      setWorking(false);
     }
   }
 
@@ -64,6 +87,13 @@ export function WalletButton({
     const { pathname, search, hash } = window.location;
     return promptTarget(needsProfile, pathname, search, hash);
   }
+
+  // A menu link keeps the header, so a page may come back for a visitor who is not signed in under a header that still shows a wallet.
+  useEffect(() => {
+    // A connect button inside the page does not say which wallet the header above it shows.
+    if (!inlineError) pageWallet.set(rendered);
+    signedOut.set(rendered === null);
+  }, [rendered, inlineError]);
 
   useEffect(() => {
     if (!open) return;
@@ -139,6 +169,7 @@ export function WalletButton({
         <>
           <button
             ref={triggerRef}
+            id={walletId}
             type="button"
             disabled={busy}
             aria-haspopup="menu"
@@ -150,7 +181,7 @@ export function WalletButton({
             className="flex h-11 items-center gap-2.5 rounded-full border border-white/10 bg-white/[0.06] pl-[5px] pr-3.5 font-mono text-[12.5px] font-medium text-text transition-colors duration-200 hover:bg-white/[0.12] disabled:opacity-50 md:h-[38px]"
           >
             <Avatar pubkey={pubkey} className="size-7 rounded-full" />
-            <span aria-hidden="true">{busy ? "Disconnecting…" : shortKey(pubkey)}</span>
+            <span aria-hidden="true">{busy ? busyLabel : shortKey(pubkey)}</span>
           </button>
           {open ? (
             <div
@@ -171,7 +202,7 @@ export function WalletButton({
                 onNavigate={() => setOpen(false)}
                 onDisconnect={() => {
                   close();
-                  void run(async () => {
+                  void run("disconnect", async () => {
                     await logout();
                     return null;
                   });
@@ -181,7 +212,7 @@ export function WalletButton({
           ) : null}
         </>
       ) : (
-        <Button size="sm" variant={variant} busy={busy} busyLabel="Waiting for wallet…" onClick={() => run(signIn)}>
+        <Button id={connectId} size="sm" variant={variant} busy={busy} busyLabel={busyLabel} onClick={() => run("sign-in", signIn)}>
           Connect wallet
         </Button>
       )}

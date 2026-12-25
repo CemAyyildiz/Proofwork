@@ -2,8 +2,11 @@
 # Reject commit messages carrying AI attribution.
 set -euo pipefail
 msg_file="$1"
-if grep -Eiq '^(co-authored-by|signed-off-by).*(claude|anthropic|gpt|openai|copilot|ai)' "$msg_file" \
-   || grep -Eiq 'generated with .*(claude|ai)|🤖|noreply@anthropic\.com' "$msg_file"; then
+# "ai" only as a word of its own: it is also in "gmail" and in people's names.
+ai='(^|[^a-z])ai([^a-z]|$)'
+if grep -Ei '^(co-authored-by|signed-off-by)' "$msg_file" | grep -Eiq "claude|anthropic|gpt|openai|copilot|$ai" \
+   || grep -Ei 'generated with ' "$msg_file" | grep -Eiq "claude|$ai" \
+   || grep -Eiq '🤖|noreply@anthropic\.com' "$msg_file"; then
   echo "commit-msg: AI attribution is not allowed in commit messages." >&2
   exit 1
 fi

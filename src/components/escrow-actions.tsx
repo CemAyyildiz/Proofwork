@@ -1,12 +1,15 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { fetchOrSay } from "@/lib/send-json";
-import { SIGN_WITHIN, throwIfExpired, TxExpiredError } from "@/components/tx-window";
+import { useId, useState, useTransition } from "react";
+import { makesStale } from "@/lib/send-json";
+import { escrowCall } from "@/components/money-call";
+import { SIGN_WITHIN } from "@/components/tx-window";
 import { Button } from "@/components/ui/button";
+import { useFocusNext } from "@/components/use-focus-next";
+import { useSaid } from "@/components/use-form-error";
+import { describeStop, isStale, type Notice, type PreparedStep, walletStep } from "@/components/wallet-step";
 import { signTransaction } from "@/wallet/kit";
-import { isSignatureRejection, walletErrorMessage } from "@/wallet/onboarding";
 
 type Stage = "draft" | "deployed" | "funded" | "closed";
 
@@ -23,6 +26,7 @@ export function EscrowActions({
   offerStep = true,
   blocked = false,
   canAbandon = false,
+  fundSent = false,
 }: {
   campaignId: string;
   funderPubkey: string;
@@ -31,44 +35,53 @@ export function EscrowActions({
   offerStep?: boolean;
   /** A limit is reached, or the wallet is not ready or could not be checked: deploy and fund stay off. The server refuses them as well. */
   blocked?: boolean;
-  /** Deployed, not funded, and no fund transaction was ever sent: the campaign can be given up. */
+  /** Deployed, not funded, and no fund transaction can still land: the campaign can be given up. */
   canAbandon?: boolean;
+  /** A fund transaction was sent before. With `canAbandon` it failed. */
+  fundSent?: boolean;
 }) {
   const router = useRouter();
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [action, setAction] = useState<"deploy" | "fund" | "abandon" | null>(null);
+  // A step stays busy until the refreshed page is here, so its button is never offered again once it is done.
+  const [refreshing, startRefresh] = useTransition();
+  const [working, setWorking] = useState(false);
+  const busy = working || refreshing ? action : null;
+  const [notice, setNotice] = useSaid<Notice>();
   const [confirming, setConfirming] = useState(false);
+  const focusNext = useFocusNext();
+  const id = useId();
+
+  function begin(what: "deploy" | "fund" | "abandon") {
+    setAction(what);
+    setWorking(true);
+    setNotice(null);
+  }
 
   async function abandon() {
-    setBusy("abandon");
-    setError(null);
+    begin("abandon");
+    let stale = true;
     try {
-      await call(campaignId, { action: "abandon" });
-      router.refresh();
+      await escrowCall(campaignId, { action: "abandon" });
     } catch (e) {
-      setError(e instanceof Error ? e.message : "failed");
-    } finally {
-      setBusy(null);
-      setConfirming(false);
+      stale = makesStale(e);
+      setNotice({ tone: "fail", text: e instanceof Error ? e.message : "failed" });
     }
+    setWorking(false);
+    setConfirming(false);
+    if (stale) startRefresh(() => router.refresh());
   }
 
   async function run(kind: "deploy" | "fund") {
-    setBusy(kind);
-    setError(null);
-    let step: "prepare" | "sign" | "submit" = "prepare";
-    try {
-      const prepared = await call<{ opId: string; unsignedXdr: string }>(campaignId, { action: "prepare", kind });
-      step = "sign";
-      const signedXdr = await signTransaction(funderPubkey, prepared.unsignedXdr);
-      step = "submit";
-      await call(campaignId, { action: "submit", kind, opId: prepared.opId, signedXdr });
-      router.refresh();
-    } catch (e) {
-      setError(runError(step, e));
-    } finally {
-      setBusy(null);
-    }
+    begin(kind);
+    const end = await walletStep({
+      prepare: () => escrowCall<PreparedStep>(campaignId, { action: "prepare", kind }),
+      sign: (xdr) => signTransaction(funderPubkey, xdr),
+      submit: (op) => escrowCall(campaignId, { action: "submit", kind, ...op }),
+    });
+    // Done now or found done: the refreshed page says so itself.
+    if (end.kind !== "done" && end.kind !== "recorded" && end.kind !== "nothing") setNotice(describeStop(end, kind));
+    setWorking(false);
+    if (isStale(end)) startRefresh(() => router.refresh());
   }
 
   if (stage === "closed") return null;
@@ -88,34 +101,44 @@ export function EscrowActions({
           </Button>
         ) : null}
         {stage === "funded" ? <span className="text-sm text-accent">Funded. Contributors can submit.</span> : null}
-        {error ? (
-          <span role="alert" className="text-sm text-fail">
-            {error}
+        {notice ? (
+          <span role={notice.tone === "fail" ? "alert" : "status"} className={notice.tone === "fail" ? "text-sm text-fail" : "text-sm text-white/60"}>
+            {notice.text}
           </span>
         ) : null}
       </div>
       {stage === "deployed" && canAbandon ? (
         confirming ? (
           <div className="max-w-[680px] space-y-4 rounded-[20px] border border-fail-line bg-fail-soft p-5 text-sm leading-relaxed text-white/70">
-            <p>
-              Nothing is in this escrow: no fund transaction was ever sent for it, and the escrow is read to confirm it is empty
-              before anything changes. Abandoning closes the campaign and frees its place under your limits. It cannot be funded
-              afterwards.
-            </p>
+            <p id={`${id}-asked`}>{abandonText(fundSent)}</p>
             <div className="flex flex-wrap items-center gap-3">
               <Button variant="danger" size="sm" disabled={busy !== null} busy={busy === "abandon"} busyLabel="Closing…" onClick={() => void abandon()}>
                 Abandon campaign
               </Button>
-              <Button variant="secondary" size="sm" disabled={busy !== null} onClick={() => setConfirming(false)}>
+              <Button
+                id={`${id}-keep`}
+                aria-describedby={`${id}-asked`}
+                variant="secondary"
+                size="sm"
+                disabled={busy !== null}
+                onClick={() => {
+                  focusNext(`${id}-abandon`);
+                  setConfirming(false);
+                }}
+              >
                 Keep it
               </Button>
             </div>
           </div>
         ) : (
           <button
+            id={`${id}-abandon`}
             type="button"
             disabled={busy !== null}
-            onClick={() => setConfirming(true)}
+            onClick={() => {
+              focusNext(`${id}-keep`);
+              setConfirming(true);
+            }}
             className="inline-flex min-h-11 items-center text-sm text-fail underline decoration-fail/40 underline-offset-4 hover:decoration-fail disabled:opacity-35 md:min-h-0"
           >
             Abandon this campaign instead
@@ -126,29 +149,8 @@ export function EscrowActions({
   );
 }
 
-export async function call<T = unknown>(campaignId: string, body: unknown): Promise<T> {
-  const res = await fetchOrSay(`/api/campaigns/${campaignId}/escrow`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  // A proxy or platform error page is HTML, not JSON: the status still says what happened.
-  const json = (await res.json().catch(() => null)) as (T & { message?: string }) | null;
-  if (!res.ok) throwIfExpired(json);
-  if (!res.ok || json === null) throw new Error(json?.message ?? `request failed (${res.status})`);
-  return json;
-}
-
-/**
- * What the funder reads when a step stops. A wallet rejection is theirs to
- * retry. Once the signed transaction was handed to the server it may have
- * reached the chain whatever the answer, so the page is refreshed before
- * anything is signed again; unless the server says it expired unsent.
- */
-export function runError(step: "prepare" | "sign" | "submit", e: unknown): string {
-  if (step === "sign" && isSignatureRejection(e)) return "Signature cancelled";
-  const message = step === "sign" ? walletErrorMessage(e) : e instanceof Error ? e.message : "failed";
-  if (step === "submit" && e instanceof TxExpiredError) return `${message.replace(/\.$/, "")}. Nothing was sent.`;
-  if (step === "submit") return `${message.replace(/\.$/, "")}. The transaction may have reached the chain: refresh the page before trying again.`;
-  return message;
+/** What abandoning means, and why nothing can be in the escrow. */
+export function abandonText(fundSent: boolean): string {
+  const why = fundSent ? "the fund transaction sent earlier failed and can no longer land" : "no fund transaction was ever sent for it";
+  return `Nothing is in this escrow: ${why}, and the escrow is read to confirm it is empty before anything changes. Abandoning closes the campaign and frees its place under your limits. It cannot be funded afterwards.`;
 }

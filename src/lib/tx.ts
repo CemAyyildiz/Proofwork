@@ -28,6 +28,13 @@ export function txMaxTime(xdr: string, passphrase: string = publicEnv.networkPas
   return Number.isFinite(max) && max > 0 ? max : null;
 }
 
+/** Whose sequence number the envelope carries, and which. The network takes at most one transaction of an account with the same number. */
+export function txNumber(xdr: string, passphrase: string = publicEnv.networkPassphrase): { source: string; sequence: string } {
+  const parsed = parse(xdr, passphrase);
+  const { source, sequence } = parsed instanceof FeeBumpTransaction ? parsed.innerTransaction : parsed;
+  return { source, sequence };
+}
+
 /** True when the envelope's maxTime has passed at `nowMs`: the network would refuse it, so it is never sent. */
 export function isExpired(xdr: string, nowMs: number = Date.now(), passphrase: string = publicEnv.networkPassphrase): boolean {
   const max = txMaxTime(xdr, passphrase);

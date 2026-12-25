@@ -18,6 +18,8 @@ import {
   changeRole,
   decideRequest,
   funderAccessState,
+  campaignsNav,
+  openableCampaigns,
   latestFunderRequest,
   LOG_LIMIT,
   PENDING_LIMIT,
@@ -165,6 +167,10 @@ async function backdateLog(pubkey: string): Promise<void> {
   await asOwner(conn, async () => void (await conn.update(accessLog).set({ at: new Date(Date.now() - 1_000) }).where(eq(accessLog.pubkey, pubkey))));
 }
 
+/** A draft of TEAM's, `cmp_1`. */
+const draftOfTeam = () =>
+  conn.insert(campaigns).values({ id: "cmp_1", slug: "one", title: "One", brief: "b", rewardAmount: "5", budget: "50", deadlineAt: new Date(), funderPubkey: TEAM, disputeResolverPubkey: OTHER });
+
 describe("requestFunderAccess", () => {
   it("stores a pending request the wallet and the operator can both see", async () => {
     const r = await requestFunderAccess(REQUEST, team(), conn);
@@ -250,6 +256,7 @@ describe("decideRequest", () => {
   });
 
   it("an unknown request is NOT_FOUND", async () => {
+    await requestFunderAccess(REQUEST, team(), conn);
     await expect(decideRequest({ requestId: "frq_missing", decision: "approve" }, ops(), conn)).rejects.toMatchObject({ code: "NOT_FOUND" });
   });
 
@@ -381,6 +388,27 @@ describe("changeRole", () => {
   });
 });
 
+describe("accessOverview", () => {
+  it("lists what is still to be answered, each funder's last approved team, and who let a reviewer review everywhere", async () => {
+    const at = (minutes: number) => new Date(Date.now() + minutes * 60_000);
+    await approved();
+    await decideRequest({ requestId: (await requestFunderAccess(REQUEST, { pubkey: OTHER }, conn)).id, decision: "reject" }, ops(), conn);
+    // Asked again after losing the role, was refused, and got it back from the script: the approved name stays.
+    await conn.insert(funderRequests).values({ id: "frq_later", pubkey: TEAM, team: "Refused name", note: "n", status: "rejected", createdAt: at(1), decidedAt: at(2), decidedBy: OPS });
+    await changeRole({ pubkey: TEAM, role: "reviewer", action: "grant" }, { via: "admin", pubkey: OPS }, conn);
+    // Later entries of the same wallet that are about something else.
+    await draftOfTeam();
+    await conn.insert(accessLog).values([
+      { id: "acl_funder", pubkey: TEAM, role: "funder", action: "grant", via: "script", at: at(1) },
+      { id: "acl_one_campaign", pubkey: TEAM, role: "reviewer", action: "grant", via: "script", campaignId: "cmp_1", at: at(2) },
+    ]);
+    const view = await accessOverview(ops(), conn);
+    expect(view).toMatchObject({ pending: [], pendingTotal: 0 });
+    expect(view.funders).toEqual([{ pubkey: TEAM, team: REQUEST.team, grantedAt: expect.any(Date) }]);
+    expect(view.reviewers).toEqual([{ pubkey: TEAM, grantedBy: OPS, grantedAt: expect.any(Date) }]);
+  });
+});
+
 describe("accessOverview bounds", () => {
   it("reads the oldest pending requests up to the limit and says when more are waiting", async () => {
     const base = Date.UTC(2026, 9, 1);
@@ -394,9 +422,22 @@ describe("accessOverview bounds", () => {
     expect(view.pending.at(-1)?.id).toBe(`frq_${PENDING_LIMIT - 1}`);
 
     signIn(OPS);
-    const html = await render(AdminPage());
+    const html = await render(AdminPage({ searchParams: Promise.resolve({}) }));
     expect(html).toMatch(new RegExp(`Showing the (<!-- -->)?${PENDING_LIMIT}(<!-- -->)? oldest pending requests`));
     expect(html).not.toContain("newest entries");
+
+    // The rest is a page further, however many arrive ahead of it.
+    expect(html).toContain('href="/admin?requests=2#access-heading"');
+    expect(html).not.toContain(`>Team ${PENDING_LIMIT}<`);
+    const second = await render(AdminPage({ searchParams: Promise.resolve({ requests: "2" }) }));
+    expect(second).toContain(`>Team ${PENDING_LIMIT}<`);
+    expect(second).not.toContain(">Team 0<");
+    expect(second).toContain('href="/admin#access-heading"');
+    expect(second).not.toContain("requests=3");
+    // A page that is not there, or not a number, is the first one.
+    for (const requests of ["9", "0", "-1", "x", ["2", "2"]]) {
+      expect(await render(AdminPage({ searchParams: Promise.resolve({ requests }) }))).toContain(">Team 0<");
+    }
   });
 
   it("reads the newest log entries up to the limit and says when older ones exist", async () => {
@@ -412,7 +453,7 @@ describe("accessOverview bounds", () => {
     expect(view.log.at(-1)?.id).toBe("acl_1");
 
     signIn(OPS);
-    const html = await render(AdminPage());
+    const html = await render(AdminPage({ searchParams: Promise.resolve({}) }));
     expect(html).toMatch(new RegExp(`Showing the (<!-- -->)?${LOG_LIMIT}(<!-- -->)? newest entries`));
     expect(html).not.toContain("oldest pending requests");
   });
@@ -461,6 +502,9 @@ describe("funderAccessState", () => {
     await changeRole({ pubkey: TEAM, role: "reviewer", action: "grant" }, { via: "script" }, conn);
     await changeRole({ pubkey: TEAM, role: "reviewer", action: "revoke" }, { via: "script" }, conn);
     expect(await stateOf(TEAM)).toBe("none");
+    await draftOfTeam();
+    await conn.insert(accessLog).values({ id: "acl_scoped", pubkey: TEAM, role: "funder", action: "revoke", via: "script", campaignId: "cmp_1" });
+    expect(await stateOf(TEAM)).toBe("none");
   });
 });
 
@@ -485,6 +529,26 @@ describe("canManageCampaign", () => {
     const actor = { pubkey: "G_ELSE", roles: new Set(["funder", "reviewer", "ops"] as const) };
     expect(canManageCampaign(funded, actor)).toBe(false);
     expect(canManageCampaign(draft, actor)).toBe(false);
+  });
+
+  it.each([
+    ["a deploy that was only prepared", null, "intent", {}, false],
+    ["a deploy that was sent", null, "submitted", {}, true],
+    ["a deploy that was sent and failed", null, "failed", {}, true],
+    ["a deploy prepared again after one that was sent", null, "intent", { earlier: [{ unsignedHash: "a", maxTime: 1 }] }, true],
+    ["a deploy prepared twice and never sent", null, "intent", { earlier: [{ unsignedHash: "a", maxTime: 1, handed: true }] }, false],
+    ["a deploy prepared again and again, sent once", null, "intent", { earlier: [{ unsignedHash: "b", maxTime: 1, handed: true }, { unsignedHash: "a", maxTime: 1 }] }, true],
+    ["an escrow that was never funded", "C_ONE", "confirmed", {}, true],
+  ] as const)("the owner without the role opens an unfunded one once its deploy was sent, the page and the menu alike: %s", async (_, escrowContractId, status, payload, opens) => {
+    const actor = { pubkey: TEAM, roles: new Set<"funder">() };
+    await draftOfTeam();
+    await conn.update(campaigns).set({ escrowContractId });
+    await conn.insert(escrowOps).values({ id: "op_1", campaignId: "cmp_1", kind: "deploy", idempotencyKey: "k1", payload, status });
+    const mine = await conn.select().from(campaigns);
+    expect(await openableCampaigns(mine, actor, conn)).toEqual(opens ? mine : []);
+    expect(await campaignsNav(actor, conn)).toBe(opens ? "manage" : "request");
+    const stranger = { pubkey: OTHER, roles: new Set(["funder"] as const) };
+    expect(await openableCampaigns(mine, stranger, conn)).toEqual([]);
   });
 });
 
@@ -763,6 +827,7 @@ async function opRow(opId: string) {
 async function render(page: Promise<unknown>): Promise<string> {
   return renderToStaticMarkup((await page) as ReactElement);
 }
+const words = (html: string) => html.replace(/<(style|svg)[\s\S]*?<\/\1>/g, " ").replace(/<[^>]+>/g, " ").replace(/&#x27;/g, "'").replace(/\s+/g, " ").trim();
 
 describe("an approved wallet", () => {
   it("creates a campaign with the session it had before approval", async () => {
@@ -774,26 +839,45 @@ describe("an approved wallet", () => {
   });
 });
 
+describe("a funder whose sign-in ended", () => {
+  it("is asked to connect the wallet on its own campaign, not told that nothing is there", async () => {
+    const { slug } = await approvedWithCampaign();
+    // A sign-in lasts a day, a campaign weeks.
+    world.jar.delete("pw_session");
+    const html = await render(CampaignPage({ params: Promise.resolve({ slug }) }));
+    expect(html).toContain("Connect your Stellar wallet to continue.");
+    // The same answer for a slug that is not there: nothing about a campaign is said to a visitor.
+    expect(await render(CampaignPage({ params: Promise.resolve({ slug: "no-such-campaign" }) }))).toBe(html);
+    signIn(OTHER);
+    await expect(CampaignPage({ params: Promise.resolve({ slug }) })).rejects.toThrow("NEXT_NOT_FOUND");
+    await expect(CampaignPage({ params: Promise.resolve({ slug: "no-such-campaign" }) })).rejects.toThrow("NEXT_NOT_FOUND");
+  });
+});
+
 describe("a revoked funder", () => {
   it("cannot create a campaign, or deploy or fund an escrow", async () => {
     const { token, id } = await approvedWithCampaign();
+    const draft = (await (await campaignsRoute(post("/api/campaigns", campaignBody("Second")))).json()) as { id: string };
     await escrowStep(id, "deploy");
     await revokeTeam(token);
 
-    const create = await campaignsRoute(post("/api/campaigns", campaignBody("Second")));
+    const create = await campaignsRoute(post("/api/campaigns", campaignBody("Third")));
     expect(create.status).toBe(403);
     expect(await create.json()).toMatchObject({ error: "FORBIDDEN" });
-    expect(await conn.select().from(campaigns)).toHaveLength(1);
+    expect(await conn.select().from(campaigns)).toHaveLength(2);
 
-    for (const kind of ["deploy", "fund"]) {
-      const res = await escrowRoute(post(`/api/campaigns/${id}/escrow`, { action: "prepare", kind }), forCampaign(id));
+    for (const [campaign, kind] of [[draft.id, "deploy"], [id, "fund"]] as const) {
+      const res = await escrowCall(campaign, { action: "prepare", kind });
       expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ message: "requires funder role" });
     }
-    const c = (await conn.select().from(campaigns).where(eq(campaigns.id, id)))[0];
-    expect(c?.fundedAt).toBeNull();
+    // A deploy that is recorded is not built again, for its owner as for anybody.
+    expect(await (await escrowCall(id, { action: "prepare", kind: "deploy" })).json()).toMatchObject({ error: "CONFLICT", message: "escrow already deployed" });
+    expect(await conn.select().from(escrowOps)).toHaveLength(1);
+    expect((await campaignRow(id)).fundedAt).toBeNull();
   });
 
-  it("gets a not-found page for a campaign it never funded", async () => {
+  it("gets a not-found page for a draft it never deployed", async () => {
     const { token, slug } = await approvedWithCampaign();
     await revokeTeam(token);
     await expect(CampaignPage({ params: Promise.resolve({ slug }) })).rejects.toThrow("NEXT_NOT_FOUND");
@@ -832,26 +916,59 @@ describe("a revoked funder", () => {
     expect(await logRes.json()).toEqual([expect.objectContaining({ decision_id: "dec_1", contributor_pubkey: contributor })]);
   });
 
-  it("cannot approve, release or close on a campaign it deployed but never funded", async () => {
+  it("cannot approve or release on a campaign it deployed but never funded, and nobody else can close it", async () => {
     const { token, id } = await approvedWithCampaign();
     await escrowStep(id, "deploy");
-    // A close prepared while it still had the role, to submit after losing it.
-    const close = await prepared(id, "close");
     await revokeTeam(token);
 
-    for (const body of [
-      { action: "prepare", kind: "release", submissionIds: ["sub_1"] },
-      { action: "prepare", kind: "close" },
-      { action: "submit", kind: "close", opId: close.opId, signedXdr: close.unsignedXdr },
-      { action: "approve", submissionIds: ["sub_1"] },
-    ]) {
+    for (const body of [{ action: "prepare", kind: "release", submissionIds: ["sub_1"] }, { action: "approve", submissionIds: ["sub_1"] }]) {
       const res = await payoutsCall(id, body);
       expect(res.status).toBe(403);
-      expect(await res.json()).toMatchObject({ error: "FORBIDDEN" });
+      expect(await res.json()).toMatchObject({ error: "FORBIDDEN", message: "requires funder role" });
     }
+    await changeRole({ pubkey: OTHER, role: "funder", action: "grant" }, { via: "script" }, conn);
+    signIn(OTHER);
+    expect((await payoutsCall(id, { action: "prepare", kind: "close" })).status).toBe(403);
+    expect((await escrowCall(id, { action: "abandon" })).status).toBe(403);
     expect((await campaignRow(id)).closedAt).toBeNull();
-    expect((await opRow(close.opId)).status).toBe("intent");
     expect(escrow.submits).toBe(1);
+  });
+
+  it("gives up a campaign it deployed but never funded: its page says why it cannot go on and offers just that", async () => {
+    const { token, id, slug } = await approvedWithCampaign();
+    await escrowStep(id, "deploy");
+    await revokeTeam(token);
+
+    const page = words(await render(CampaignPage({ params: Promise.resolve({ slug }) })));
+    expect(page).toContain("This wallet no longer has funder access, so deploy and fund are not offered; you can abandon it instead.");
+    expect(page).toContain("Next step No funder access");
+    expect(page).toContain("Abandon this campaign instead");
+    for (const gone of ["2 · Fund budget", "Before you fund", "Share it once"]) expect.soft(page, gone).not.toContain(gone);
+    const list = words(await render(CampaignsPage()));
+    expect(list).toContain("Your campaigns This wallet no longer has funder access. You can still approve payouts, release them and close these campaigns. One that was never funded can be abandoned on its page.");
+    expect(list).toContain("Next: No funder access");
+    expect(list).not.toContain("Campaigns you funded");
+
+    const res = await escrowCall(id, { action: "abandon" });
+    expect(res.status).toBe(200);
+    expect((await campaignRow(id)).closedAt).toBeInstanceOf(Date);
+    expect(escrow.submits).toBe(1);
+    // Nothing is left to abandon there.
+    expect(words(await render(CampaignsPage()))).not.toContain("can be abandoned");
+  });
+
+  it("closes a campaign it never funded to get back the money in its escrow, as its page offers", async () => {
+    const { token, id, slug } = await approvedWithCampaign();
+    await escrowStep(id, "deploy");
+    escrow.escrows.get((await campaignRow(id)).escrowContractId ?? "")!.balance = "5";
+    await revokeTeam(token);
+
+    const page = await render(CampaignPage({ params: Promise.resolve({ slug }) }));
+    expect(words(page)).toContain("This escrow holds 5 USDC although the campaign was never funded. To get the money back, close it");
+    expect(page).toMatch(/<button(?![^>]*\sdisabled="")[^>]*>(?:(?!<\/button>).)*Close campaign/);
+    const op = await prepared(id, "close");
+    expect((await payoutsCall(id, { action: "submit", kind: "close", opId: op.opId, signedXdr: op.unsignedXdr })).status).toBe(200);
+    expect((await campaignRow(id)).closedAt).toBeInstanceOf(Date);
   });
 
   it("can reconcile a fund it submitted before the revocation, and the campaign becomes funded", async () => {
@@ -865,8 +982,15 @@ describe("a revoked funder", () => {
     await revokeTeam(token);
     expect((await campaignRow(id)).fundedAt).toBeNull();
 
-    // Deploy still needs the role, and another wallet gets nowhere on the fund path.
-    expect((await escrowCall(id, { action: "prepare", kind: "deploy" })).status).toBe(403);
+    // The budget may be in the escrow already: the owner still finds the campaign, to have the fund recorded.
+    const { slug } = await campaignRow(id);
+    expect(await campaignsNav({ pubkey: TEAM, roles: new Set() }, conn)).toBe("manage");
+    expect(await render(CampaignsPage())).toContain(`href="/campaigns/${slug}"`);
+    const page = words(await render(CampaignPage({ params: Promise.resolve({ slug }) })));
+    expect(page).toContain("2 · Fund budget");
+    expect(page).not.toContain("Before you fund");
+
+    // Another wallet gets nowhere on the fund path.
     signIn(OTHER);
     expect((await escrowCall(id, { action: "prepare", kind: "fund" })).status).toBe(403);
     world.jar.set("pw_session", token);
@@ -902,23 +1026,58 @@ describe("a revoked funder", () => {
     const { token, id } = await approvedWithCampaign();
     await escrowStep(id, "deploy");
     const res = await escrowCall(id, { action: "prepare", kind: "fund" });
-    const { opId } = (await res.json()) as { opId: string };
+    const { opId, unsignedXdr } = (await res.json()) as { opId: string; unsignedXdr: string };
     await conn.update(escrowOps).set({ status: "failed", error: "send-transaction timed out" }).where(eq(escrowOps.id, opId));
     await revokeTeam(token);
 
-    // The chain is asked, shows nothing, and the op is rebuilt at `intent`: from there it needs the role again.
-    const rebuilt = await escrowCall(id, { action: "prepare", kind: "fund" });
-    expect(rebuilt.status).toBe(200);
-    const { unsignedXdr } = (await rebuilt.json()) as { unsignedXdr: string };
-    expect((await opRow(opId)).status).toBe("intent");
+    // The chain is asked, and shows nothing. Asking again stays open, since the first one may still land. The wallet gets no other to sign.
+    for (let i = 0; i < 2; i++) {
+      const refused = await escrowCall(id, { action: "prepare", kind: "fund" });
+      expect(refused.status).toBe(403);
+      expect(await refused.json()).toMatchObject({
+        error: "FORBIDDEN",
+        message: "the fund transaction sent earlier has not gone through, and a new one needs funder access, which this wallet no longer has",
+      });
+      expect((await opRow(opId)).status).toBe("failed");
+    }
     expect((await escrowCall(id, { action: "submit", kind: "fund", opId, signedXdr: unsignedXdr })).status).toBe(403);
-    // Asking again stays open, since the first one may still land; it sends nothing.
-    expect((await escrowCall(id, { action: "prepare", kind: "fund" })).status).toBe(200);
     expect((await campaignRow(id)).fundedAt).toBeNull();
     expect(escrow.submits).toBe(1);
     const contractId = (await campaignRow(id)).escrowContractId;
     expect(contractId).not.toBeNull();
     expect((await escrow.getEscrow(contractId ?? "")).balance).toBe("0");
+  });
+
+  it.each([
+    ["landed", true],
+    ["did not land", false],
+  ])("has a deploy it sent before the revocation looked up, and signs no other: one that %s", async (_, landed) => {
+    const { token, id, slug } = await approvedWithCampaign();
+    const res = await escrowCall(id, { action: "prepare", kind: "deploy" });
+    const { opId, unsignedXdr } = (await res.json()) as { opId: string; unsignedXdr: string };
+    if (landed) await escrow.submit(unsignedXdr);
+    await conn.update(escrowOps).set({ status: "submitted", updatedAt: new Date(Date.now() - STALE_SUBMITTED_MS - 1000) }).where(eq(escrowOps.id, opId));
+    await revokeTeam(token);
+    const page = () => render(CampaignPage({ params: Promise.resolve({ slug }) }));
+    expect(words(await page())).toContain("1 · Deploy escrow");
+    // Without an escrow there is nothing to abandon yet.
+    expect(words(await render(CampaignsPage()))).not.toContain("can be abandoned");
+
+    const press = async () => {
+      const looked = await escrowCall(id, { action: "prepare", kind: "deploy" });
+      expect(looked.status).toBe(landed ? 409 : 403);
+      expect(await looked.json()).toMatchObject({ message: expect.stringContaining(landed ? "deploy already confirmed" : "the deploy transaction sent earlier has not gone through, and a new one needs funder access") });
+    };
+    await press();
+    if (!landed) {
+      // It can still land, so the button that looks it up stays until it no longer can.
+      expect(words(await page())).toContain("1 · Deploy escrow");
+      await conn.update(escrowOps).set({ payload: sql`${escrowOps.payload} || '{"maxTime": 1}'::jsonb` }).where(eq(escrowOps.id, opId));
+      await press();
+    }
+    const after = words(await page());
+    expect(after).toContain(`This wallet no longer has funder access, so deploy and fund are not offered${landed ? "; you can abandon it instead" : ""}.`);
+    expect(after).not.toContain("1 · Deploy escrow");
   });
 
   it("only the owner can submit a release or a close the owner prepared", async () => {
@@ -1100,13 +1259,13 @@ describe("admin page", () => {
     await changeRole({ pubkey: OTHER, role: "reviewer", action: "grant" }, { via: "script" }, conn);
     for (const wallet of [TEAM, OTHER]) {
       signIn(wallet);
-      await expect(AdminPage()).rejects.toThrow("NEXT_NOT_FOUND");
+      await expect(AdminPage({ searchParams: Promise.resolve({}) })).rejects.toThrow("NEXT_NOT_FOUND");
     }
   });
 
   it("asks a visitor without a session to connect, and shows nothing else", async () => {
     await requestFunderAccess(REQUEST, team(), conn);
-    const html = await render(AdminPage());
+    const html = await render(AdminPage({ searchParams: Promise.resolve({}) }));
     expect(html).toContain("Connect your Stellar wallet");
     expect(html).not.toContain(REQUEST.team);
     expect(html).not.toContain("Access log");
@@ -1116,10 +1275,10 @@ describe("admin page", () => {
     await requestFunderAccess(REQUEST, team(), conn);
     await changeRole({ pubkey: OTHER, role: "funder", action: "grant" }, { via: "script" }, conn);
     signIn(OPS);
-    const html = await render(AdminPage());
+    const html = await render(AdminPage({ searchParams: Promise.resolve({}) }));
     expect(html).toContain(REQUEST.team);
     expect(html).toContain(REQUEST.note);
-    expect(html).toContain(`aria-label="${TEAM}"`);
+    expect(html).toContain(`title="${TEAM}"`);
     expect(html).toMatch(/<button[^>]*>.*?Approve.*?<\/button>/);
     expect(html).toMatch(/<button[^>]*>.*?Reject.*?<\/button>/);
     expect(html).toMatch(/<button[^>]*>.*?Revoke.*?<\/button>/);
@@ -1140,7 +1299,7 @@ describe("admin page", () => {
     });
     await changeRole({ pubkey: TEAM, role: "reviewer", action: "grant", campaignId: "cmp_scope" }, { via: "script" }, conn);
     signIn(OPS);
-    const html = await render(AdminPage());
+    const html = await render(AdminPage({ searchParams: Promise.resolve({}) }));
     expect(html).toMatch(/<td[^>]*>reviewer<span[^>]*> · campaign (<!-- -->)?cmp_scope<\/span><\/td>/);
     expect(html).toMatch(/<td[^>]*>ops<\/td>/);
     expect(html.match(/· campaign/g)).toHaveLength(1);
@@ -1156,7 +1315,7 @@ describe("admin page", () => {
     await tick();
     await revokeFunder(TEAM, ops(), conn);
     signIn(OPS);
-    const html = await render(AdminPage());
+    const html = await render(AdminPage({ searchParams: Promise.resolve({}) }));
 
     const logTable = html.slice(html.indexOf("Access log"));
     const rows = [...logTable.matchAll(/<tr class="border-t border-line">(.*?)<\/tr>/g)].map((m) => m[1] ?? "");
@@ -1166,22 +1325,22 @@ describe("admin page", () => {
     const [revoke, grant, reviewer, bootstrap] = rows.map(cells);
 
     expect(revoke?.[0]).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC$/);
-    expect(revoke?.[1]).toContain(`aria-label="${TEAM}"`);
+    expect(revoke?.[1]).toContain(`title="${TEAM}"`);
     expect(revoke?.[2]).toBe("funder");
     expect(revoke?.[3]).toContain("revoke");
-    expect(revoke?.[4]).toContain(`aria-label="${OPS}"`);
+    expect(revoke?.[4]).toContain(`title="${OPS}"`);
 
-    expect(grant?.[1]).toContain(`aria-label="${TEAM}"`);
+    expect(grant?.[1]).toContain(`title="${TEAM}"`);
     expect(grant?.[2]).toBe("funder");
     expect(grant?.[3]).toContain("grant");
-    expect(grant?.[4]).toContain(`aria-label="${OPS}"`);
+    expect(grant?.[4]).toContain(`title="${OPS}"`);
 
-    expect(reviewer?.[1]).toContain(`aria-label="${OTHER}"`);
+    expect(reviewer?.[1]).toContain(`title="${OTHER}"`);
     expect(reviewer?.[2]).toBe("reviewer");
     expect(reviewer?.[3]).toContain("grant");
     expect(reviewer?.[4]).toBe("script");
 
-    expect(bootstrap?.[1]).toContain(`aria-label="${OPS}"`);
+    expect(bootstrap?.[1]).toContain(`title="${OPS}"`);
     expect(bootstrap?.[2]).toBe("ops");
     expect(bootstrap?.[4]).toBe("script");
   });
@@ -1204,14 +1363,13 @@ describe("workspace nav", () => {
     expect(campaignsItem(await shell())).toBe("Campaigns");
   });
 
-  it("keeps Campaigns for a revoked funder that owns a funded campaign, and not for one that never funded", async () => {
+  it("keeps Campaigns for a revoked funder that owns a campaign with an escrow, and not for one with a draft alone", async () => {
     const { token, id } = await approvedWithCampaign();
-    await escrowStep(id, "deploy");
     await revokeTeam(token);
     expect(campaignsItem(await shell())).toBe("Run a campaign");
-    await conn.update(campaigns).set({ fundedAt: new Date() }).where(eq(campaigns.id, id));
+    await conn.update(campaigns).set({ escrowContractId: "C_ONE" }).where(eq(campaigns.id, id));
     expect(campaignsItem(await shell())).toBe("Campaigns");
-    // Someone else's funded campaign does not count.
+    // Someone else's campaign does not count.
     signIn(OTHER);
     expect(campaignsItem(await shell())).toBe("Run a campaign");
   });
@@ -1378,6 +1536,7 @@ async function seedStages(): Promise<void> {
 describe("campaignsOverview and awaitingReturn", () => {
   it("lists every campaign with its stage and whose step it waits on, for the operator only", async () => {
     await seedStages();
+    await changeRole({ pubkey: TEAM, role: "funder", action: "grant" }, { via: "script" }, conn);
     for (const pubkey of [TEAM, OTHER]) await expect(campaignsOverview({ pubkey }, conn)).rejects.toMatchObject({ code: "FORBIDDEN" });
     const rows = await campaignsOverview(ops(), conn);
     expect(rows.map((r) => [r.campaign.id, r.stage, r.step.owner])).toEqual([
@@ -1390,10 +1549,30 @@ describe("campaignsOverview and awaitingReturn", () => {
     ]);
   });
 
+  it("names no step of a funder without the role on a campaign that is not funded, and every other step as before", async () => {
+    await seedStages();
+    await seedCampaign("c_deployed", { escrowContractId: "C_DEPLOYED", deadlineAt: new Date(Date.now() + 86_400_000) });
+    const steps = async () => Object.fromEntries((await campaignsOverview(ops(), conn)).map((r) => [r.campaign.id, r.step.kind]));
+    expect(await steps()).toEqual({ c_deployed: "revoked", c_draft: "revoked", c_open: "share", c_else: "remainder", c_await: "remainder", c_settled: "done", c_abandoned: "done" });
+    // Another role does not let it start one.
+    await conn.insert(roleGrants).values({ pubkey: TEAM, role: "reviewer" });
+    expect(await steps()).toMatchObject({ c_deployed: "revoked", c_draft: "revoked" });
+    // A role for one campaign counts for that one.
+    await conn.insert(roleGrants).values({ pubkey: TEAM, role: "funder", campaignId: "c_draft" });
+    expect(await steps()).toMatchObject({ c_deployed: "revoked", c_draft: "deploy" });
+    await changeRole({ pubkey: TEAM, role: "funder", action: "grant" }, { via: "script" }, conn);
+    expect(await steps()).toMatchObject({ c_deployed: "fund", c_draft: "deploy" });
+  });
+
   it("gives a wallet only the funded, closed, unreturned campaigns it is the resolver of; no role needed", async () => {
     await seedStages();
     expect((await awaitingReturn({ pubkey: OTHER }, conn)).map((c) => c.id)).toEqual(["c_await"]);
     expect(await awaitingReturn({ pubkey: TEAM }, conn)).toEqual([]);
+    // Never funded, but closed on chain: somebody's money is in its escrow.
+    await conn.insert(escrowOps).values({ id: "op_close", campaignId: "c_abandoned", kind: "dispute", idempotencyKey: "k_close", payload: {}, status: "submitted" });
+    expect((await awaitingReturn({ pubkey: OTHER }, conn)).map((c) => c.id)).toEqual(["c_await"]);
+    await conn.update(escrowOps).set({ status: "confirmed" }).where(eq(escrowOps.id, "op_close"));
+    expect((await awaitingReturn({ pubkey: OTHER }, conn)).map((c) => c.id)).toEqual(["c_abandoned", "c_await"]);
     expect(await awaitingReturn(ops(), conn)).toEqual([]);
   });
 
@@ -1436,21 +1615,23 @@ describe("admin page campaigns and returns", () => {
   it("shows the operator every campaign: title, funder, stage, deadline and whose step it waits on", async () => {
     await seedStages();
     signIn(OPS);
-    const html = await render(AdminPage());
+    const html = await render(AdminPage({ searchParams: Promise.resolve({}) }));
     const table = html.slice(html.indexOf('id="campaigns-heading"'), html.indexOf('id="access-heading"'));
     const rows = [...table.matchAll(/<tr class="border-t border-line">(.*?)<\/tr>/g)].map((m) => m[1] ?? "");
     expect(rows).toHaveLength(6);
     const awaiting = rows.find((r) => r.includes("Campaign c_await")) ?? "";
-    expect(awaiting).toContain(`aria-label="${TEAM}"`);
+    expect(awaiting).toContain(`title="${TEAM}"`);
     expect(awaiting).toContain("Closed, awaiting return");
     expect(awaiting).toContain("Resolver");
-    expect(awaiting).toContain(`aria-label="${OTHER}"`);
+    expect(awaiting).toContain(`title="${OTHER}"`);
     expect(awaiting).toMatch(/\d+ [A-Z][a-z]{2} · \d{2}:\d{2} UTC/);
     expect(rows.find((r) => r.includes("Campaign c_settled"))).toMatch(/Settled.*—/);
     expect(rows.find((r) => r.includes("Campaign c_draft"))).toMatch(/Draft.*Funder/);
     expect(html).toContain("Access log");
     expect(html).not.toContain("Awaiting your return");
-    expect(html).not.toContain("Return remainder</span>");
+    // The step is named in the row; the button to do it is the resolver's.
+    expect(awaiting).toContain("Return remainder");
+    expect(html).not.toContain("Return remainder</span></button>");
     expect(await shell()).toContain('href="/admin/metrics"');
     expect(await publicBar()).toContain('href="/admin/metrics"');
   });
@@ -1458,7 +1639,7 @@ describe("admin page campaigns and returns", () => {
   it("shows a resolver-only wallet just the campaigns awaiting its return, with Return remainder, and the nav links it there", async () => {
     await seedStages();
     signIn(OTHER);
-    const html = await render(AdminPage());
+    const html = await render(AdminPage({ searchParams: Promise.resolve({}) }));
     expect(html).toContain("Awaiting your return");
     expect(html).toContain("Campaign c_await");
     expect(html).toMatch(/<button[^>]*>.*?Return remainder.*?<\/button>/);
@@ -1477,7 +1658,7 @@ describe("admin page campaigns and returns", () => {
     await seedStages();
     await conn.update(campaigns).set({ remainderTxHash: "c".repeat(64) }).where(eq(campaigns.id, "c_await"));
     signIn(OTHER);
-    await expect(AdminPage()).rejects.toThrow("NEXT_NOT_FOUND");
+    await expect(AdminPage({ searchParams: Promise.resolve({}) })).rejects.toThrow("NEXT_NOT_FOUND");
     expect(await shell()).not.toContain('href="/admin"');
     expect(await publicBar()).not.toContain('href="/admin"');
   });
@@ -1486,7 +1667,7 @@ describe("admin page campaigns and returns", () => {
     await seedStages();
     await conn.update(campaigns).set({ disputeResolverPubkey: OPS }).where(eq(campaigns.id, "c_await"));
     signIn(OPS);
-    const html = await render(AdminPage());
+    const html = await render(AdminPage({ searchParams: Promise.resolve({}) }));
     expect(html).toContain("Awaiting your return");
     expect(html).toContain('id="campaigns-heading"');
     expect(html).toContain("Access log");

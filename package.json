@@ -5,7 +5,7 @@
   "license": "MIT",
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "tsx scripts/migration-gate.ts && next build",
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
@@ -17,13 +17,16 @@
     "db:studio": "drizzle-kit studio",
     "keys:gen": "tsx scripts/gen-testnet-keys.ts",
     "spike": "node --env-file=.env --import tsx scripts/escrow-spike.ts",
+    "prepare": "git config core.hooksPath .githooks || true",
     "check": "pnpm typecheck && pnpm lint && pnpm test",
     "accounts:prepare": "node --env-file=.env --import tsx scripts/prepare-testnet-accounts.ts",
     "escrow:close": "node --conditions=react-server --env-file=.env --import tsx scripts/close-escrow.ts",
+    "escrow:direct": "node --conditions=react-server --env-file-if-exists=.env --import tsx scripts/escrow-direct.ts",
     "role:grant": "node --env-file=.env --import tsx scripts/grant-role.ts",
     "results": "tsx scripts/results.ts",
     "evidence:dump": "node --env-file=.env --import tsx scripts/evidence-dump.ts",
     "x:check": "node --conditions=react-server --env-file=.env --import tsx scripts/x-check.ts",
+    "notices": "tsx scripts/third-party-notices.ts",
     "preflight": "node --conditions=react-server --env-file=.env --import tsx scripts/preflight.ts"
   },
   "dependencies": {
@@ -60,31 +63,6 @@
   },
   "packageManager": "pnpm@10.13.1",
   "engines": {
-    "node": ">=22.12"
-  },
-  "pnpm": {
-    "overrides": {
-      "axios": "1.21.1",
-      "cross-spawn": "7.1.2",
-      "es-toolkit": "1.53.2",
-      "follow-redirects": "1.16.2",
-      "sharp": "0.35.5",
-      "source-map-js": "1.2.2",
-      "toml": "5.0.1",
-      "ws@>=7.0.0 <7.5.14": "7.5.14",
-      "ws@>=8.0.0 <8.23.0": "8.23.0"
-    },
-    "packageExtensions": {
-      "drand-client": {
-        "dependencies": {
-          "@noble/hashes": "^1.8.0"
-        }
-      }
-    },
-    "patchedDependencies": {
-      "@reown/appkit-common@1.8.21": "patches/@reown__appkit-common@1.8.21.patch",
-      "@reown/appkit-scaffold-ui@1.8.21": "patches/@reown__appkit-scaffold-ui@1.8.21.patch",
-      "postgres@3.4.9": "patches/postgres@3.4.9.patch"
-    }
+    "node": ">=22.12 <27"
   }
 }

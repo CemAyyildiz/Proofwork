@@ -1,8 +1,9 @@
 import { z } from "zod";
+import { returnSlugSchema } from "@/domain/x-connect";
 import { toCsv } from "@/lib/csv";
 import { AppError } from "@/lib/errors";
 import { requireUser } from "@/lib/current-user";
-import { errorResponse } from "@/lib/http";
+import { downloadErrorResponse } from "@/lib/http";
 import { enforce, limiters } from "@/lib/ratelimit";
 import { REVIEW_LOG_COLUMNS, reviewLog } from "@/services/review";
 
@@ -13,11 +14,17 @@ const schema = z.object({
   format: z.enum(["csv", "json"]).default("csv"),
 });
 
-/** Review log export for reviewers and the campaign's funder; see `reviewLog`. */
+/**
+ * Review log export for reviewers and the campaign's funder; see `reviewLog`.
+ * The link on the campaign's own page gives its slug as `from`, so that a
+ * funder whose sign-in has ended comes back there: the review page, where the
+ * other links are, lists no log for them.
+ */
 export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }): Promise<Response> {
+  const query = new URL(req.url).searchParams;
   try {
     const { id } = await ctx.params;
-    const format = new URL(req.url).searchParams.get("format") ?? undefined;
+    const format = query.get("format") ?? undefined;
     const parsed = schema.safeParse({ id, format });
     if (!parsed.success) {
       throw AppError.validation("invalid request", { issues: parsed.error.issues.map((i) => ({ path: i.path, message: i.message })) });
@@ -39,6 +46,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
       },
     });
   } catch (e) {
-    return errorResponse(e);
+    const from = returnSlugSchema.safeParse(query.get("from"));
+    return downloadErrorResponse(e, req, from.success ? `/campaigns/${from.data}` : "/review");
   }
 }

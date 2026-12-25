@@ -99,14 +99,15 @@ async function founderSealedCampaign(): Promise<void> {
     deadlineAt: new Date(Date.now() + 86_400_000),
     funderPubkey: FUNDER,
     disputeResolverPubkey: "G_DR",
-    founderSealedReview: true,
     releaseSignerPubkey: FOUNDER,
   });
   const actor = { pubkey: FUNDER, platformAdmin: "G_ADMIN", platformOps: "G_OPS" };
   const d = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
   await confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn);
-  const f = await prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn);
-  await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, conn);
+  const f = await prepareFund(CAMPAIGN, actor, escrow, openGate(), conn);
+  await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, LIMITS, conn);
+  // Founder-sealed campaigns are no longer deployed or funded: this one was, before that rule.
+  await conn.update(campaigns).set({ founderSealedReview: true });
   await conn.insert(submissions).values({ id: SUBMISSION, shortId: "s1", campaignId: CAMPAIGN, contributorPubkey: "G_C1", workUrl: "https://x.com/a/status/1", status: "decided" });
   await conn.insert(decisions).values({
     id: "dec_1",
@@ -212,8 +213,8 @@ describe("payouts route, winner campaign", () => {
     const actor = { pubkey: FUNDER, platformAdmin: "G_ADMIN", platformOps: "G_OPS" };
     const d = await prepareDeploy(CAMPAIGN, actor, escrow, openGate(), conn);
     await confirmDeploy({ campaignId: CAMPAIGN, opId: d.opId, signedXdr: d.unsignedXdr }, actor, escrow, LIMITS, conn);
-    const f = await prepareFund(CAMPAIGN, actor, escrow, openGate().account, conn);
-    await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, conn);
+    const f = await prepareFund(CAMPAIGN, actor, escrow, openGate(), conn);
+    await confirmFund({ campaignId: CAMPAIGN, opId: f.opId, signedXdr: f.unsignedXdr }, actor, escrow, LIMITS, conn);
     for (let n = 1; n <= count; n++) {
       await conn.insert(submissions).values({ id: `sub_${n}`, shortId: `s${n}`, campaignId: CAMPAIGN, contributorPubkey: `G_C${n}`, workUrl: `https://x.com/a/status/${n}`, status: "decided" });
       await conn.insert(decisions).values({

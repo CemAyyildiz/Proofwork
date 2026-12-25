@@ -24,6 +24,12 @@ export function truncateMiddle(value: string, head: number, tail: number): strin
   return `${value.slice(0, head)}…${tail > 0 ? value.slice(-tail) : ""}`;
 }
 
+/** The first letter in upper case. */
+export const capital = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
+
+/** A message as the start of a sentence that goes on: one trailing period dropped, so ". Nothing was sent." never reads "..". */
+export const clause = (text: string): string => text.replace(/\.$/, "");
+
 /** Wallet address, 4 + 4. */
 export function shortKey(k: string): string {
   return truncateMiddle(k, 4, 4);

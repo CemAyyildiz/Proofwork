@@ -25,6 +25,8 @@ export interface LimitItem {
 /** The collapsed line for one missing wallet item; the full sentence opens under it. */
 function missingTitle(m: MissingItem): string {
   switch (m.item) {
+    case "signature":
+      return "One signature is not enough";
     case "account":
       return publicEnv.isMainnet ? "Create the account" : "Activate the account";
     case "trustline":
@@ -53,14 +55,14 @@ export function FundingReadinessPanel({
   address,
   step,
   readiness,
-  fundSent,
+  sent,
   limits = [],
 }: {
   address: string;
   step: FundingStep;
   readiness: FundingReadiness;
-  /** A fund transaction already went to the network; the wallet may read as short because the budget has left it. */
-  fundSent: boolean;
+  /** The step's transaction already went to the network. After a fund the wallet may read as short because the budget has left it. */
+  sent: boolean;
   /** Limits the campaign breaks; each is one more unmet item, listed first. */
   limits?: LimitItem[];
 }) {
@@ -113,7 +115,8 @@ export function FundingReadinessPanel({
 
   const what = step === "deploy" ? "deploy the escrow and fund the budget" : "fund the budget";
   const missing = readiness.status === "not-ready" ? readiness.missing : [];
-  const noAccount = missing.some((m) => m.item === "account");
+  // The trustline is a transaction too: it needs the account, and a key that can sign for it alone.
+  const trustlineLater = missing.some((m) => m.item === "account" || m.item === "signature");
   const locked = busy !== null || checking;
   const toFix = limits.length + missing.length;
 
@@ -125,11 +128,11 @@ export function FundingReadinessPanel({
     ) : m.item === "trustline" ? (
       <Button
         size="sm"
-        // Activation comes first: until then this is not the next thing to press, so it is not yellow.
-        variant={noAccount ? "secondary" : "primary"}
+        // Not the next thing to press yet, so not yellow.
+        variant={trustlineLater ? "secondary" : "primary"}
         busy={busy === "trustline"}
         busyLabel="Awaiting your signature…"
-        disabled={locked || noAccount}
+        disabled={locked || trustlineLater}
         onClick={() => void addTrustline()}
       >
         Add USDC trustline
@@ -207,13 +210,19 @@ export function FundingReadinessPanel({
             <Pill tone="wait">Not checked</Pill>
             <span className="min-w-0 flex-1 basis-[240px]">
               {publicEnv.networkName} didn&apos;t answer, so this wallet hasn&apos;t been checked.{" "}
-              {fundSent ? "Try again in a moment." : "Deploy and fund stay off until it has. Try again in a moment."}
+              {sent ? "Try again in a moment." : "Deploy and fund stay off until it has. Try again in a moment."}
             </span>
           </li>
         ) : null}
       </ol>
 
-      {fundSent && readiness.status !== "ready" ? (
+      {sent && step === "deploy" ? (
+        <p className="mt-3 text-[12.5px] leading-relaxed text-white/60">
+          A deploy transaction was already sent for this campaign and what became of it is not recorded yet, so the Deploy escrow
+          button stays on. Pressing it looks that transaction up first: if the escrow is there, it is recorded and nothing new is
+          built or signed.
+        </p>
+      ) : sent && readiness.status !== "ready" ? (
         <p className="mt-3 text-[12.5px] leading-relaxed text-white/60">
           A fund transaction was already sent for this campaign, so the Fund budget button stays on. Pressing it reads the escrow
           first: if the budget is there, the campaign is marked funded and nothing new is built or signed. That is also why this

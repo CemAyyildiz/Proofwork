@@ -52,6 +52,17 @@ describe("static security headers", () => {
   });
 });
 
+describe("code the build leaves out", () => {
+  it("is the AGPL relayer client the sealed-review SDK names but Proofwork never uses", async () => {
+    vi.resetModules();
+    const { default: config } = await import("../../next.config");
+    const alias = config.turbopack?.resolveAlias?.["@openzeppelin/relayer-plugin-channels"];
+    expect(alias).toBe("./src/config/no-relayer.ts");
+    const { ChannelsClient } = await import("@/config/no-relayer");
+    expect(() => new ChannelsClient()).toThrow("Proofwork ships no relayer");
+  });
+});
+
 describe("content security policy", () => {
   it("in production runs only scripts that carry the nonce, and what they load", () => {
     const csp = contentSecurityPolicy({ nonce: NONCE, network: "mainnet", dev: false });
@@ -95,6 +106,12 @@ describe("content security policy", () => {
     for (const name of ["frame-src", "connect-src", "img-src"]) {
       expect(directive(test, name).join(" ")).not.toMatch(/hot-labs|h4n\.app|herewallet/);
     }
+  });
+
+  it("on a mainnet build, lets the browser reach no Soroban RPC: only sealed reviews read one, and mainnet refuses them", () => {
+    const hosts = directive(contentSecurityPolicy({ nonce: NONCE, network: "mainnet", dev: false }), "connect-src");
+    expect(hosts.filter((h) => /soroban|rpc/i.test(h))).toEqual([]);
+    expect(directive(contentSecurityPolicy({ nonce: NONCE, network: "testnet", dev: false }), "connect-src")).toContain(NETWORKS.testnet.sorobanRpcUrl);
   });
 
   it("on a mainnet build, lets the browser reach no testnet host", () => {

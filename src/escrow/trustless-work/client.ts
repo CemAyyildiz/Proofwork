@@ -56,6 +56,16 @@ interface RawReply {
   retryAfter: string | null;
 }
 
+/** What the person at the page reads when a request comes back with an error; the path, the status and the body go into the details, which are only logged. */
+function refusal(status: number): string {
+  if (status === 429) return "Trustless Work is busy. Try again in a minute";
+  if (status >= 500) return `Trustless Work is not working right now (error ${status}). Try again in a few minutes`;
+  return `Trustless Work refused the request (error ${status})`;
+}
+
+/** For an answer that is no JSON or has another shape than its API had. */
+const UNREADABLE = "Trustless Work gave an answer that Proofwork cannot read. Try again in a few minutes";
+
 const unsignedSchema = z.object({ unsignedTransaction: z.string().min(1) });
 
 /** send-transaction's body is not versioned in swagger; we keep what we can and derive the hash locally. */
@@ -111,7 +121,6 @@ export type TwUnsigned = z.infer<typeof unsignedSchema>;
 export type TwSubmitted = z.infer<typeof submittedSchema>;
 export type TwEscrowRead = z.infer<typeof escrowReadSchema>;
 export type TwRoles = z.infer<typeof rolesSchema>;
-export type TwMilestoneRead = z.infer<typeof milestoneSchema>;
 
 export interface TwMilestoneWrite {
   description: string;
@@ -319,7 +328,7 @@ export class TrustlessWorkClient {
       log.debug("tw request", { method, path: shortPath, status: res.status, ms: Date.now() - started });
       return { ok: res.ok, status: res.status, text, retryAfter: res.headers.get("retry-after") };
     } catch (cause) {
-      throw new AppError("ESCROW", `trustless work unreachable: ${shortPath}`, { path: shortPath }, { cause });
+      throw new AppError("ESCROW", "Trustless Work did not answer. Try again in a minute", { path: shortPath }, { cause });
     }
   }
 
@@ -335,7 +344,7 @@ export class TrustlessWorkClient {
     const text = res.text;
 
     if (!res.ok) {
-      throw new AppError("ESCROW", `trustless work ${res.status} on ${shortPath}`, {
+      throw new AppError("ESCROW", refusal(res.status), {
         path: shortPath,
         status: res.status,
         body: text.slice(0, 500),
@@ -345,11 +354,11 @@ export class TrustlessWorkClient {
     try {
       json = JSON.parse(text);
     } catch (cause) {
-      throw new AppError("ESCROW", `trustless work returned non-JSON on ${shortPath}`, { path: shortPath }, { cause });
+      throw new AppError("ESCROW", UNREADABLE, { path: shortPath }, { cause });
     }
     const parsed = schema.safeParse(json);
     if (!parsed.success) {
-      throw new AppError("ESCROW", `trustless work response shape drifted on ${shortPath}`, {
+      throw new AppError("ESCROW", UNREADABLE, {
         path: shortPath,
         issues: parsed.error.issues.slice(0, 5),
         sample: text.slice(0, 300),

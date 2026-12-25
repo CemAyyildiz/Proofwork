@@ -1,7 +1,8 @@
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
-import { accounts, campaigns, decisions, escrowOps, funderRequests, payouts, submissions, xAccounts } from "@/db/schema";
+import { accounts, campaigns, decisions, escrowOps, funderRequests, payouts, profiles, submissions, xAccounts } from "@/db/schema";
+import { stageOf } from "@/components/contributor-state";
 import { campaignFacts, campaignPayouts, latestDecisionEvidence, latestDecisionId, publicDirectory, publicTotals, recentPayouts } from "@/services/public-directory";
 import { idempotencyKey } from "@/lib/ids";
 import { approveKeyParts, deliverKeyParts } from "@/services/op-keys";
@@ -112,6 +113,62 @@ describe("team names on the public pages", () => {
   });
 });
 
+const blockFunder = (pubkey: string) => conn.insert(accounts).values({ pubkey, blockedAt: new Date(), blockedReason: "phishing brief", blockedBy: "G_OPS" });
+
+describe("a campaign whose funder is blocked", () => {
+  it("is listed as not taking posts, after the open ones, and never as unfunded", async () => {
+    await addCampaign("c_ok", OTHER_FUNDER, { createdAt: new Date(Date.now() - DAY) });
+    await addCampaign("c_stopped", FUNDER);
+    expect((await publicDirectory(conn)).map((r) => [r.id, r.open])).toEqual([["c_stopped", true], ["c_ok", true]]);
+    await blockFunder(FUNDER);
+    const rows = await publicDirectory(conn);
+    expect(rows.map((r) => [r.id, r.open])).toEqual([["c_ok", true], ["c_stopped", false]]);
+    expect(rows.map((r) => stageOf(r))).toEqual(["open", "paused"]);
+  });
+});
+
+describe("campaignFacts", () => {
+  it("counts the posts that passed on chain and the prizes given, and names the funder's wallet", async () => {
+    await addCampaign("c_a", FUNDER, { prizes: ["5", "5", "5"], deadlineAt: new Date(Date.now() - DAY) });
+    const paid = await addSubmission("c_a", "paid");
+    const given = await addSubmission("c_a", "decided");
+    const passed = await addSubmission("c_a", "decided");
+    const unrecorded = await addSubmission("c_a", "decided");
+    const failed = await addSubmission("c_a", "rejected");
+    await addSubmission("c_a");
+    await addDecision("d1", paid, H(1));
+    await addDecision("d2", given, H(2));
+    await addDecision("d3", passed, H(3));
+    await addDecision("d4", unrecorded, null);
+    await addDecision("d5", failed, H(5), "FAIL");
+    await addPayout("p1", paid, "released", H(11));
+    await addPayout("p2", given, "approved", null);
+    expect(await campaignFacts("c_a", conn)).toEqual({ team: null, funder: FUNDER, funderPage: false, funderBlocked: false, closing: false, sealed: false, submissions: 6, inReview: 1, toPick: 0, passed: 3, given: 2, paid: 1, lost: 0, paidAmount: "5", elsewhere: "0", left: "95", fundSent: false, barred: false });
+  });
+
+  it("counts the passes the funder can still pick, on hold ones too, and none that nobody can", async () => {
+    await addCampaign("c_a", FUNDER, { prizes: ["5", "5", "5"], deadlineAt: new Date(Date.now() - DAY) });
+    const given = await addSubmission("c_a", "decided");
+    await addPayout("p1", given, "approved", null);
+    await addSubmission("c_a", "decided");
+    await addSubmission("c_a", "decided");
+    const inReview = await addSubmission("c_a");
+    expect(await campaignFacts("c_a", conn)).toMatchObject({ inReview: 1, toPick: 0 });
+    await conn.update(submissions).set({ status: "rejected" }).where(eq(submissions.id, inReview));
+    expect(await campaignFacts("c_a", conn)).toMatchObject({ inReview: 0, toPick: 2 });
+    await blockFunder(FUNDER);
+    expect(await campaignFacts("c_a", conn)).toMatchObject({ funderBlocked: true, toPick: 2 });
+  });
+
+  it("says whether the funder has a public page, which a block takes away", async () => {
+    await addCampaign("c_a", FUNDER);
+    await conn.insert(profiles).values({ pubkey: FUNDER, displayName: "Team A" });
+    expect(await campaignFacts("c_a", conn)).toMatchObject({ funderPage: true, funderBlocked: false });
+    await blockFunder(FUNDER);
+    expect(await campaignFacts("c_a", conn)).toMatchObject({ funderPage: false, funderBlocked: true });
+  });
+});
+
 describe("publicTotals", () => {
   it("counts only decisions with a tx hash and only released payouts", async () => {
     await addCampaign("c_a", FUNDER);
@@ -126,7 +183,7 @@ describe("publicTotals", () => {
     await addPayout("p2", s2, "approved", null, "100");
     await addPayout("p3", s3, "failed", null, "100");
 
-    expect(await publicTotals(conn)).toEqual({ paidAmount: "7.5000000", payouts: 1, decisions: 2, campaigns: 1, registered: 0, xVerified: 0, paidContributors: 1 });
+    expect(await publicTotals(conn)).toEqual({ paidAmount: "7.5000000", payouts: 1, decisions: 2, campaigns: 1, registered: 0, xVerified: 0, paidContributors: 1, ownCampaigns: null });
   });
 
   it("counts accounts, X links and paid contributors, and no wallet address leaves", async () => {
@@ -157,6 +214,28 @@ describe("publicTotals", () => {
   });
 });
 
+describe("campaigns Proofwork funded itself", () => {
+  it("are counted apart from those of other teams, unlisted and unfunded ones left out", async () => {
+    await addCampaign("c_own", FUNDER);
+    await addCampaign("c_team", OTHER_FUNDER);
+    await addCampaign("c_draft", FUNDER, { fundedAt: null });
+    await addCampaign("c_test", FUNDER, { unlistedAt: new Date() });
+    expect(await publicTotals(conn, [FUNDER])).toMatchObject({ campaigns: 2, ownCampaigns: 1 });
+  });
+
+  it("leave nothing for other teams when every campaign is Proofwork's", async () => {
+    await addCampaign("c_1", FUNDER);
+    await addCampaign("c_2", FUNDER);
+    const t = await publicTotals(conn, [FUNDER]);
+    expect(t.campaigns - (t.ownCampaigns ?? 0)).toBe(0);
+  });
+
+  it("are not counted at all where no wallet of ours is listed: no guess", async () => {
+    await addCampaign("c_1", FUNDER);
+    expect((await publicTotals(conn, [])).ownCampaigns).toBeNull();
+  });
+});
+
 describe("an unlisted campaign", () => {
   it("leaves the directory, the payouts, the totals and the latest decision, and nothing else", async () => {
     await addCampaign("c_live", FUNDER);
@@ -172,7 +251,7 @@ describe("an unlisted campaign", () => {
 
     expect((await publicDirectory(conn)).map((r) => r.id)).toEqual(["c_live"]);
     expect((await recentPayouts(10, conn)).map((p) => p.campaignSlug)).toEqual(["slug-c_live"]);
-    expect(await publicTotals(conn)).toEqual({ paidAmount: "10.0000000", payouts: 1, decisions: 1, campaigns: 1, registered: 0, xVerified: 0, paidContributors: 1 });
+    expect(await publicTotals(conn)).toEqual({ paidAmount: "10.0000000", payouts: 1, decisions: 1, campaigns: 1, registered: 0, xVerified: 0, paidContributors: 1, ownCampaigns: null });
     expect(await latestDecisionId(conn)).toBe("d_live");
   });
 });
@@ -238,6 +317,17 @@ describe("latestDecisionEvidence", () => {
     });
   });
 
+  it.each(["failed", "submitted"] as const)("leaves out a step of the submission itself that is only %s", async (status) => {
+    await addCampaign("c_a", FUNDER);
+    const s = await addSubmission("c_a", "decided");
+    await addDecision("d_a", s, "d".repeat(64));
+    const op = (id: string, kind: "mark_delivered" | "approve", key: string, state: "confirmed" | "failed" | "submitted", txHash: string) =>
+      conn.insert(escrowOps).values({ id, campaignId: "c_a", kind, idempotencyKey: key, payload: {}, status: state, txHash });
+    await op("o_deliver", "mark_delivered", idempotencyKey(deliverKeyParts("c_a", s)), "confirmed", "1".repeat(64));
+    await op("o_approve", "approve", idempotencyKey(approveKeyParts("c_a", s)), status, "2".repeat(64));
+    expect((await latestDecisionEvidence(conn))?.txs.map((t) => t.label).sort()).toEqual(["Decision pw:d_a", "Mark delivered"]);
+  });
+
   it("picks the same decision every time when two share a time", async () => {
     await addCampaign("c_a", FUNDER);
     await addDecision("d_1", await addSubmission("c_a", "decided"), "a".repeat(64));
@@ -289,6 +379,10 @@ describe("campaignPayouts", () => {
 
     const rows = await campaignPayouts("c_a", conn);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ shortId: "s1", releaseTxHash: HASH, decisionId: "d_paid" });
+    expect(rows[0]).toMatchObject({ shortId: "s1", releaseTxHash: HASH, decisionId: "d_paid", postRemovedAt: null });
+
+    const removed = new Date();
+    await conn.update(submissions).set({ postRemovedAt: removed }).where(eq(submissions.id, paid));
+    expect((await campaignPayouts("c_a", conn))[0]?.postRemovedAt).toEqual(removed);
   });
 });

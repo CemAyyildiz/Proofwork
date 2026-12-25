@@ -1,20 +1,24 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
+import Link from "next/link";
 import { AdminAccess } from "@/components/admin-access";
+import { AdminReviewers } from "@/components/admin-reviewers";
 import { BlockedWallets } from "@/components/blocked-wallets";
 import { SignedOut } from "@/components/signed-out";
 import { HashChip } from "@/components/ui/hash-chip";
-import { StagePill, stepOwner } from "@/components/workspace/campaign-phase";
+import { budgetLine, describeStep, plural, StagePill, stepOwner } from "@/components/workspace/campaign-phase";
 import { slotParts } from "@/components/workspace/campaign-list";
 import { Figure, Section } from "@/components/workspace/admin-kit";
 import { ax, figure, SlotMeter } from "@/components/workspace/kit";
 import { PageHeader } from "@/components/workspace/page-header";
 import { RemainderReturn } from "@/components/workspace/remainder-return";
+import { pinnedDisputeResolver, publicFundingSources } from "@/config/env";
 import { publicEnv } from "@/config/public-env";
 import { db } from "@/db/client";
 import type { Campaign } from "@/db/schema";
 import { currentUser } from "@/lib/current-user";
 import { isAppError } from "@/lib/errors";
+import type { NextStep } from "@/domain/campaign-status";
 import { formatDateShort, formatTimestamp } from "@/lib/format";
 import { accessOverview, awaitingReturn, campaignsOverview, LOG_LIMIT, PENDING_LIMIT, type CampaignOverviewRow } from "@/services/access";
 import { BLOCKED_LIMIT, blockedWallets } from "@/services/moderation";
@@ -32,21 +36,25 @@ async function opsOnly<T>(read: Promise<T>): Promise<T | null> {
 }
 
 /**
- * Operator page: every campaign and whose step it waits on, funder access
+ * Operator page: every campaign and whose step it waits on, funder access, reviewers
  * and blocked wallets. A wallet that is the dispute resolver of a closed campaign sees
  * only the campaigns whose remainder waits on it.
  */
-export default async function AdminPage() {
+export default async function AdminPage({ searchParams }: { searchParams: Promise<{ requests?: string | string[] }> }) {
   const user = await currentUser();
   if (!user) return <SignedOut />;
   const now = new Date();
+  const { requests } = await searchParams;
+  const requestsPage = requests === "newest" ? requests : Number(requests);
   // The services decide who may read what. A wallet with nothing here gets the same page as a wrong URL.
-  const access = await opsOnly(accessOverview(user, db));
-  const overview = await opsOnly(campaignsOverview(user, db, now));
+  const access = await opsOnly(accessOverview(user, db, requestsPage));
+  const overview = await opsOnly(campaignsOverview(user, db, now, publicFundingSources(), pinnedDisputeResolver()));
   const blocked = await opsOnly(blockedWallets(user, db));
   const xLinked = await opsOnly(xConnected(user, db));
   const awaiting = await awaitingReturn(user, db);
   const ops = access !== null && overview !== null;
+  // Whoever the resolver is: `awaiting` holds only the returns this wallet itself can sign.
+  const toReturn = overview?.filter((r) => r.stage === "closed_awaiting_return").length ?? 0;
   if (!ops && awaiting.length === 0) notFound();
 
   const wallet = (
@@ -62,22 +70,22 @@ export default async function AdminPage() {
 
       {ops ? (
         // Waiting requests lead when there are any; with none, the campaigns do and the requests are one quiet line.
-        access.pending.length > 0 ? (
+        access.pendingTotal > 0 ? (
           <div className="flex flex-wrap items-end gap-x-16 gap-y-8">
-            <Figure hero value={access.pending.length} label={access.pendingCut ? "requests shown, more waiting" : "requests waiting"} />
+            <Figure hero value={access.pendingTotal} label={access.pendingTotal === 1 ? "request waiting" : "requests waiting"} />
             <dl className="grid grid-cols-3 gap-x-8 sm:gap-x-12">
-              <Figure value={awaiting.length} label="remainders to return" />
-              <Figure value={overview.length} label="campaigns" />
-              <Figure value={access.funders.length} label="funders" />
+              <Figure value={toReturn} label={toReturn === 1 ? "remainder to return" : "remainders to return"} />
+              <Figure value={overview.length} label={overview.length === 1 ? "campaign" : "campaigns"} />
+              <Figure value={access.funders.length} label={access.funders.length === 1 ? "funder" : "funders"} />
             </dl>
           </div>
         ) : (
           <div className="space-y-6">
             <div className="flex flex-wrap items-end gap-x-16 gap-y-8">
-              <Figure hero value={overview.length} label="campaigns" />
+              <Figure hero value={overview.length} label={overview.length === 1 ? "campaign" : "campaigns"} />
               <dl className="grid grid-cols-2 gap-x-8 sm:gap-x-12">
-                <Figure value={awaiting.length} label="remainders to return" />
-                <Figure value={access.funders.length} label="funders" />
+                <Figure value={toReturn} label={toReturn === 1 ? "remainder to return" : "remainders to return"} />
+                <Figure value={access.funders.length} label={access.funders.length === 1 ? "funder" : "funders"} />
               </dl>
             </div>
             <p className="flex items-center gap-2.5 text-[14px] text-white/60">
@@ -121,12 +129,23 @@ export default async function AdminPage() {
           description="Approve or reject requests and revoke access. Every grant and revocation is written to the access log; a rejection changes no role and stays on the request."
         >
           <AdminAccess
-            pending={access.pending.map((r) => ({ id: r.id, pubkey: r.pubkey, team: r.team, note: r.note, requestedAt: formatDateShort(r.createdAt) }))}
+            pending={access.pending.map((r) => ({ id: r.id, pubkey: r.pubkey, team: r.team, note: r.note, telegram: r.telegram, requestedAt: formatDateShort(r.createdAt) }))}
             funders={access.funders.map((f) => ({ pubkey: f.pubkey, team: f.team, grantedAt: formatDateShort(f.grantedAt) }))}
             log={access.log.map((e) => ({ id: e.id, pubkey: e.pubkey, role: e.role, action: e.action, reason: e.reason, actor: e.actorPubkey, via: e.via, campaignId: e.campaignId, at: formatTimestamp(e.at) }))}
-            pendingCut={access.pendingCut ? PENDING_LIMIT : null}
+            pendingPage={access.pendingCut || access.pendingPage !== 1 ? { page: access.pendingPage, size: PENDING_LIMIT, more: access.pendingCut } : null}
             logCut={access.logCut ? LOG_LIMIT : null}
           />
+        </Section>
+      ) : null}
+
+      {access ? (
+        <Section
+          id="reviewers"
+          title="Reviewers"
+          count={access.reviewers.length}
+          description="Wallets that may score posts in every campaign they have no part in. Every grant and revocation is written to the access log."
+        >
+          <AdminReviewers reviewers={access.reviewers.map((r) => ({ pubkey: r.pubkey, grantedAt: formatDateShort(r.grantedAt), grantedBy: r.grantedBy }))} />
         </Section>
       ) : null}
 
@@ -158,10 +177,10 @@ export default async function AdminPage() {
           id="blocked"
           title="Blocked wallets"
           count={blocked.wallets.length}
-          description="A blocked wallet can sign in and read, but cannot submit, connect X, request funder access or appeal. Its past decisions and payouts stay, and so do its roles. Every block and unblock is written to the access log."
+          description="A blocked wallet can sign in and read, but cannot submit, connect X, request funder access, appeal, review or be given a prize. Its past decisions and payouts stay, and so do its roles. An X account it has or had connected cannot enter campaigns from another wallet. Its open campaigns take no new posts and can give no new prizes until it is unblocked. Every block and unblock is written to the access log."
         >
           <BlockedWallets
-            blocked={blocked.wallets.map((b) => ({ pubkey: b.pubkey, reason: b.reason, blockedAt: formatTimestamp(b.blockedAt), blockedBy: b.blockedBy }))}
+            blocked={blocked.wallets.map((b) => ({ pubkey: b.pubkey, reason: b.reason, blockedAt: formatTimestamp(b.blockedAt), blockedBy: b.blockedBy, xAccounts: b.xUserIds.map((id) => ({ id, href: xProfileUrl(id) })), campaigns: b.campaigns }))}
             cut={blocked.cut ? BLOCKED_LIMIT : null}
           />
         </Section>
@@ -179,7 +198,7 @@ function XAccountsTable({ rows }: { rows: XConnectedRow[] }) {
   const cell = "px-4 py-3 align-middle first:pl-6 last:pr-6";
   return (
     <div className="relative overflow-x-auto rounded-[24px] border border-white/[0.07] bg-[#0d0d0d] [&_tbody_tr]:transition-colors [&_tbody_tr:hover]:bg-white/[0.02]">
-      <table className="w-full min-w-[640px] text-sm">
+      <table className="w-full min-w-[760px] text-sm">
         <thead>
           <tr>
             <th scope="col" className={th}>X account</th>
@@ -198,7 +217,7 @@ function XAccountsTable({ rows }: { rows: XConnectedRow[] }) {
                 </a>
                 {r.blocked ? <span className="ml-2 rounded-full bg-white/10 px-2 py-0.5 font-mono text-[10.5px] uppercase tracking-[0.12em] text-white/70">blocked</span> : null}
               </td>
-              <td className={`${cell} [overflow-wrap:anywhere]`}>{r.displayName ?? <span className="text-white/25">—</span>}</td>
+              <td className={`${cell} min-w-[11rem] [overflow-wrap:anywhere]`}>{r.displayName ?? <span className="text-white/25">—</span>}</td>
               <td className={`${cell} font-mono text-[12.5px]`}>{r.telegram ? `@${r.telegram}` : <span className="text-white/25">—</span>}</td>
               <td className={cell}>
                 <Wallet pubkey={r.pubkey} />
@@ -258,7 +277,7 @@ function EscrowLine({ campaign: c, counts, now }: { campaign: Campaign; counts: 
         <div aria-hidden="true" className="h-2 rounded-[2px] border border-dashed border-white/15" />
       )}
       <p className="mt-1.5 font-mono text-[10.5px] uppercase tracking-[0.12em] text-white/55">
-        {funded ? `${counts.paid} of ${meter.total} paid · ${figure(c.budget)} USDC` : `${figure(c.budget)} USDC · not funded`}
+        {funded ? `${counts.paid} of ${meter.total} paid · ${figure(c.budget)} USDC` : `${figure(c.budget)} USDC · ${counts.escrow.sent === "fund" ? budgetLine(c, counts, now) : "not funded"}`}
       </p>
     </div>
   );
@@ -270,6 +289,12 @@ const th = "whitespace-nowrap px-4 py-3 text-left font-mono text-[10.5px] font-m
 // they fit. From sm: the campaign on the left, those four stacked on the right. From xl, the table.
 const td =
   "align-top xl:whitespace-nowrap xl:px-4 xl:py-4 xl:last:pr-6 max-xl:flex max-xl:min-w-0 max-xl:flex-wrap max-xl:items-center max-xl:gap-x-2 max-xl:gap-y-1 sm:max-xl:justify-end max-xl:before:font-mono max-xl:before:text-[10px] max-xl:before:uppercase max-xl:before:tracking-[0.16em] max-xl:before:text-white/55 max-xl:before:content-[attr(data-label)]";
+
+/** The step as the funder's pages name it, with how many wait when the name leaves the number out. */
+function stepWithCount(step: NextStep, c: Campaign): string {
+  const { title } = describeStep(step, c);
+  return step.count && !title.endsWith(` ${step.count}`) ? `${title} (${step.count})` : title;
+}
 
 /** Every campaign: a table from xl up, one card per campaign below it. */
 function CampaignsTable({ rows, now }: { rows: CampaignOverviewRow[]; now: Date }) {
@@ -287,27 +312,47 @@ function CampaignsTable({ rows, now }: { rows: CampaignOverviewRow[]; now: Date 
         </thead>
         {/* The row markup stays the plain table row; the card layout is set from here. */}
         <tbody className="max-xl:block max-xl:[&>tr]:flex max-xl:[&>tr]:flex-wrap max-xl:[&>tr]:items-center max-xl:[&>tr]:gap-x-5 max-xl:[&>tr]:gap-y-2.5 max-xl:[&>tr]:px-5 max-xl:[&>tr]:py-5 sm:max-xl:[&>tr]:grid sm:max-xl:[&>tr]:grid-cols-[minmax(0,1fr)_auto] sm:max-xl:[&>tr]:items-start sm:max-xl:[&>tr]:gap-x-8 sm:max-xl:[&>tr]:gap-y-2 sm:max-xl:[&>tr]:px-6 max-xl:[&>tr:first-child]:border-t-0">
-          {rows.map(({ campaign: c, counts, stage, step }) => {
+          {rows.map(({ campaign: c, counts, stage, step, funderCreatedWinners }) => {
             const owner = stepOwner(step, c);
             return (
               <tr key={c.id} className="border-t border-line">
-                <td className="align-top max-xl:mb-1 max-xl:block max-xl:basis-full sm:max-xl:row-span-4 sm:max-xl:mb-0 xl:min-w-[16rem] xl:py-4 xl:pl-6 xl:pr-4">
-                  <p className="font-semibold [overflow-wrap:anywhere]">{c.title}</p>
+                <td className="align-top max-xl:mb-1 max-xl:block max-xl:basis-full sm:max-xl:row-span-4 sm:max-xl:mb-0 xl:min-w-[12.5rem] xl:py-4 xl:pl-6 xl:pr-4">
+                  <Link href={`/c/${c.slug}`} className="font-semibold underline decoration-white/30 underline-offset-4 [overflow-wrap:anywhere] hover:decoration-white">
+                    {c.title}
+                  </Link>
                   <p className="mt-0.5 font-mono text-[11.5px] text-white/60 [overflow-wrap:anywhere]">{c.slug}</p>
                   <EscrowLine campaign={c} counts={counts} now={now} />
+                  {funderCreatedWinners.length > 0 ? (
+                    <div className="mt-3 max-w-[40ch] space-y-1.5 whitespace-normal text-[12.5px] leading-relaxed text-white/75">
+                      <p>
+                        {plural(funderCreatedWinners.length, "prize winner's wallet was", "prize winners' wallets were")} created by the funder:
+                      </p>
+                      <p className="flex flex-wrap gap-1.5">
+                        {funderCreatedWinners.map((w) => (
+                          <Wallet key={w} pubkey={w} />
+                        ))}
+                      </p>
+                    </div>
+                  ) : null}
                 </td>
                 {/* The chip says what it is: no label on the card. */}
                 <td className={`${td} max-xl:before:hidden`} data-label="Stage">
                   <StagePill stage={stage} />
+                  {/* A block says nothing about a closed campaign: that one gave its last prize. */}
+                  {counts.paused && c.closedAt === null ? <span className="text-[12.5px] text-white/70 xl:mt-2 xl:block xl:pl-1">Funder blocked</span> : null}
                 </td>
                 <td className={td} data-label="Waits on">
                   {owner ? (
                     <span className="flex flex-wrap items-center gap-2">
                       <span className="font-medium">{owner.label}</span>
+                      <span className="text-white/60">{stepWithCount(step, c)}</span>
                       {owner.wallet && owner.wallet !== c.funderPubkey ? <Wallet pubkey={owner.wallet} /> : null}
                     </span>
-                  ) : (
+                  ) : step.kind === "done" ? (
                     <span className="text-white/25">—</span>
+                  ) : (
+                    // Nobody can take a step, and the title says why.
+                    <span className="text-white/60">{describeStep(step, c).title}</span>
                   )}
                 </td>
                 <td className={td} data-label="Funder">

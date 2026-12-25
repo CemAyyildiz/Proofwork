@@ -25,6 +25,8 @@ function decision(shortId: string, signals: Signals, opts: { appealOf?: string; 
     campaign_slug: opts.campaign ?? "live-1",
     submission_short_id: shortId,
     work_url: opts.workUrl ?? `https://x.com/user_${shortId}/status/${1000 + clock}`,
+    submitted_at: new Date(Date.UTC(2026, 8, 19)).toISOString(),
+    posted_at: null,
     contributor_pubkey: `G_${shortId}`,
     decision_id: `dec_${clock}`,
     is_appeal: opts.appealOf !== undefined,
@@ -263,6 +265,10 @@ describe("parsing errors", () => {
 
   it("requires an id column in the planted list", () => {
     expect(() => parsePlanted("planted\ntrue\n")).toThrow(/submission_short_id" or "work_url"/);
+  });
+
+  it("requires an id in every row of the second reviewer's file, not only its column", () => {
+    expect(() => parseSecond("submission_short_id,work_url,outcome\nabc,,PASS\n,,FAIL\n")).toThrow("second reviewer: data row 2: needs submission_short_id or work_url");
   });
 
   it("rejects a bad outcome in the review log", () => {

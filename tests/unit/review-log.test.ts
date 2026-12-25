@@ -117,6 +117,19 @@ afterEach(async () => {
 });
 
 describe("reviewLog", () => {
+  it("dates each post: when it came in, and when it was written by its X post ID", async () => {
+    // 1664240374379446272: 1 Jun 2023, 12:06:46.971 UTC.
+    await conn.update(submissions).set({ submittedAt: new Date("2026-09-19T08:00:00Z"), postId: "1664240374379446272" }).where(eq(submissions.id, "sub_1"));
+    await conn.update(submissions).set({ submittedAt: new Date("2026-09-19T09:30:00Z"), workUrl: "https://x.com/b" }).where(eq(submissions.id, "sub_2"));
+    const { rows } = await reviewLog(CAMPAIGN, { pubkey: REVIEWER }, conn);
+    expect(rows.map((r) => [r.decision_id, r.submitted_at, r.posted_at])).toEqual([
+      ["dec_a", "2026-09-19T08:00:00.000Z", expect.stringMatching(/^2023-06-01T/)],
+      ["dec_c", "2026-09-19T09:30:00.000Z", null],
+      ["dec_b", "2026-09-19T08:00:00.000Z", expect.stringMatching(/^2023-06-01T/)],
+    ]);
+    expect(REVIEW_LOG_COLUMNS.slice(0, 5)).toEqual(["campaign_slug", "submission_short_id", "work_url", "submitted_at", "posted_at"]);
+  });
+
   it("one row per decision, ordered by decidedAt, appeal linked to the first decision", async () => {
     const { campaign, rows } = await reviewLog(CAMPAIGN, { pubkey: REVIEWER }, conn);
     expect(campaign.slug).toBe("camp-1");
@@ -321,7 +334,7 @@ describe("errorResponse", () => {
     const res = errorResponse(new Error("db password xyz"));
     expect(res.status).toBe(500);
     const text = await res.text();
-    expect(JSON.parse(text)).toEqual({ error: "INTERNAL", message: "internal error" });
+    expect(JSON.parse(text)).toEqual({ error: "INTERNAL", message: "Proofwork hit an error. Reload the page to see whether it went through, then try again." });
     expect(text).not.toContain("xyz");
   });
 });

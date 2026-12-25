@@ -1,6 +1,8 @@
 "use client";
 
 import { approveInChunks } from "@/components/approve-flow";
+import { payoutsCall } from "@/components/money-call";
+import { describeStop, type PreparedStep, walletStep } from "@/components/wallet-step";
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 import { sendJson } from "@/lib/send-json";
@@ -13,12 +15,14 @@ import {
   quicknet,
   sealProposal,
 } from "@sub-rosa/sdk";
+import { SignalRow } from "@/components/signal-row";
 import { Button } from "@/components/ui/button";
 import { Pill } from "@/components/ui/pill";
+import { useFormError } from "@/components/use-form-error";
 import { ax } from "@/components/workspace/kit";
 import { publicEnv } from "@/config/public-env";
 import { formatDateShort } from "@/lib/format";
-import { evaluate, SIGNALS, type ReasonCode, type Signals } from "@/domain/rubric";
+import { completeSignals, evaluate, SIGNALS, UNANSWERED, type Answers, type ReasonCode } from "@/domain/rubric";
 import { assessmentOutcome, assessmentsAgree, sealedAssessmentJson, type SealedAssessment } from "@/domain/sealed-review";
 import { signAuthEntry, signTransaction } from "@/wallet/kit";
 
@@ -58,8 +62,6 @@ interface View {
   admin: boolean;
 }
 
-const ALL_PASS = Object.fromEntries(SIGNALS.map((signal) => [signal.id, true])) as Signals;
-
 function bytes(hex: string): Uint8Array {
   if (!/^[0-9a-f]+$/i.test(hex) || hex.length % 2 !== 0) throw new Error("invalid hex round parameter");
   return Uint8Array.from(hex.match(/.{2}/g) ?? [], (value) => Number.parseInt(value, 16));
@@ -87,9 +89,9 @@ async function post(body: Record<string, unknown>): Promise<Record<string, unkno
 export function SealedReviewWorkspace({ view, address }: { view: View; address: string }) {
   const router = useRouter();
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useFormError();
   const [notice, setNotice] = useState<string | null>(null);
-  const [signals, setSignals] = useState<Signals>(ALL_PASS);
+  const [signals, setSignals] = useState<Answers>(UNANSWERED);
   const [reason, setReason] = useState<ReasonCode>("R00_PASS");
   const [note, setNote] = useState("");
   const mine = view.assignments.find((assignment) => assignment.reviewerPubkey === address);
@@ -129,8 +131,10 @@ export function SealedReviewWorkspace({ view, address }: { view: View; address: 
 
   async function commit(): Promise<string> {
     if (!view.round.roundId) throw new Error("Round has not been created.");
+    const answers = completeSignals(signals);
+    if (answers === null) throw new Error("Answer every question first.");
     if (note.trim().length < 3) throw new Error("Write a note of at least 3 characters.");
-    const result = evaluate(signals);
+    const result = evaluate(answers);
     const selectedReason = result.outcome === "PASS" ? "R00_PASS" : reason;
     const assessment: SealedAssessment = {
       v: 1,
@@ -139,7 +143,7 @@ export function SealedReviewWorkspace({ view, address }: { view: View; address: 
       submissionId: view.submission.id,
       rubric: "v2",
       reviewer: address,
-      signals,
+      signals: answers,
       reasonCode: selectedReason,
       note: note.trim(),
     };
@@ -188,9 +192,7 @@ export function SealedReviewWorkspace({ view, address }: { view: View; address: 
     return `Final Proofwork decision recorded: ${String(response["decisionId"] ?? "")}`;
   }
 
-  async function payoutPost(body: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return sendJson(`/api/campaigns/${encodeURIComponent(view.campaign.id)}/payouts`, body, { moves: true });
-  }
+  const payoutPost = (body: Record<string, unknown>) => payoutsCall<Record<string, unknown>>(view.campaign.id, body);
 
   async function approveReward(): Promise<string> {
     // A request that ran out of time answers with what it did not finish: send that again, like the funder board does.
@@ -207,15 +209,18 @@ export function SealedReviewWorkspace({ view, address }: { view: View; address: 
   }
 
   async function releaseReward(): Promise<string> {
-    const prepared = await payoutPost({ action: "prepare", kind: "release", submissionIds: [view.submission.id] });
-    const op = (prepared["ops"] as Array<{ opId: string; unsignedXdr: string }> | undefined)?.[0];
-    if (!op) throw new Error("No releasable reward is available.");
-    const signedXdr = await signTransaction(address, op.unsignedXdr);
-    const result = await payoutPost({ action: "submit", kind: "release", opId: op.opId, signedXdr });
-    return `Reward released in transaction ${String(result["txHash"] ?? "")}.`;
+    const end = await walletStep({
+      prepare: async () => ((await payoutPost({ action: "prepare", kind: "release", submissionIds: [view.submission.id] }))["ops"] as PreparedStep[] | undefined)?.[0] ?? null,
+      sign: (xdr) => signTransaction(address, xdr),
+      submit: (op) => payoutPost({ action: "submit", kind: "release", ...op }),
+    });
+    if (end.kind === "nothing") throw new Error("No releasable reward is available.");
+    if (end.kind !== "done" && end.kind !== "recorded") throw new Error(describeStop(end, "release").text);
+    return `Reward released in transaction ${String((end.kind === "done" ? end.result : end.details)["txHash"] ?? "")}.`;
   }
 
-  const outcome = evaluate(signals).outcome;
+  const answers = completeSignals(signals);
+  const outcome = answers === null ? null : evaluate(answers).outcome;
   return (
     <div className="space-y-5">
       {notice ? <p role="status" className="rounded-[20px] border border-accent/30 bg-accent/[0.06] px-5 py-3.5 text-sm text-white/80">{notice}</p> : null}
@@ -259,28 +264,34 @@ export function SealedReviewWorkspace({ view, address }: { view: View; address: 
           <p className="mt-3 text-[14px] leading-relaxed text-white/55">Only ciphertext and its commitment leave this browser before the common reveal boundary.</p>
           <div className="mt-5 grid grid-cols-[minmax(0,1fr)] gap-2">
             {SIGNALS.map((signal, i) => (
-              <label key={signal.id} className="flex min-h-14 cursor-pointer items-center justify-between gap-3 rounded-[18px] border border-white/[0.07] bg-white/[0.02] px-4 py-2.5 text-[15px] font-semibold transition-colors has-[input:not(:checked)]:border-fail-line has-[input:not(:checked)]:bg-fail-soft has-[input:not(:checked)]:text-fail">
-                <span className="flex min-w-0 items-center gap-3"><span aria-hidden="true" className="w-6 font-display text-[22px] leading-none text-white/25" style={{ fontVariationSettings: ax(70, 900) }}>{i + 1}</span>{signal.label}</span>
-                <input type="checkbox" className="size-5 shrink-0 cursor-pointer accent-[var(--color-accent)]" checked={signals[signal.id]} onChange={(event) => {
-                  const next = { ...signals, [signal.id]: event.target.checked };
+              <SignalRow
+                key={signal.id}
+                name={`${view.round.id}-${signal.id}`}
+                index={i + 1}
+                label={signal.label}
+                question={signal.question}
+                value={signals[signal.id]}
+                focused={false}
+                disabled={busy !== null}
+                onChange={(value) => {
+                  const next = { ...signals, [signal.id]: value };
                   setSignals(next);
-                  const failed = SIGNALS.find((candidate) => !next[candidate.id]);
-                  setReason(evaluate(next).outcome === "PASS" ? "R00_PASS" : (failed?.failCode ?? "R01_ACCOUNT"));
-                }} />
-              </label>
+                  setReason(SIGNALS.find((candidate) => next[candidate.id] === false)?.failCode ?? "R00_PASS");
+                }}
+              />
             ))}
           </div>
           {outcome === "FAIL" ? (
             <label className="mt-5 block font-mono text-[11px] uppercase tracking-[0.16em] text-white/60">Primary failed signal
               <select value={reason} onChange={(event) => setReason(event.target.value as ReasonCode)} className="mt-2 h-12 w-full rounded-[16px] border border-white/10 bg-white/[0.03] px-4 font-sans text-[15px] normal-case tracking-normal text-text">
-                {SIGNALS.filter((signal) => !signals[signal.id]).map((signal) => <option key={signal.failCode} value={signal.failCode}>{signal.label}</option>)}
+                {SIGNALS.filter((signal) => signals[signal.id] === false).map((signal) => <option key={signal.failCode} value={signal.failCode}>{signal.label}</option>)}
               </select>
             </label>
           ) : null}
           <label className="mt-5 block font-mono text-[11px] uppercase tracking-[0.16em] text-white/60">Note to contributor
             <textarea value={note} onChange={(event) => setNote(event.target.value)} maxLength={1000} rows={3} className="mt-2 w-full rounded-[16px] border border-white/10 bg-white/[0.03] px-4 py-3 font-sans text-[15px] normal-case tracking-normal text-text outline-none focus-visible:border-accent" />
           </label>
-          <Button className="mt-5" busy={busy === "commit"} busyLabel="Sealing on Stellar…" onClick={() => void run("commit", commit)}>Seal {outcome}</Button>
+          <Button className="mt-5" busy={busy === "commit"} busyLabel="Sealing on Stellar…" disabled={outcome === null} onClick={() => void run("commit", commit)}>{outcome === null ? "Answer every question to seal" : `Seal ${outcome}`}</Button>
         </section>
       ) : null}
 
@@ -310,7 +321,7 @@ export function SealedReviewWorkspace({ view, address }: { view: View; address: 
               <div key={reviewer} data-surface="paper" className="rounded-[22px] bg-paper p-5 text-paper-ink">
                 <p className="font-mono text-[11px] text-black/65">{`Reviewer ${index + 1} · ${reviewer.slice(0, 8)}…${reviewer.slice(-6)}`}</p>
                 <p className="mt-3 inline-block -rotate-3 rounded-lg border-[3px] border-black px-3 font-display text-[30px] leading-tight" style={{ fontVariationSettings: ax(70, 900) }}>{assessmentOutcome(review)}</p>
-                <p className="mt-3 text-[15px] leading-relaxed">{review.note}</p>
+                <p className="mt-3 whitespace-pre-line text-[15px] leading-relaxed [overflow-wrap:anywhere]">{review.note}</p>
                 {view.admin && view.round.status === "cleared" ? <Button className="mt-4" size="sm" busy={busy === `final-${reviewer}`} busyLabel="Recording…" onClick={() => void run(`final-${reviewer}`, () => finalize(reviewer))}>Use as founder decision</Button> : null}
               </div>
             ))}
@@ -324,13 +335,14 @@ export function SealedReviewWorkspace({ view, address }: { view: View; address: 
           <h2 className="font-display text-[clamp(1.5rem,2.4vw,2rem)] leading-none" style={{ fontVariationSettings: ax(85, 830) }}>Founder-authorized reward</h2>
           <p className="mt-3 text-[14px] leading-relaxed text-white/55">The campaign creator is not the escrow release signer. Approval is accepted only from this founder session; release requires this wallet&apos;s Stellar signature.</p>
           <div className="mt-5 flex flex-wrap gap-2.5">
-            {!view.payout || view.payout.status === "failed" || view.payout.status === "milestone_added" || view.payout.status === "delivered" ? (
+            {!view.payout || view.payout.status === "milestone_added" || view.payout.status === "delivered" ? (
               <Button busy={busy === "approve-reward"} busyLabel="Approving…" onClick={() => void run("approve-reward", approveReward)}>Approve reward</Button>
             ) : null}
             {view.payout?.status === "approved" ? (
               <Button busy={busy === "release-reward"} busyLabel="Waiting for signature…" onClick={() => void run("release-reward", releaseReward)}>Sign and release reward</Button>
             ) : null}
             {view.payout?.status === "released" ? <Pill tone="pass">Reward released</Pill> : null}
+            {view.payout?.status === "failed" ? <Pill tone="wait">Not paid</Pill> : null}
           </div>
         </section>
       ) : null}

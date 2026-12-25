@@ -5,30 +5,32 @@ import { isAllowedHost } from "@/config/env";
 import { publicEnv } from "@/config/public-env";
 import { db, type Db } from "@/db/client";
 import { accounts, authNonces, profiles, roleGrants } from "@/db/schema";
-import { challengeMessage, pubkeySchema, verifySignedMessage } from "@/domain/wallet-auth";
+import { challengeMessage, challengeTransaction, pubkeySchema, verifySignedMessage, verifySignedTransaction, type ChallengeFields } from "@/domain/wallet-auth";
 import { AppError } from "@/lib/errors";
 import { log } from "@/lib/logger";
 import { revokeSessionsIn, sessionRevoked } from "./sessions";
 
 /**
  * Wallet authentication (AD-7): single-use nonce challenge, see
- * domain/wallet-auth.ts. The signed message names the host the request
- * reached, the network and the nonce's validity window; verification rebuilds
- * it from the stored nonce row and the verifying request's host, so nothing
- * the caller sends at verify time shapes what is checked.
+ * domain/wallet-auth.ts. It is issued twice, as a message and as a transaction
+ * that can never be submitted, and the wallet signs the one it is able to.
+ * Both name the host the request reached, the network and the nonce's validity
+ * window; verification rebuilds them from the stored nonce row and the
+ * verifying request's host, so nothing the caller sends at verify time shapes
+ * what is checked.
  */
 const NONCE_TTL_MS = 5 * 60 * 1000;
 
 /** The stored row holds the expiry only; issue time is always expiry minus the fixed TTL. */
-function messageFor(row: { nonce: string; pubkey: string; expiresAt: Date }, host: string): string {
-  return challengeMessage({
+function challengeFor(row: { nonce: string; pubkey: string; expiresAt: Date }, host: string): ChallengeFields {
+  return {
     host,
     pubkey: row.pubkey,
     network: publicEnv.networkName,
     nonce: row.nonce,
     issuedAt: new Date(row.expiresAt.getTime() - NONCE_TTL_MS),
     expiresAt: row.expiresAt,
-  });
+  };
 }
 
 /**
@@ -62,7 +64,7 @@ export async function pruneNonces(conn: Db = db, now: Date = new Date(), limit =
   return gone.length;
 }
 
-export async function issueChallenge(pubkey: string, host: string, conn: Db = db): Promise<{ nonce: string; message: string }> {
+export async function issueChallenge(pubkey: string, host: string, conn: Db = db): Promise<{ nonce: string; message: string; transaction: string }> {
   assertLoginHost(host);
   const pk = pubkeySchema.parse(pubkey);
   const nonce = randomBytes(24).toString("base64url");
@@ -74,11 +76,21 @@ export async function issueChallenge(pubkey: string, host: string, conn: Db = db
   } catch (e) {
     log.warn("nonce prune failed", { err: e instanceof Error ? e.message : String(e) });
   }
-  return { nonce, message: messageFor({ nonce, pubkey: pk, expiresAt }, host) };
+  const challenge = challengeFor({ nonce, pubkey: pk, expiresAt }, host);
+  return { nonce, message: challengeMessage(challenge), transaction: challengeTransaction(challenge, publicEnv.networkPassphrase).toXDR() };
 }
 
+/** Why a sign-in is refused, as the wallet button shows it: what happened, and what to do now. */
+const USED = "This sign-in request was already used. Press Connect wallet again.";
+const LATE = `This sign-in request ran out: a wallet has ${NONCE_TTL_MS / 60_000} minutes to approve it. Press Connect wallet again.`;
+const UNPROVEN =
+  "Proofwork could not verify this signature. Check that the account you picked is the one open in your wallet and try again, or connect another wallet.";
+
+/** How a wallet answers a challenge: its signature over the message, or the challenge transaction with its signature on it. */
+export type ChallengeProof = { signature: string } | { transaction: string };
+
 export async function consumeChallenge(
-  input: { pubkey: string; nonce: string; signature: string },
+  input: { pubkey: string; nonce: string } & ChallengeProof,
   host: string,
   conn: Db = db,
 ): Promise<{ pubkey: string }> {
@@ -90,17 +102,20 @@ export async function consumeChallenge(
     .where(and(eq(authNonces.nonce, input.nonce), eq(authNonces.pubkey, pk), isNull(authNonces.usedAt)))
     .limit(1);
   const row = rows[0];
-  if (!row) throw AppError.unauthenticated("unknown or used challenge");
-  if (row.expiresAt.getTime() < Date.now()) throw AppError.unauthenticated("challenge expired");
-  if (!verifySignedMessage(pk, messageFor(row, host), input.signature)) {
-    throw AppError.unauthenticated("signature does not verify");
-  }
+  if (!row) throw AppError.unauthenticated(USED);
+  if (row.expiresAt.getTime() < Date.now()) throw AppError.unauthenticated(LATE);
+  const challenge = challengeFor(row, host);
+  const proven =
+    "transaction" in input
+      ? verifySignedTransaction(pk, challengeTransaction(challenge, publicEnv.networkPassphrase), input.transaction)
+      : verifySignedMessage(pk, challengeMessage(challenge), input.signature);
+  if (!proven) throw AppError.unauthenticated(UNPROVEN);
   const updated = await conn
     .update(authNonces)
     .set({ usedAt: new Date() })
     .where(and(eq(authNonces.nonce, input.nonce), isNull(authNonces.usedAt)))
     .returning({ nonce: authNonces.nonce });
-  if (updated.length !== 1) throw AppError.unauthenticated("challenge already used");
+  if (updated.length !== 1) throw AppError.unauthenticated(USED);
   return { pubkey: pk };
 }
 
@@ -143,11 +158,6 @@ export async function holdsRoleAnywhere(pubkey: string, role: Role, conn: Db = d
     .where(and(eq(roleGrants.pubkey, pubkey), eq(roleGrants.role, role)))
     .limit(1);
   return rows.length > 0;
-}
-
-export async function requireRole(pubkey: string, role: Role, campaignId: string | null, conn: Db = db): Promise<void> {
-  const roles = await rolesFor(pubkey, campaignId, conn);
-  if (!roles.has(role)) throw AppError.forbidden(`requires ${role} role`);
 }
 
 /** Invalidate every session token issued for this key up to now. */

@@ -1,11 +1,12 @@
 import type { ReactNode } from "react";
-import { amount, netOfFee } from "@/components/site/amount";
+import { amount } from "@/components/site/amount";
 import { cx } from "@/components/ui/cx";
 import { HashChip } from "@/components/ui/hash-chip";
 import { NetworkBadge } from "@/components/ui/network-badge";
 import { ax, isZero, Label, RiseWords } from "@/components/workspace/kit";
 import { CountUp } from "@/components/workspace/motion-bits";
 import { publicEnv } from "@/config/public-env";
+import { netOfFee } from "@/escrow/amount";
 import { formatDateShort, formatDay, shortKey, truncateMiddle } from "@/lib/format";
 import type { ProfileHeader, ProfileView } from "@/services/profile";
 import { Avatar } from "./avatar";
@@ -27,7 +28,7 @@ function XMark({ className }: { className?: string }) {
 }
 
 /**
- * The connected X account, as "X verified" with a check. No handle: a
+ * The connected X account, as "X connected" with a check. No handle: a
  * submitted link keeps whatever handle was typed into it, so it proves
  * nothing. The link names the account by its numeric ID, which X always
  * resolves, even after a handle change.
@@ -43,7 +44,7 @@ export function XBadge({ url }: { url: string }) {
       <span className="grid size-6 place-items-center rounded-full bg-white text-black">
         <XMark className="size-3" />
       </span>
-      X verified
+      X connected
       <svg viewBox="0 0 24 24" className="size-3.5 text-accent" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
         <path d="M5 12.5l4.5 4.5L19 7.5" />
       </svg>

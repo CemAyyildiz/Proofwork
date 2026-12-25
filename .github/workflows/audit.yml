@@ -1,0 +1,25 @@
+name: audit
+
+# Once a day, asks whether a package in the lockfile has a new high or critical advisory. CI asks
+# too, but only when somebody pushes. A failed run mails the repository owner; the advisories
+# this repository has looked at and accepted are listed in pnpm-workspace.yaml.
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - run: pnpm audit --audit-level=high

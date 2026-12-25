@@ -1,5 +1,5 @@
 import "server-only";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, notExists, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, notExists, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { campaignIntakeLock, withAdvisoryLock } from "@/db/advisory-lock";
 import { db, type Db } from "@/db/client";
@@ -12,12 +12,14 @@ import {
   roleGrants,
   sealedReviews,
   submissions,
-  xAccountLinks,
   type Decision,
   type Submission,
 } from "@/db/schema";
 import { publicFundingSources } from "@/config/env";
 import { publicEnv } from "@/config/public-env";
+import { plainLines } from "@/domain/plain-text";
+import { submissionWrittenAt } from "@/domain/post-date";
+import type { ReviewRefusal } from "@/domain/review-refusal";
 import { evaluate, reasonCodeSchema, RUBRIC_VERSION, secondsPerSignalSchema, SIGNALS, signalsSchema, validateReason, type SignalId } from "@/domain/rubric";
 import { DecisionPendingError, DecisionRejectedError, type DecisionLedger, type SignedDecision } from "@/ledger/decision-ledger";
 import { canonicalJson, decisionHash, ledgerKey, rubricVersionOf, type DecisionRecord } from "@/ledger/canonical";
@@ -25,11 +27,14 @@ import { AppError, isUniqueViolation } from "@/lib/errors";
 import { newId } from "@/lib/ids";
 import { log } from "@/lib/logger";
 import { canManageCampaign } from "./access";
-import { requireRole, rolesFor } from "./auth";
-import { closeInFlight } from "./escrow-ops";
-import { assertNotBlocked } from "./moderation";
+import { rolesFor } from "./auth";
+import { closeShown } from "./escrow-balance";
+import { closeInFlight, CLOSING } from "./escrow-ops";
+import { assertNotBlocked, blockState, walletBlocked } from "./moderation";
 import { checkSubmissionPost, postRefusal } from "./post-check";
 import { xPostAuthorReader, type PostAuthorReader } from "./submission";
+import { reviewableBy } from "./waiting";
+import { otherWalletsOfX } from "./x-account";
 
 /**
  * Blind review queue. The reviewer sees the work URL, a short id and the
@@ -43,7 +48,9 @@ export interface QueueItem {
   workUrl: string;
   submittedAt: Date;
   status: Submission["status"];
-  campaign: { id: string; slug: string; title: string; brief: string; deadlineAt: Date };
+  /** When the post was written, from its ID; null when the link carries none. */
+  postedAt: Date | null;
+  campaign: { id: string; slug: string; title: string; brief: string; deadlineAt: Date; createdAt: Date };
   priorDecision: Decision | null;
   /**
    * Other submissions in the same campaign linked to this one by funding
@@ -51,6 +58,10 @@ export interface QueueItem {
    * no address and no id of a linked submission ever reaches the reviewer.
    */
   sharedFundingCount: number | null;
+  /** The campaign's funder created this contributor's wallet. A flag only; false also when the wallet's source was not checked. */
+  funderCreatedWallet: boolean;
+  /** Posts of this contributor that were paid and are gone from X since, across all campaigns. A count only. */
+  removedPaidPosts: number;
   /** First not-found answer from X still standing: the post is being re-checked. Null when X last found it. */
   postMissingSince: Date | null;
   /** X answered that the post's author is protected or suspended, since then; PASS is refused while it lasts. Null when not hidden. */
@@ -115,20 +126,46 @@ async function campaignFundingCounts(campaignIds: string[], publicSources: Reado
   return sharedFundingCounts(rows, publicSources);
 }
 
-export async function reviewQueue(conn: Db = db, publicSources: ReadonlySet<string> = publicFundingSources()): Promise<QueueItem[]> {
+/** Per wallet, how many of its paid posts X no longer has. Wallets without one are left out. */
+async function removedPaidPosts(pubkeys: string[], conn: Db): Promise<Map<string, number>> {
+  if (pubkeys.length === 0) return new Map();
+  const rows = await conn
+    .select({ pubkey: submissions.contributorPubkey, n: count() })
+    .from(submissions)
+    .innerJoin(payouts, eq(payouts.submissionId, submissions.id))
+    .where(and(inArray(submissions.contributorPubkey, pubkeys), isNotNull(submissions.postRemovedAt), eq(payouts.status, "released")))
+    .groupBy(submissions.contributorPubkey);
+  return new Map(rows.map((r) => [r.pubkey, r.n]));
+}
+
+/** The most submissions the review page shows at once; it asks again once they are done. */
+export const QUEUE_LIMIT = 100;
+
+/**
+ * What `reviewer` can decide now: up to QUEUE_LIMIT rows, and one more when
+ * others are waiting behind them. It leaves out what
+ * `decide` would refuse them: campaigns they fund, settle disputes on or entered
+ * themselves. Rows of one campaign share one campaign object, so its brief
+ * goes to the browser once.
+ *
+ * Campaigns past their deadline come first, since one open post holds back
+ * their winners; then re-reviews; then the rest. Inside each group the order is
+ * shuffled per reviewer and stays the same for that reviewer: it says nothing
+ * about when a post came in, and two reviewers start on different ones.
+ */
+export async function reviewQueue(
+  reviewer: { pubkey: string },
+  conn: Db = db,
+  publicSources: ReadonlySet<string> = publicFundingSources(),
+  now: Date = new Date(),
+): Promise<QueueItem[]> {
   const rows = await conn
     .select({ s: submissions, c: campaigns })
     .from(submissions)
     .innerJoin(campaigns, eq(campaigns.id, submissions.campaignId))
-    .where(
-      and(
-        inArray(submissions.status, ["pending", "appealed"]),
-        isNull(submissions.postRemovedAt),
-        isNull(campaigns.closedAt),
-        eq(campaigns.founderSealedReview, false),
-      ),
-    )
-    .orderBy(asc(submissions.status), sql`md5(${submissions.id})`); // stable but not chronological: order reveals nothing
+    .where(reviewableBy(reviewer, conn))
+    .orderBy(desc(lte(campaigns.deadlineAt, now)), desc(eq(submissions.status, "appealed")), sql`md5(${submissions.id} || ${reviewer.pubkey})`)
+    .limit(QUEUE_LIMIT + 1);
 
   const appealed = rows.filter((r) => r.s.status === "appealed").map((r) => r.s.id);
   const priors = appealed.length
@@ -139,20 +176,12 @@ export async function reviewQueue(conn: Db = db, publicSources: ReadonlySet<stri
 
   const shared = await campaignFundingCounts([...new Set(rows.map((r) => r.c.id))], publicSources, conn);
 
-  // One read of the link history for the page; each row then counts the wallets other than its own contributor.
-  const xIds = [...new Set(rows.flatMap((r) => (r.s.xUserId === null ? [] : [r.s.xUserId])))];
-  const walletsByX = new Map<string, Set<string>>();
-  if (xIds.length > 0) {
-    const links = await conn
-      .selectDistinct({ xUserId: xAccountLinks.xUserId, pubkey: xAccountLinks.pubkey })
-      .from(xAccountLinks)
-      .where(inArray(xAccountLinks.xUserId, xIds));
-    for (const l of links) walletsByX.set(l.xUserId, (walletsByX.get(l.xUserId) ?? new Set()).add(l.pubkey));
-  }
-  const otherWallets = (s: Submission): number => {
-    const wallets = s.xUserId === null ? undefined : walletsByX.get(s.xUserId);
-    return wallets ? wallets.size - (wallets.has(s.contributorPubkey) ? 1 : 0) : 0;
-  };
+  const removed = await removedPaidPosts([...new Set(rows.map((r) => r.s.contributorPubkey))], conn);
+
+  const xWallets = await otherWalletsOfX(rows.map((r) => r.s), conn);
+
+  const shown = new Map<string, QueueItem["campaign"]>();
+  for (const { c } of rows) if (!shown.has(c.id)) shown.set(c.id, { id: c.id, slug: c.slug, title: c.title, brief: c.brief, deadlineAt: c.deadlineAt, createdAt: c.createdAt });
 
   return rows.map((r) => ({
     submissionId: r.s.id,
@@ -160,21 +189,53 @@ export async function reviewQueue(conn: Db = db, publicSources: ReadonlySet<stri
     workUrl: r.s.workUrl,
     submittedAt: r.s.submittedAt,
     status: r.s.status,
-    campaign: { id: r.c.id, slug: r.c.slug, title: r.c.title, brief: r.c.brief, deadlineAt: r.c.deadlineAt },
+    postedAt: submissionWrittenAt(r.s),
+    campaign: shown.get(r.c.id) as QueueItem["campaign"],
     priorDecision: priorBySub.get(r.s.id) ?? null,
     sharedFundingCount: shared.get(r.s.id) ?? null,
+    funderCreatedWallet: r.s.fundingSource === r.c.funderPubkey && !publicSources.has(r.c.funderPubkey),
+    removedPaidPosts: removed.get(r.s.contributorPubkey) ?? 0,
     postMissingSince: r.s.postMissingAt,
     postHiddenSince: r.s.postHiddenAt,
     postLatestId: r.s.postLatestId,
-    xOtherWallets: otherWallets(r.s),
+    xOtherWallets: xWallets.get(r.s.id) ?? 0,
   }));
+}
+
+/** A refusal the review card acts on: `reason` tells it which. */
+function refusal(code: "CONFLICT" | "FORBIDDEN", reason: ReviewRefusal, message: string): AppError {
+  return new AppError(code, message, { reason });
+}
+
+/** The refusal of a wallet that may not review this campaign, or any. */
+export const notAReviewer = () => refusal("FORBIDDEN", "reviewer_role", "requires reviewer role");
+const campaignClosed = () => refusal("CONFLICT", "campaign_closed", "campaign is closed");
+const alreadyDecided = (message = "submission already decided") => refusal("CONFLICT", "already_decided", message);
+/** The refusal while another decision holds the submission. */
+const beingRecorded = () => AppError.conflict("a decision for this submission is being recorded; try again in a moment");
+
+/**
+ * Why a submission is no longer there to decide: X no longer has its post,
+ * this wallet decided it itself (a second tab, or an answer that never
+ * arrived), or somebody else did.
+ */
+async function noLongerOpen(s: Pick<Submission, "id" | "status" | "withdrawnAt">, pubkey: string, conn: Db): Promise<AppError> {
+  if (s.withdrawnAt) return refusal("CONFLICT", "post_removed", "the post was removed from X");
+  const [latest] = await conn.select({ by: decisions.reviewerPubkey }).from(decisions).where(eq(decisions.submissionId, s.id)).orderBy(desc(decisions.decidedAt)).limit(1);
+  if (latest?.by === pubkey) return refusal("CONFLICT", "decided_by_you", "you already recorded a decision for this submission");
+  return alreadyDecided(`submission is ${s.status}, not reviewable`);
 }
 
 export const decideSchema = z.object({
   submissionId: z.string().min(1).max(64),
+  /**
+   * What the card was drawn for: the first review, or the one re-review. Answers given for the first must not become the
+   * second, which is final. Missing from a page opened before cards said it.
+   */
+  round: z.enum(["pending", "appealed"]).optional(),
   signals: signalsSchema,
   reasonCode: reasonCodeSchema,
-  note: z.string().trim().min(3).max(1000),
+  note: plainLines(3, 1000),
   secondsTotal: z.number().int().min(0).max(24 * 3600),
   secondsPerSignal: secondsPerSignalSchema.default({}),
   /** The shared-funding count the card rendered with; null or missing = it showed "not checked". Bounded to fit the column. */
@@ -196,12 +257,6 @@ export interface DecideAuthority {
 export const DECISION_IN_FLIGHT_MS = 2 * 60_000;
 
 /**
- * Slack added to an envelope's maxTime before it is treated as expired. The
- * network checks maxTime against ledger close time, not this server's clock.
- */
-export const ENVELOPE_EXPIRY_MARGIN_MS = 60_000;
-
-/**
  * Records a decision and commits it on-chain in the same call (AD-9). The
  * record is first written as an intent, which only one request per
  * submission can hold. Its transaction is then signed, and the envelope and
@@ -217,9 +272,10 @@ export const ENVELOPE_EXPIRY_MARGIN_MS = 60_000;
  * An intent older than DECISION_IN_FLIGHT_MS is a commit that never finished.
  * The next call takes it over (the caller's own input is not recorded) and
  * looks its stored hash up: on chain, the decision is stored with that hash;
- * not on chain and still valid, the same envelope is sent again; expired, a
- * new envelope is signed for the same record. One submission therefore never
- * gets two different records under its ledger key.
+ * not on chain and still valid, the same envelope is sent again. Only once
+ * Horizon is past the envelope's time and does not have it does another
+ * decision take its place. One submission therefore never gets two different
+ * records under its ledger key.
  *
  * Every write to the intent is fenced by the claim's `createdAt`: a request
  * whose intent was taken over stops instead of writing over the new holder.
@@ -232,8 +288,13 @@ export const ENVELOPE_EXPIRY_MARGIN_MS = 60_000;
  *
  * Before a PASS, X is asked whether the post still exists
  * (`checkSubmissionPost`); a post that is missing, hidden (protected or suspended author) or removed refuses the PASS.
- * The check is skipped while an intent is held, so a commit that may already
- * be on chain is always resumed.
+ * The check is skipped while a commit is running or may already be on chain,
+ * so that one is always resumed. It takes seconds, so what the decision rests
+ * on is read again once the submission is claimed, before anything is signed.
+ * Whether the reviewer may decide is asked again right before the signature.
+ *
+ * `resumed`: the recorded decision is the one an earlier request had already
+ * sent, not this caller's answers.
  */
 export async function decide(
   input: DecideInput,
@@ -242,7 +303,7 @@ export async function decide(
   conn: Db = db,
   authority: DecideAuthority = {},
   postAuthor: PostAuthorReader = xPostAuthorReader,
-): Promise<Decision> {
+): Promise<Decision & { resumed: boolean }> {
   // A blocked wallet records no decision, through the reviewer path or a sealed round's finalize.
   await assertNotBlocked(actor.pubkey, conn);
   const reason = validateReason(input.signals, input.reasonCode);
@@ -270,10 +331,10 @@ export async function decide(
     // Reviewer for this campaign (or globally), and no stake in the outcome:
     // not the contributor, not the wallet whose money pays, not the one who
     // settles disputes over it.
-    await requireRole(actor.pubkey, "reviewer", row.c.id, conn);
-    if (actor.pubkey === row.s.contributorPubkey) throw AppError.forbidden("you cannot review your own submission");
+    if (!(await rolesFor(actor.pubkey, row.c.id, conn)).has("reviewer")) throw notAReviewer();
+    if (actor.pubkey === row.s.contributorPubkey) throw refusal("FORBIDDEN", "own_campaign", "you cannot review your own submission");
     if (actor.pubkey === row.c.funderPubkey || actor.pubkey === row.c.disputeResolverPubkey) {
-      throw AppError.forbidden("campaign roles cannot review their own campaign");
+      throw refusal("FORBIDDEN", "own_campaign", "you fund this campaign or settle its disputes, so you cannot review its submissions");
     }
     // A reviewer cannot enter a campaign, but a wallet that entered can be made a reviewer later: it must not judge its rivals.
     const entered = (
@@ -283,13 +344,12 @@ export async function decide(
         .where(and(eq(submissions.campaignId, row.c.id), eq(submissions.contributorPubkey, actor.pubkey), isNull(submissions.withdrawnAt)))
         .limit(1)
     )[0];
-    if (entered) throw AppError.forbidden("you entered this campaign, so you cannot review its submissions");
+    if (entered) throw refusal("FORBIDDEN", "own_campaign", "you entered this campaign, so you cannot review its submissions");
   }
 
-  if (row.c.closedAt) throw AppError.conflict("campaign is closed");
-  if (row.s.status !== "pending" && row.s.status !== "appealed") {
-    throw AppError.conflict(`submission is ${row.s.status}, not reviewable`);
-  }
+  if (row.c.closedAt) throw campaignClosed();
+  const reviewable = row.s.status === "pending" || row.s.status === "appealed";
+  if (!reviewable || (input.round && input.round !== row.s.status)) throw await noLongerOpen(row.s, actor.pubkey, conn);
 
   if (row.c.founderSealedReview) {
     const sealedReviewId = authority.sealedReviewId ?? "";
@@ -313,18 +373,27 @@ export async function decide(
   const prior = (await conn.select().from(decisions).where(eq(decisions.submissionId, row.s.id)).orderBy(desc(decisions.decidedAt)).limit(1))[0];
   const isAppeal = row.s.status === "appealed";
   if (isAppeal && !prior) throw AppError.conflict("appealed submission has no prior decision");
-  if (!isAppeal && prior) throw AppError.conflict("submission already decided");
+  if (!isAppeal && prior) throw alreadyDecided();
 
-  // An abandoned intent of a reviewer who lost the role is not finished in their name.
-  await dropRevokedIntent(row.s.id, row.c, actor.pubkey, ledger, conn);
+  const appealOf = isAppeal ? (prior as Decision).id : null;
+
+  // What an earlier request left behind goes first, unless it is on chain or can still get there.
+  await clearDeadIntent(row.s.id, appealOf, row.c, actor.pubkey, ledger, conn);
 
   // A PASS can lead to a payout, so X is asked again whether the post still
   // exists. A FAIL needs no X call. An X error refuses the PASS and changes nothing.
-  // A held intent is a commit that may already be on chain: resuming it is never blocked.
-  const held = (await conn.select({ id: decisionIntents.submissionId }).from(decisionIntents).where(eq(decisionIntents.submissionId, row.s.id)).limit(1))[0];
+  // A commit that may already be on chain, or one still running, is never blocked by it.
+  const held = (
+    await conn
+      .select({ id: decisionIntents.submissionId })
+      .from(decisionIntents)
+      .where(and(eq(decisionIntents.submissionId, row.s.id), or(isNotNull(decisionIntents.txHash), gte(decisionIntents.createdAt, new Date(Date.now() - DECISION_IN_FLIGHT_MS)))))
+      .limit(1)
+  )[0];
   if (outcome === "PASS" && !held) {
-    const refused = postRefusal(await checkSubmissionPost(row.s.id, postAuthor, conn));
-    if (refused) throw refused;
+    const state = await checkSubmissionPost(row.s.id, postAuthor, conn);
+    const refused = postRefusal(state);
+    if (refused && state !== "live") throw refusal("CONFLICT", `post_${state}`, refused.message);
   }
 
   const fresh: DecisionRecord = {
@@ -339,14 +408,14 @@ export async function decide(
     appealOf: isAppeal ? (prior as Decision).decisionHash : null,
     decidedAt: new Date().toISOString(),
   };
-  const intent = await claimDecision(
+  const { intent, resumed } = await claimDecision(
     {
       submissionId: row.s.id,
       reviewerPubkey: actor.pubkey,
       canonicalJson: canonicalJson(fresh),
       input: {
         note: input.note,
-        appealOf: isAppeal ? (prior as Decision).id : null,
+        appealOf,
         secondsTotal: input.secondsTotal,
         secondsPerSignal: input.secondsPerSignal,
         sharedFundingCount: input.sharedFundingCount,
@@ -354,9 +423,15 @@ export async function decide(
     },
     conn,
   );
+  if (!resumed) await assertStillOpen(intent, { status: row.s.status, latestId: prior?.id ?? null }, actor.pubkey, conn);
   // The intent's record, not `fresh`: for a resumed intent they differ, and the stored one is what may be on chain.
   const record = JSON.parse(intent.canonicalJson) as DecisionRecord;
-  const { txHash, held: holder } = await commitIntent(intent, record, ledger, conn);
+  // The name on the record may be another reviewer's. What stops that one is not told to this caller.
+  const stopped = async () => {
+    const refusal = await decideRefusal(record.reviewer, row.c, conn);
+    return refusal && record.reviewer !== actor.pubkey ? beingRecorded() : refusal;
+  };
+  const { txHash, held: holder } = await commitIntent(intent, record, stopped, ledger, conn);
 
   const id = newId("dec");
   let decision: Decision | undefined;
@@ -398,17 +473,52 @@ export async function decide(
       return stored;
     });
   } catch (e) {
-    // The partial unique indexes on `decision` refused a second first-pass or re-review row.
-    if (isUniqueViolation(e)) throw AppError.conflict("submission already decided");
-    throw e;
+    if (!isUniqueViolation(e)) throw e;
+    // The partial unique indexes on `decision` refused a second first-pass or re-review row. `assertStillOpen` keeps it from
+    // coming to this; if it does, the intent must not stay behind and stop the re-review.
+    log.error("a decision is on chain without a row: the submission was already decided", { submissionId: row.s.id, txHash });
+    await conn.delete(decisionIntents).where(heldBy(holder));
+    throw alreadyDecided();
   }
   if (!decision) throw new AppError("INTERNAL", "decision insert returned no row");
 
-  log.info("decision recorded", { decisionId: id, submission: row.s.shortId, outcome: record.outcome, txHash, appeal: isAppeal });
-  return decision;
+  log.info("decision recorded", { decisionId: id, submission: row.s.shortId, outcome: record.outcome, txHash, appeal: isAppeal, resumed });
+  return { ...decision, resumed };
+}
+
+/**
+ * Refuses, and gives the claim back, when the submission was decided or its
+ * campaign closed after `decide` read them. The claim is taken by then, and a
+ * decision is stored in the same transaction that gives its claim up, so
+ * nobody can store another one after this read.
+ */
+async function assertStillOpen(intent: DecisionIntent, read: { status: Submission["status"]; latestId: string | null }, pubkey: string, conn: Db): Promise<void> {
+  const [now] = await conn
+    .select({ id: submissions.id, status: submissions.status, withdrawnAt: submissions.withdrawnAt, closedAt: campaigns.closedAt })
+    .from(submissions)
+    .innerJoin(campaigns, eq(campaigns.id, submissions.campaignId))
+    .where(eq(submissions.id, intent.submissionId))
+    .limit(1);
+  const [latest] = await conn.select({ id: decisions.id }).from(decisions).where(eq(decisions.submissionId, intent.submissionId)).orderBy(desc(decisions.decidedAt)).limit(1);
+  const refusal = !now
+    ? AppError.notFound("submission")
+    : now.closedAt
+      ? campaignClosed()
+      : (latest?.id ?? null) !== read.latestId || now.status !== read.status
+        ? await noLongerOpen(now, pubkey, conn)
+        : null;
+  if (!refusal) return;
+  await conn.delete(decisionIntents).where(heldBy(intent));
+  throw refusal;
 }
 
 type DecisionIntent = typeof decisionIntents.$inferSelect;
+
+/** The envelope an earlier request signed for this intent, stored before it was sent; null when nothing was signed. */
+function envelopeOf(intent: DecisionIntent): SignedDecision | null {
+  const { txHash, envelopeXdr, envelopeExpiresAt } = intent;
+  return txHash && envelopeXdr && envelopeExpiresAt ? { txHash, envelopeXdr, expiresAt: envelopeExpiresAt } : null;
+}
 
 /** The claim that holds an intent: its submission and the `createdAt` it was claimed with. */
 function heldBy(intent: Pick<DecisionIntent, "submissionId" | "createdAt">) {
@@ -428,15 +538,24 @@ const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * transaction that carries it, with the intent as now held (its fence moves
  * when the ledger lock is taken). Throws `DecisionRejectedError` (intent
  * freed) when it cannot land, `DecisionPendingError` (intent kept) when it may
- * have.
+ * have. A ledger lock that is never obtained frees an intent nothing was
+ * signed for: the reviewer's next answer starts afresh. So does `stopped`,
+ * asked before every signature: the operator may have blocked the reviewer, or
+ * taken the role, while X or the lock was waited for.
  *
  * On tx_bad_seq: an envelope signed in this call, never sent before, is
  * signed once more from a fresh account load. A stored envelope an earlier
  * request may have sent is never replaced that way: it may sit in a ledger
  * Horizon has not shown yet, so its hash is looked up again after one ledger,
- * twice, before the intent is freed.
+ * twice, and the intent stays until the transaction is known to be lost.
  */
-async function commitIntent(intent: DecisionIntent, record: DecisionRecord, ledger: DecisionLedger, conn: Db): Promise<{ txHash: string; held: DecisionIntent }> {
+async function commitIntent(
+  intent: DecisionIntent,
+  record: DecisionRecord,
+  stopped: () => Promise<AppError | null>,
+  ledger: DecisionLedger,
+  conn: Db,
+): Promise<{ txHash: string; held: DecisionIntent }> {
   let held = intent;
   const free = (why: string) =>
     conn
@@ -444,27 +563,25 @@ async function commitIntent(intent: DecisionIntent, record: DecisionRecord, ledg
       .where(heldBy(held))
       .catch((cause: unknown) => log.error("decision intent not removed", { submissionId: intent.submissionId, why, err: String(cause) }));
 
-  let signed: SignedDecision | null =
-    intent.txHash && intent.envelopeXdr && intent.envelopeExpiresAt
-      ? { txHash: intent.txHash, envelopeXdr: intent.envelopeXdr, expiresAt: intent.envelopeExpiresAt }
-      : null;
-
+  let signed = envelopeOf(intent);
   if (signed) {
     // A resumed intent whose envelope was sent before: the chain decides what happens next.
-    const landed = await ledger.status(signed.txHash);
+    const landed = await ledger.status(signed);
     if (landed === "success") return { txHash: signed.txHash, held };
     if (landed === "failed") {
       await free("stored transaction failed on chain");
       throw new DecisionRejectedError("the stored decision transaction failed on chain");
     }
-    if (Date.now() > signed.expiresAt.getTime() + ENVELOPE_EXPIRY_MARGIN_MS) {
+    if (landed === "lost") {
       log.warn("stored decision envelope expired unseen; signing the same record again", { submissionId: intent.submissionId, txHash: signed.txHash });
       signed = null;
     }
   }
 
   // Sign and send under the ledger account's lock, so no other decision takes the same sequence number.
-  return ledger.serialize(async () => {
+  let locked = false;
+  const commit = async () => {
+    locked = true;
     // The wait for the lock does not count as in flight: the fence moves to now, or this request was taken over meanwhile.
     const claimedAt = new Date();
     const kept = await conn.update(decisionIntents).set({ createdAt: claimedAt }).where(heldBy(held)).returning({ submissionId: decisionIntents.submissionId });
@@ -476,6 +593,11 @@ async function commitIntent(intent: DecisionIntent, record: DecisionRecord, ledg
     let stored = current !== null;
     for (let attempt = 0; ; attempt++) {
       if (!current) {
+        const refusal = await stopped();
+        if (refusal) {
+          await free("its reviewer may no longer decide");
+          throw refusal;
+        }
         current = await signAndStore(held, record, ledger, conn, free);
         stored = false;
       }
@@ -490,20 +612,22 @@ async function commitIntent(intent: DecisionIntent, record: DecisionRecord, ledg
         // A resent envelope that already landed is refused (tx_bad_seq): check the hash before freeing anything.
         const lookup = async () => {
           try {
-            return await ledger.status((current as SignedDecision).txHash);
+            return await ledger.status(current as SignedDecision);
           } catch (err) {
             throw err instanceof DecisionPendingError ? err : new DecisionPendingError(err);
           }
         };
         let landed = await lookup();
         if (landed === "success") return { txHash: current.txHash, held };
-        if (e.badSeq && stored) {
-          // Sent by an earlier request: give Horizon a ledger to show it, twice, before calling it lost.
-          for (let i = 0; i < 2 && landed !== "success"; i++) {
+        if (stored) {
+          // Sent by an earlier request, which is why it can be refused now: give Horizon a ledger to show it, twice.
+          for (let i = 0; i < 2 && landed === "open"; i++) {
             await pause(reviewTiming.badSeqRecheckMs);
             landed = await lookup();
           }
           if (landed === "success") return { txHash: current.txHash, held };
+          // Freed now, another decision could go on chain beside it.
+          if (landed === "open") throw new DecisionPendingError(e);
         } else if (e.badSeq && attempt === 0) {
           // Signed here and refused at its first send: it never went out, so sign again from a fresh account load.
           log.warn("decision refused as tx_bad_seq; signing again with a fresh sequence", { submissionId: intent.submissionId, txHash: current.txHash });
@@ -514,7 +638,13 @@ async function commitIntent(intent: DecisionIntent, record: DecisionRecord, ledg
         throw e;
       }
     }
-  });
+  };
+  try {
+    return await ledger.serialize(commit);
+  } catch (e) {
+    if (!locked && !intent.txHash) await free("ledger lock not taken");
+    throw e;
+  }
 }
 
 /**
@@ -546,73 +676,89 @@ async function signAndStore(
 }
 
 /**
- * Whether `pubkey` may still record a decision on this campaign: the reviewer
- * role for it (or globally) on an ordinary campaign, the release signer on a
- * founder-sealed one.
+ * Why `pubkey` may not record a decision on this campaign, or null when it
+ * may: not blocked, and the reviewer role for it (or globally) on an ordinary
+ * campaign, the release signer on a founder-sealed one.
  */
-async function mayStillDecide(pubkey: string, c: typeof campaigns.$inferSelect, conn: Db): Promise<boolean> {
-  if (c.founderSealedReview) return c.releaseSignerPubkey !== null && pubkey === c.releaseSignerPubkey;
-  return (await rolesFor(pubkey, c.id, conn)).has("reviewer");
+async function decideRefusal(pubkey: string, c: typeof campaigns.$inferSelect, conn: Db): Promise<AppError | null> {
+  if (await blockState(pubkey, conn)) return walletBlocked();
+  const may = c.founderSealedReview ? c.releaseSignerPubkey !== null && pubkey === c.releaseSignerPubkey : (await rolesFor(pubkey, c.id, conn)).has("reviewer");
+  return may ? null : notAReviewer();
 }
 
 /**
- * An intent left behind (older than DECISION_IN_FLIGHT_MS) by another
- * reviewer who no longer holds the role for this campaign is not resumed in
- * their name: it is removed, and the caller decides afresh with its own
- * input. Only when nothing of it can be on chain:
- *   - no envelope stored, or its transaction failed on chain, or it expired
- *     unseen: removed;
- *   - its transaction landed: kept, and resumed as usual: the chain already
- *     holds that decision, signed while the reviewer held the role;
- *   - still possibly in flight: refused, try again once it has expired.
+ * Takes away what an earlier request left behind when it can no longer become
+ * this submission's decision, so the caller records its own answers:
+ *   - it answers another round (a first decision while the re-review is due):
+ *     that round's decision is stored already, whatever became of this one;
+ *   - it is older than DECISION_IN_FLIGHT_MS and nothing of it can land: no
+ *     envelope was stored (it is stored before it is sent), or its
+ *     transaction failed on chain, or it is lost.
+ * One that landed stays, to be stored as it landed. One that may still land,
+ * or may have landed where Horizon has not looked yet, stays too and is
+ * resumed, except in the name of a reviewer who was blocked or lost the role:
+ * then the caller is refused until it is known to be lost.
  * The removal is fenced on the intent's `createdAt`, so an intent another
  * request took over meanwhile is left to it.
  */
-async function dropRevokedIntent(submissionId: string, c: typeof campaigns.$inferSelect, actorPubkey: string, ledger: DecisionLedger, conn: Db): Promise<void> {
+async function clearDeadIntent(
+  submissionId: string,
+  appealOf: string | null,
+  c: typeof campaigns.$inferSelect,
+  actorPubkey: string,
+  ledger: DecisionLedger,
+  conn: Db,
+): Promise<void> {
   const intent = (await conn.select().from(decisionIntents).where(eq(decisionIntents.submissionId, submissionId)).limit(1))[0];
-  if (!intent || intent.reviewerPubkey === actorPubkey) return;
+  if (!intent) return;
+  const drop = async (why: string) => {
+    const removed = await conn.delete(decisionIntents).where(heldBy(intent)).returning({ submissionId: decisionIntents.submissionId });
+    if (removed.length === 1) log.warn("discarded an abandoned decision", { submissionId, reviewer: intent.reviewerPubkey, txHash: intent.txHash, why });
+  };
+  if (intent.input.appealOf !== appealOf) return drop("its round was decided");
   if (Date.now() - intent.createdAt.getTime() <= DECISION_IN_FLIGHT_MS) return;
-  if (await mayStillDecide(intent.reviewerPubkey, c, conn)) return;
-
-  if (intent.txHash) {
-    const landed = await ledger.status(intent.txHash);
-    if (landed === "success") return;
-    const expired = intent.envelopeExpiresAt !== null && Date.now() > intent.envelopeExpiresAt.getTime() + ENVELOPE_EXPIRY_MARGIN_MS;
-    if (landed === "not_found" && !expired) throw AppError.conflict("a decision for this submission is being recorded; try again in a moment");
-  }
-  const removed = await conn.delete(decisionIntents).where(heldBy(intent)).returning({ submissionId: decisionIntents.submissionId });
-  if (removed.length === 1) {
-    log.warn("discarded an abandoned decision of a reviewer who lost the role", { submissionId, reviewer: intent.reviewerPubkey, txHash: intent.txHash });
-  }
+  const signed = envelopeOf(intent);
+  if (!signed) return drop("never signed");
+  const landed = await ledger.status(signed);
+  if (landed === "success") return;
+  if (landed !== "open") return drop(landed === "failed" ? "failed on chain" : "expired unseen");
+  if (intent.reviewerPubkey !== actorPubkey && (await decideRefusal(intent.reviewerPubkey, c, conn))) throw beingRecorded();
 }
 
 /**
  * Takes the one in-flight slot of a submission. A slot held by a request that
- * is still running is refused; a slot left behind by one that never finished
- * is handed over as it was written, with a new `createdAt` that fences out the
- * previous holder, so only one caller resumes it.
+ * is still running is refused. One left behind with a signed envelope that may
+ * be on chain changes hands as it was written (`resumed`), with a new
+ * `createdAt` that fences out the previous holder, so only one caller goes on
+ * with it. One without an envelope is not finished here: `clearDeadIntent`
+ * takes it away.
  */
 async function claimDecision(
   values: Pick<DecisionIntent, "submissionId" | "reviewerPubkey" | "canonicalJson" | "input">,
   conn: Db,
-): Promise<DecisionIntent> {
+): Promise<{ intent: DecisionIntent; resumed: boolean }> {
   // Set here, not by the column default: the fence compares this exact value, and JS dates carry milliseconds only.
   const claimedAt = new Date();
   try {
     const [row] = await conn.insert(decisionIntents).values({ ...values, createdAt: claimedAt }).returning();
-    if (row) return row;
+    if (row) return { intent: row, resumed: false };
   } catch (e) {
     if (!isUniqueViolation(e)) throw e;
   }
-  const staleBefore = new Date(claimedAt.getTime() - DECISION_IN_FLIGHT_MS);
   const [resumed] = await conn
     .update(decisionIntents)
     .set({ createdAt: claimedAt })
-    .where(and(eq(decisionIntents.submissionId, values.submissionId), lt(decisionIntents.createdAt, staleBefore)))
+    .where(
+      and(
+        eq(decisionIntents.submissionId, values.submissionId),
+        lt(decisionIntents.createdAt, new Date(claimedAt.getTime() - DECISION_IN_FLIGHT_MS)),
+        isNotNull(decisionIntents.txHash),
+      ),
+    )
     .returning();
-  if (!resumed) throw AppError.conflict("a decision for this submission is being recorded; try again in a moment");
+  if (!resumed) throw beingRecorded();
   log.warn("resuming a decision whose commit never finished", { submissionId: values.submissionId, reviewer: resumed.reviewerPubkey, txHash: resumed.txHash });
-  return resumed;
+  return { intent: resumed, resumed: true };
 }
 
 /** Contributor asks for the one re-review the SOW allows. A blocked wallet cannot. */
@@ -620,20 +766,20 @@ export async function requestAppeal(submissionId: string, actor: { pubkey: strin
   await assertNotBlocked(actor.pubkey, conn);
   const row = (
     await conn
-      .select({ s: submissions, closedAt: campaigns.closedAt, sealed: campaigns.founderSealedReview })
+      .select({ s: submissions, c: { id: campaigns.id, slug: campaigns.slug, escrowContractId: campaigns.escrowContractId, closedAt: campaigns.closedAt, sealed: campaigns.founderSealedReview } })
       .from(submissions)
       .innerJoin(campaigns, eq(campaigns.id, submissions.campaignId))
       .where(eq(submissions.id, submissionId))
       .limit(1)
   )[0];
   if (!row) throw AppError.notFound("submission");
-  const { s } = row;
+  const { s, c } = row;
   if (s.contributorPubkey !== actor.pubkey) throw AppError.forbidden("not your submission");
-  if (row.closedAt) throw AppError.conflict("campaign is closed");
+  if (c.closedAt) throw AppError.conflict("campaign is closed");
   // A sealed round is final and one per submission: an appeal here could never be decided, and the campaign could never close.
-  if (row.sealed) throw AppError.conflict("a founder-sealed decision is final; this campaign has no re-review");
-  // The close's confirm would re-reject the appeal without a re-review.
-  if (await closeInFlight(s.campaignId, conn)) throw AppError.conflict("campaign is closing");
+  if (c.sealed) throw AppError.conflict("a founder-sealed decision is final; this campaign has no re-review");
+  // The close's confirm would re-reject the appeal without a re-review. The escrow can show one that nobody here has heard of.
+  if ((await closeInFlight(c.id, conn)) || (await closeShown(c, conn))) throw AppError.conflict(CLOSING);
   if (s.postRemovedAt) throw AppError.conflict("post was removed from X");
   if (s.status !== "rejected") throw AppError.conflict("only a rejected submission can be appealed");
   const count = (await conn.select({ n: sql<number>`count(*)::int` }).from(decisions).where(eq(decisions.submissionId, s.id)))[0]?.n ?? 0;
@@ -641,7 +787,7 @@ export async function requestAppeal(submissionId: string, actor: { pubkey: strin
   if (count >= 2) throw AppError.conflict("the one re-review has already been used");
   // Under the campaign's intake lock, which a close being sent holds too: either it sees this appeal or this sees the close.
   await withAdvisoryLock(conn, campaignIntakeLock(s.campaignId), async (tx) => {
-    if (await closeInFlight(s.campaignId, tx)) throw AppError.conflict("campaign is closing");
+    if (await closeInFlight(s.campaignId, tx)) throw AppError.conflict(CLOSING);
     // Conditional so an appeal racing a close or another appeal cannot land.
     const moved = await tx
       .update(submissions)
@@ -681,12 +827,15 @@ export async function getDecision(id: string, conn: Db = db) {
  * `shared_funding_count` is the count the review card showed for the decision:
  * above 0 the card warned, 0 no link was found, empty the source was not checked.
  * `rubric_version` is read from the stored canonical record: `v1` or `v2`,
- * empty when the record is not one this app wrote.
+ * empty when the record is not one this app wrote. `posted_at` is the time in
+ * the post's own X ID, empty when the link holds none.
  */
 export const REVIEW_LOG_COLUMNS = [
   "campaign_slug",
   "submission_short_id",
   "work_url",
+  "submitted_at",
+  "posted_at",
   "contributor_pubkey",
   "decision_id",
   "is_appeal",
@@ -757,6 +906,8 @@ export async function reviewLog(
       campaign_slug: c.slug,
       submission_short_id: s.shortId,
       work_url: s.workUrl,
+      submitted_at: s.submittedAt.toISOString(),
+      posted_at: submissionWrittenAt(s)?.toISOString() ?? null,
       contributor_pubkey: showContributor ? s.contributorPubkey : null,
       decision_id: d.id,
       is_appeal: d.appealOf !== null,

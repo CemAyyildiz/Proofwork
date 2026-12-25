@@ -397,12 +397,22 @@ describe("sweepPosts: X answering not found for most of a lookup", () => {
     await sub(8);
     const logs = captureLogs();
     const counts = await sweepPosts(reader, conn, T0);
-    expect(counts).toEqual({ checked: 2, live: 2, missing: 0, hidden: 0, removed: 0, failed: 6 });
+    // X did answer, so the run is no failure: only what it said is not acted on yet.
+    expect(counts).toEqual({ checked: 8, live: 2, missing: 6, hidden: 0, removed: 0, failed: 0 });
     for (let n = 1; n <= 6; n++) {
       expect(await row(`sub_${n}`)).toMatchObject({ status: "pending", postRemovedAt: null, withdrawnAt: null, postMissingAt: at(-15 * MIN), postCheckedAt: at(-15 * MIN) });
     }
     expect((await row("sub_7"))?.postCheckedAt).toEqual(T0);
     expect(logs()).toContain('"msg":"post sweep held back removals: X reported most of a lookup not found","batch":0,"gone":6,"answered":8');
+  });
+
+  it("removes them once X has not found them for a day", async () => {
+    const DAY = 24 * 60 * MIN;
+    for (let n = 1; n <= 3; n++) await sub(n, { missing: at(-DAY), checked: at(-15 * MIN), onX: false });
+    for (let n = 4; n <= 6; n++) await sub(n, { missing: at(-DAY + 1), checked: at(-15 * MIN), onX: false });
+    expect(await sweepPosts(reader, conn, T0)).toMatchObject({ removed: 3, missing: 3, failed: 0 });
+    expect(await row("sub_1")).toMatchObject({ postRemovedAt: T0 });
+    expect(await row("sub_4")).toMatchObject({ postRemovedAt: null });
   });
 
   it("a few deletions among many live posts are still removed", async () => {
@@ -432,7 +442,7 @@ describe("sweepPosts: acceptance", () => {
 
   it("a post deleted on X: two sweeps 15 minutes apart remove it and it leaves the review queue", async () => {
     await sub(1);
-    expect((await reviewQueue(conn, new Set())).map((q) => q.submissionId)).toEqual(["sub_1"]);
+    expect((await reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn, new Set())).map((q) => q.submissionId)).toEqual(["sub_1"]);
     x.removePost(postOf(1));
 
     await sweepPosts(reader, conn, T0);
@@ -441,18 +451,19 @@ describe("sweepPosts: acceptance", () => {
     const counts = await sweepPosts(reader, conn, at(15 * MIN));
     expect(counts).toMatchObject({ checked: 1, removed: 1 });
     expect(await row("sub_1")).toMatchObject({ postRemovedAt: at(15 * MIN), status: "rejected", withdrawnAt: at(15 * MIN) });
-    expect(await reviewQueue(conn, new Set())).toEqual([]);
+    expect(await reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn, new Set())).toEqual([]);
   });
 
   it("a post edited on X: the next sweep puts 'Edited after submission' on the review card, linking the newest version", async () => {
     await sub(1);
     const card = async (): Promise<string> => {
-      const [q] = await reviewQueue(conn, new Set());
+      const [q] = await reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn, new Set());
       if (!q) throw new Error("queue is empty");
       const item = {
         ...q,
         submittedAt: q.submittedAt.toISOString(),
-        campaign: { ...q.campaign, deadlineAt: q.campaign.deadlineAt.toISOString() },
+        postedAt: q.postedAt?.toISOString() ?? null,
+        campaign: { ...q.campaign, deadlineAt: q.campaign.deadlineAt.toISOString(), createdAt: q.campaign.createdAt.toISOString() },
         priorDecision: null,
         postMissingSince: q.postMissingSince?.toISOString() ?? null,
         postHiddenSince: q.postHiddenSince?.toISOString() ?? null,

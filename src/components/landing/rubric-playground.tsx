@@ -37,7 +37,7 @@ export function RubricPlayground() {
                 onClick={() => setSignals((prev) => ({ ...prev, [s.id]: !prev[s.id] }))}
                 className="group flex min-h-14 w-full items-center gap-4 py-3 text-left"
               >
-                <span className={`w-8 shrink-0 text-2xl leading-none text-black/25 ${FONT}`} style={{ fontVariationSettings: axes(70, 900) }}>
+                <span aria-hidden="true" className={`w-8 shrink-0 text-2xl leading-none text-black/45 ${FONT}`} style={{ fontVariationSettings: axes(70, 900) }}>
                   {String(i + 1).padStart(2, "0")}
                 </span>
                 <span className={cx("flex-1 text-[16px] font-semibold transition-colors", !on && "text-black/55 line-through decoration-black/30")}>{s.label}</span>
@@ -64,7 +64,7 @@ export function RubricPlayground() {
             <span key={v.passCount} className="inline-block animate-pop">
               {v.passCount}
             </span>
-            <span className="text-black/25">/{SIGNALS.length}</span>
+            <span className="text-black/45">/{SIGNALS.length}</span>
           </p>
           <div aria-hidden="true" className="mt-3 flex gap-1">
             {SIGNALS.map((s) => (

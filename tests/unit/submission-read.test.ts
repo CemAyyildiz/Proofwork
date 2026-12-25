@@ -151,6 +151,8 @@ describe("listPublicCampaigns", () => {
       { ...base, id: "cmp_open", slug: "open", title: "Open", deadlineAt: new Date(Date.now() + day), fundedAt: new Date(), createdAt: new Date(Date.now() + 1000) },
     ]);
     const list = await listPublicCampaigns(conn);
+    // No list shows a brief, and one may be thousands of characters: only the campaign's own page reads it.
+    for (const c of list) expect(c).not.toHaveProperty("brief");
     expect(list.map((c) => c.slug)).toEqual(["open", "closed"]);
     expect(list[0]?.open).toBe(true);
     expect(list.map((c) => c.slug)).not.toContain("camp-1");

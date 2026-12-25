@@ -640,5 +640,3 @@ export async function sealedReviewCandidates(actor: Actor, conn: Db = db, author
       ),
     );
 }
-
-export const _test = { bindingJson, assertReceiptBinding, decodedAssessments };

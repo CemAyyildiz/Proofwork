@@ -1,5 +1,6 @@
 import { Asset, BASE_FEE, Horizon, Keypair, Networks, Operation, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
 import { z } from "zod";
+import { setValues } from "./shared";
 
 /**
  * Creates every server/spike account on testnet via Friendbot and opens the
@@ -17,7 +18,7 @@ const env = z
     FUNDER_SECRET: seed,
     DISPUTE_RESOLVER_SECRET: seed,
   })
-  .parse(process.env);
+  .parse(setValues());
 
 const horizon = new Horizon.Server(env.HORIZON_URL);
 const USDC = new Asset("USDC", env.USDC_ISSUER);

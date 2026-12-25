@@ -1,7 +1,7 @@
 import { env } from "@/config/env";
 import { db } from "@/db/client";
 import { requireUser } from "@/lib/current-user";
-import { errorResponse } from "@/lib/http";
+import { downloadErrorResponse } from "@/lib/http";
 import { enforce, limiters } from "@/lib/ratelimit";
 import { X_CONNECTED_EXPORT_LIMIT, xConnected, xConnectedCsv } from "@/services/x-connected";
 
@@ -9,10 +9,11 @@ export const runtime = "nodejs";
 
 /**
  * The wallets with a connected X account as a CSV download, for the operator.
- * No session is 401; the `ops` role is checked in the service, so any other
+ * No session is 401, or the way back to the admin page for a browser that
+ * followed its link; the `ops` role is checked in the service, so any other
  * wallet is 403.
  */
-export async function GET(): Promise<Response> {
+export async function GET(req: Request): Promise<Response> {
   try {
     const user = await requireUser();
     await enforce(limiters.admin, `admin-x-accounts:${user.pubkey}`);
@@ -27,6 +28,6 @@ export async function GET(): Promise<Response> {
       },
     });
   } catch (e) {
-    return errorResponse(e);
+    return downloadErrorResponse(e, req, "/admin");
   }
 }

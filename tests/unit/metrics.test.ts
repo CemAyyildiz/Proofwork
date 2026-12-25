@@ -349,14 +349,14 @@ describe("metricsCsv", () => {
 
 describe("the CSV download", () => {
   it("is 401 without a session and 403 for a wallet without ops", async () => {
-    expect((await csvRoute()).status).toBe(401);
+    expect((await csvRoute(new Request("https://proofwork.test/api/admin/metrics"))).status).toBe(401);
     as(wallet());
-    expect((await csvRoute()).status).toBe(403);
+    expect((await csvRoute(new Request("https://proofwork.test/api/admin/metrics"))).status).toBe(403);
   });
 
   it("is an uncached attachment for ops", async () => {
     as(OPS);
-    const res = await csvRoute();
+    const res = await csvRoute(new Request("https://proofwork.test/api/admin/metrics"));
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("text/csv; charset=utf-8");
     expect(res.headers.get("cache-control")).toBe("no-store");

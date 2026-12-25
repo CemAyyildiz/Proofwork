@@ -1,7 +1,16 @@
 import { publicEnv } from "@/config/public-env";
 
+/** Emoji and the marks that join, colour or frame them. */
+const EMOJI = /[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\u200d\u20e3\ufe0f\u{e0020}-\u{e007f}]/gu;
+
+/** The image library fetches a picture for each emoji from another server, and draws nothing at all when that fails. The card goes without them. */
+function withoutEmoji(title: string): string {
+  return title.replace(EMOJI, "").replace(/\s+/g, " ").trim() || "A Proofwork bounty";
+}
+
 /** 1200×630 share card body, rendered by `next/og` (inline styles only). */
-export function OgCard({ eyebrow, title, footer }: { eyebrow: string; title: string; footer: string }) {
+export function OgCard({ eyebrow, title: given, footer }: { eyebrow: string; title: string; footer: string }) {
+  const title = withoutEmoji(given);
   return (
     <div
       style={{

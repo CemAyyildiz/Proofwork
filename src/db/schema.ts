@@ -177,8 +177,8 @@ export const submissions = pgTable(
      */
     postLatestId: text("post_latest_id"),
     /**
-     * Set with the removal when it took an in-flight row out (in review or
-     * passed, no payout, no FAIL as latest decision). The only thing that
+     * Set with the removal when it took an in-flight row out: one in review,
+     * a re-review included, or passed with no payout. The only thing that
      * frees the wallet's place in the campaign. Null = the row holds it.
      */
     withdrawnAt: timestamp("withdrawn_at", { withTimezone: true }),
@@ -574,4 +574,3 @@ export type EscrowOp = typeof escrowOps.$inferSelect;
 export type FunderRequest = typeof funderRequests.$inferSelect;
 export type AccessLogEntry = typeof accessLog.$inferSelect;
 export type SealedReview = typeof sealedReviews.$inferSelect;
-export type SealedReviewAssignment = typeof sealedReviewAssignments.$inferSelect;

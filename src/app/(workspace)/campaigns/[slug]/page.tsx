@@ -6,28 +6,40 @@ import { CopyLink } from "@/components/copy-link";
 import { EscrowActions } from "@/components/escrow-actions";
 import { EscrowBalance, EscrowBalanceLoading } from "@/components/escrow-balance";
 import { FundingReadinessPanel, type LimitItem } from "@/components/funding-readiness";
+import { SignedOut } from "@/components/signed-out";
 import { cx } from "@/components/ui/cx";
 import { HashChip } from "@/components/ui/hash-chip";
-import { dateLine, describeStep, foundersStep, plural, StagePill, stepOwner } from "@/components/workspace/campaign-phase";
-import { leftOf, slotParts } from "@/components/workspace/campaign-list";
+import { BlockedFunder } from "@/components/workspace/blocked-wallet";
+import { boardRows } from "@/components/workspace/board-rows";
+import { budgetLine, dateLine, describeStep, foundersStep, linkHint, plural, reReviewLine, StagePill, stepOwner, unpaidLine } from "@/components/workspace/campaign-phase";
+import { slotParts } from "@/components/workspace/campaign-list";
 import { ClosePanel } from "@/components/workspace/close-panel";
 import { LimitMeter } from "@/components/workspace/limit-meter";
 import { ax, figure, figureAxes, figureSize, freeSlots, isZero, Label, Pieces, RiseWords, SlotLegend, SlotMeter } from "@/components/workspace/kit";
-import { ActivityLog, confirmedTx, Lifecycle, lifecycleNodes } from "@/components/workspace/lifecycle";
+import { ActivityLog, Lifecycle, lifecycleNodes } from "@/components/workspace/lifecycle";
+import { MoneyStory } from "@/components/workspace/money-story";
 import { CountUp } from "@/components/workspace/motion-bits";
-import { BOARD_HEADING_ID, BoardSelection, SelectForStep, SubmissionsBoard, type BoardRow, type PayLock, type WinnerBoard } from "@/components/workspace/submissions-board";
-import { funderLimits, sealedDualReviewEnabled } from "@/config/env";
+import { BOARD_HEADING_ID, BoardSelection, SelectForStep, SubmissionsBoard, type PayLock, type WinnerBoard } from "@/components/workspace/submissions-board";
+import { approvable } from "@/components/workspace/winner-picks";
+import { funderLimits, pinnedDisputeResolver, publicFundingSources, sealedDualReviewEnabled } from "@/config/env";
 import { publicEnv } from "@/config/public-env";
-import type { Campaign, EscrowOp } from "@/db/schema";
-import { fromStroops, toStroops } from "@/escrow/amount";
-import { campaignStage, closeBlockers, countSubmissions, deadlinePassed, isReadyToPay, nextStep, winnerWindow, type NextStep, type SubmissionCounts } from "@/domain/campaign-status";
+import { db } from "@/db/client";
+import type { Campaign, EscrowOp, Payout } from "@/db/schema";
+import { coversBudget, ESCROW_DUST_STROOPS, fromStroops, toStroops } from "@/escrow/amount";
+import { campaignStage, closeBlockers, deadlinePassed, leftOver, NO_SUBMISSIONS, nextStep, payoutState, tooLateToFund, withUnrecorded, type NextStep, type SubmissionCounts } from "@/domain/campaign-status";
 import { describePrizes, prizeSum } from "@/domain/prizes";
 import { currentUser } from "@/lib/current-user";
-import { formatDateShort, formatRelative, formatUsdc } from "@/lib/format";
-import { canManageCampaign } from "@/services/access";
-import { fundingReadiness, fundMayLand, fundSubmitted, getCampaignBySlug, horizonFunderAccountReader, limitRefusal } from "@/services/campaign";
-import { listOps } from "@/services/escrow-ops";
+import { formatDateShort, formatUsdc } from "@/lib/format";
+import { log } from "@/lib/logger";
+import { openableCampaigns } from "@/services/access";
+import { fundingReadiness, fundMayLand, fundSubmitted, getCampaignBySlug, horizonFunderAccountReader, limitRefusal, submissionCountsFor } from "@/services/campaign";
+import { closeShown, ledgerBalance, settledOutside, within, type SettledOutside } from "@/services/escrow-balance";
+import { listOps, lookedUp } from "@/services/escrow-ops";
+import { blockedAmong, blockState } from "@/services/moderation";
 import { submissionsForFunder } from "@/services/payout";
+import { sharedFundingCounts } from "@/services/review";
+import { lapsedSealedSubmissions } from "@/services/submission-counts";
+import { otherWalletsOfX } from "@/services/x-account";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Campaign" };
@@ -38,59 +50,84 @@ const READINESS_TIMEOUT_MS = 4_000;
 export default async function CampaignPage({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
   const c = await getCampaignBySlug(slug);
-  if (!c) notFound();
-  const user = await currentUser(c.id);
-  if (!user || !canManageCampaign(c, user)) notFound();
+  const user = await currentUser(c?.id ?? null);
+  // A sign-in lasts a day, a campaign weeks: ask for the wallet before saying anything about the slug.
+  if (!user) return <SignedOut />;
+  if (!c || (await openableCampaigns([c], user, db)).length === 0) notFound();
   const now = new Date();
   const ops = await listOps(c.id);
   const subs = await submissionsForFunder(c.id);
-  const rows: BoardRow[] = subs.map((r) => ({
-    submissionId: r.submission.id,
-    shortId: r.submission.shortId,
-    workUrl: r.submission.workUrl,
-    contributor: r.submission.contributorPubkey,
-    submitted: `${formatDateShort(r.submission.submittedAt)} · ${formatRelative(r.submission.submittedAt, now)}`,
-    status: r.submission.status,
-    outcome: r.latest?.outcome ?? null,
-    reasonCode: r.latest?.reasonCode ?? null,
-    note: r.latest?.note ?? null,
-    decisionId: r.latest?.id ?? null,
-    payoutStatus: r.payout?.status ?? null,
-    releaseTxHash: r.payout?.releaseTxHash ?? null,
-    milestoneIndex: r.payout?.milestoneIndex ?? null,
-    place: r.payout?.place ?? null,
-    postRemoved: r.submission.postRemovedAt !== null,
-    postMissing: r.submission.postMissingAt !== null,
-    postHidden: r.submission.postHiddenAt !== null,
-    postLatestId: r.submission.postLatestId,
-  }));
-  const counts = countSubmissions(
-    subs.map((r) => ({ status: r.submission.status, payoutStatus: r.payout?.status ?? null, payoutAmount: r.payout?.amount ?? null })),
-    winnerWindow(c, now),
-  );
+  // The escrow controls' own stage names, not those of `campaignStage`.
+  const escrowStage = c.closedAt ? "closed" : c.fundedAt ? "funded" : c.escrowContractId ? "deployed" : "draft";
+  // All that is asked of the escrow is asked at once: while its node is slow, the page waits one time for it.
+  const strayRead = escrowStage === "deployed" ? strayMoney(c) : null;
+  const settledRead = c.closedAt === null ? settledPayouts(c, subs.flatMap((r) => r.payout ?? []), ops) : null;
+  // The same counts as the lists and /admin, so no page names another stage or next step for this campaign. Only this
+  // one also looks at the escrow for a close that some wallets send as soon as it is signed, with no word of it here.
+  const countsWith = async (closing: string[]) => (await submissionCountsFor([c.id], db, closing)).get(c.id) ?? NO_SUBMISSIONS;
+  const noted = await countsWith([]);
+  const recorded = noted.escrow.sent === null && (await closeShown(c, db)) ? await countsWith([c.id]) : noted;
+  // A close that was sent and is not recorded here: nothing but looking it up is offered.
+  const closing = recorded.escrow.sent === "close";
+  const over = c.closedAt !== null || closing;
+  const lapsed = await lapsedSealedSubmissions(c.founderSealedReview ? [c.id] : [], db, now);
+  const [xWallets, blocked, funderBlock, settled] = await Promise.all([
+    otherWalletsOfX(subs.map((r) => r.submission)),
+    blockedAmong(subs.map((r) => r.submission.contributorPubkey), db),
+    blockState(c.funderPubkey, db),
+    over ? null : settledRead,
+  ]);
+  const isOver = (p: Payout) => over || settled?.payouts.includes(p) === true;
+  const rows = boardRows(subs, {
+    createdAt: c.createdAt,
+    now,
+    shared: sharedFundingCounts(subs.map((r) => r.submission).filter((s) => s.withdrawnAt === null), publicFundingSources()),
+    xWallets,
+    blocked,
+    funderBlocked: funderBlock !== null,
+    lapsed,
+    over: isOver,
+  });
+  const fundSent = escrowStage === "deployed" && (await fundSubmitted(c.id));
+  const mayLand = fundSent && (await fundMayLand(c.id));
+  // A fund recorded as failed is one to look up while it can still land. Once the escrow holds the budget, so is any fund
+  // the wallet was given: some wallets send what they sign, and this one then reads as short of the budget it has paid.
+  // A budget that none of them can have brought came from elsewhere, and no fund is built any more.
+  const stray = await strayRead;
+  const full = stray !== null && coversBudget(stray, c.budget);
+  const lookUp = recorded.escrow.sent === null && (mayLand || (full && ops.some((op) => op.kind === "fund" && !lookedUp(op))));
+  const counts: SubmissionCounts = {
+    ...(settled ? withUnrecorded(recorded, settled.payouts.map((p) => p.status), settled.balance) : recorded),
+    ...(lookUp ? { escrow: { ...recorded.escrow, sent: "fund" as const } } : full && recorded.escrow.sent === null ? { filled: stray } : {}),
+    ...(user.roles.has("funder") ? {} : { revoked: true as const }),
+    resolver: pinnedDisputeResolver(),
+  };
   const winners: WinnerBoard | null = c.prizes ? { prizes: c.prizes, picking: deadlinePassed(c, now), deadline: formatDateShort(c.deadlineAt) } : null;
   const stage = campaignStage(c, counts, now);
   const step = nextStep(stage, c, counts, now);
-  const expired = step.kind === "expired";
+  const notOffered = whyNotOffered(step, c);
 
-  // The escrow controls' own stage names, unchanged from before the stages above.
-  const escrowStage = c.closedAt ? "closed" : c.fundedAt ? "funded" : c.escrowContractId ? "deployed" : "draft";
-  // A fund already sent may have landed, and then the budget has left the wallet: the button stays on so the escrow can be read.
-  const fundSent = escrowStage === "deployed" && (await fundSubmitted(c.id));
-  // Deploy and fund are offered before the budget is in escrow, and not for a campaign whose deadline passed, unless a fund was already sent.
-  const offerStep = !expired || fundSent;
-  // Only then is the wallet read: a funded, closed or expired campaign never reads it, and nothing there depends on it.
-  const walletStep = !offerStep ? null : escrowStage === "draft" ? "deploy" : escrowStage === "deployed" ? "fund" : null;
-  const readiness = walletStep ? await fundingReadiness(user.pubkey, c.budget, walletStep, horizonFunderAccountReader(READINESS_TIMEOUT_MS)) : null;
-  // A draft that does not fit under the funder's limits is refused at deploy; say so here, before the click.
-  const refusal = walletStep === "deploy" ? await limitRefusal(user.pubkey, c.budget, funderLimits()) : null;
-  const overLimit = refusal ? { message: refusal.message, caps: capsOf(refusal.details) } : null;
+  // The next step's transaction already went out and may have landed: only its button looks it up, so that stays on whatever the deadline, the limits or the wallet say.
+  const sent = step.sent === true;
+  // Deploy and fund are offered while one of them is the next step.
+  const walletStep = isWalletStep(step.kind) ? step.kind : null;
+  // What the step would be if nothing had been sent. The wallet matters only where that is a new transaction: after the deadline, say, one that was sent is looked up and no other follows.
+  const otherwise = nextStep(stage, c, { ...counts, escrow: { ...counts.escrow, sent: null } }, now).kind;
+  const readiness = isWalletStep(otherwise) ? await fundingReadiness(user.pubkey, c.budget, otherwise, horizonFunderAccountReader(READINESS_TIMEOUT_MS)) : null;
+  // A campaign that does not fit under the funder's limits is refused at deploy and at fund; say so here, before the click. One whose step was sent is only looked up.
+  const refusal = walletStep !== null && !sent ? await limitRefusal(user.pubkey, c, funderLimits()) : null;
+  const limits = refusal ? limitItems(refusal.message, capsOf(refusal.details), c.budget, walletStep === "fund" ? "fund" : "deploy") : [];
+  const overLimit = refusal !== null;
   // A fund that failed and can no longer land does not hold the campaign open; the escrow is read before it is given up.
-  const canAbandon = escrowStage === "deployed" && !(fundSent && (await fundMayLand(c.id)));
+  // Money in there goes back only through a close, so that replaces abandoning.
+  const canGiveUp = escrowStage === "deployed" && !mayLand;
+  const canAbandon = canGiveUp && stray === null && !closing;
   const open = stage === "open" || stage === "reviewing_and_paying" || stage === "ready_to_close";
+  const canClose = open || (canGiveUp && stray !== null) || closing;
+  const blockers = closeBlockers(stage, c, counts, now);
 
   const meter = slotParts(c, counts, now);
-  const toPay = counts.readyToPay + counts.awaitingSignature;
+  const toPay = counts.payable;
   // A founder-sealed campaign's rewards are approved and released only by its release signer (the payouts route's rule); anyone else sees them read-only.
   const payLock: PayLock | null =
     c.founderSealedReview && (c.releaseSignerPubkey === null || c.releaseSignerPubkey !== user.pubkey)
@@ -98,17 +135,25 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
       : null;
   const escrowShape = { budget: c.budget, reward: c.rewardAmount };
   // Passes to approve, all needing a new milestone, and an escrow the approve guard says has no room for one: Approve is blocked (the board's own rule).
-  const passes = rows.filter((r) => isReadyToPay(r) && r.outcome === "PASS");
+  const passes = rows.filter(approvable);
   // A winner campaign's prizes fit its budget by construction, so its passes never meet this.
   const noRoom = winners === null && passes.length > 0 && passes.every((r) => r.payoutStatus === null) && freeSlots(rows, escrowShape) === 0;
   // What stands between the funder and the deploy or fund button below, for the Next step panel.
+  const stepOff = overLimit || (readiness !== null && readiness.status !== "ready" && !sent);
   const escrowFixes =
     walletStep === null
       ? null
       : {
-          count: (overLimit ? Math.max(1, overLimit.caps.length) : 0) + (readiness?.status === "not-ready" && !fundSent ? readiness.missing.length : 0),
-          blocked: overLimit !== null || (readiness !== null && readiness.status !== "ready" && !fundSent),
+          count: limits.length + (readiness?.status === "not-ready" && !sent ? readiness.missing.length : 0),
+          blocked: stepOff,
         };
+  // Which transactions below have a button on this page that takes them up again.
+  const releasable = new Set(payLock ? [] : subs.flatMap((r) => (r.payout?.status === "approved" && !isOver(r.payout) ? [r.payout.milestoneIndex] : [])));
+  const pressable = ({ kind, payload }: EscrowOp): boolean => {
+    if (kind === "deploy" || kind === "fund") return walletStep === kind && !stepOff;
+    if (kind === "dispute") return canClose && blockers.length === 0;
+    return kind === "release" && releasable.has(Number(payload["milestoneIndex"]));
+  };
 
   return (
     <div className="space-y-10">
@@ -135,7 +180,9 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
         </div>
       </header>
 
-      <MoneyHero campaign={c} counts={counts} meter={meter} toPay={toPay}>
+      {funderBlock && c.closedAt === null && c.funderPubkey === user.pubkey ? <BlockedFunder reason={funderBlock.reason} /> : null}
+
+      <MoneyHero campaign={c} counts={counts} meter={meter} toPay={toPay} now={now}>
         {c.escrowContractId ? (
           <div className="flex flex-wrap items-center gap-2">
             {c.fundedAt ? <HashChip value={c.escrowContractId} href={publicEnv.explorerContractUrl(c.escrowContractId)} /> : null}
@@ -147,10 +194,10 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
       </MoneyHero>
 
       {/* The Next step panel can filter and tick the board below it, so both share one selection. */}
-      <BoardSelection rows={rows} closed={c.closedAt !== null} escrow={escrowShape} payLock={payLock} winners={winners}>
-      <NextStepStrip campaign={c} step={step} viewer={user.pubkey} reviewer={user.roles.has("reviewer")} payLock={payLock} escrowFixes={escrowFixes} noRoom={noRoom} />
+      <BoardSelection rows={rows} closed={over} escrow={escrowShape} payLock={payLock} winners={winners}>
+      <NextStepStrip campaign={c} step={step} viewer={user.pubkey} payLock={payLock} escrowFixes={escrowFixes} noRoom={noRoom} />
 
-      <Lifecycle nodes={lifecycleNodes(c, stage, ops, now)} />
+      <Lifecycle nodes={lifecycleNodes(c, stage, step, ops, now)} />
 
       <div className="grid grid-cols-[minmax(0,1fr)] gap-10 min-[1360px]:grid-cols-[minmax(0,1fr)_340px]">
         <div className="min-w-0 space-y-12">
@@ -166,10 +213,21 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
               ) : (
                 <p className="text-sm text-white/60">Not deployed yet.</p>
               )}
-              {expired && !c.closedAt && !fundSent ? (
+              {notOffered ? (
                 <p className="max-w-[640px] text-sm text-white/65">
-                  Deadline passed {formatDateShort(c.deadlineAt)}. This campaign can take no submissions, so deploy and fund are not offered
-                  {canAbandon ? "; you can abandon it instead" : ""}.
+                  {notOffered}, so deploy and fund are not offered{canAbandon ? "; you can abandon it instead" : ""}.
+                </p>
+              ) : null}
+              {counts.escrow.closedOnChain && stage !== "abandoned" ? (
+                <p className="flex max-w-[640px] flex-wrap items-center gap-2 text-sm text-white/65">
+                  {c.remainderTxHash ? (
+                    <>
+                      What this escrow held went back to your wallet.
+                      <HashChip value={c.remainderTxHash} href={publicEnv.explorerTxUrl(c.remainderTxHash)} />
+                    </>
+                  ) : (
+                    "The dispute resolver returns what this escrow holds to your wallet."
+                  )}
                 </p>
               ) : null}
               {/* One checklist: the limits the draft breaks, then what the wallet lacks. */}
@@ -178,24 +236,25 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
                   address={user.pubkey}
                   step={walletStep}
                   readiness={readiness}
-                  fundSent={fundSent}
-                  limits={overLimit ? limitItems(overLimit.message, overLimit.caps, c.budget) : []}
+                  sent={sent}
+                  limits={limits}
                 />
               ) : overLimit ? (
                 <section aria-label="Limits" className="max-w-[680px] space-y-4 rounded-[22px] bg-white/[0.03] p-4 sm:p-5">
-                  {limitItems(overLimit.message, overLimit.caps, c.budget).map((it) => (
+                  {limits.map((it) => (
                     <div key={it.key}>{it.body}</div>
                   ))}
                 </section>
               ) : null}
-              {(escrowStage === "draft" || escrowStage === "deployed") && (offerStep || canAbandon) ? (
+              {(escrowStage === "draft" || escrowStage === "deployed") && (walletStep || canAbandon) ? (
                 <EscrowActions
                   campaignId={c.id}
                   funderPubkey={c.funderPubkey}
                   stage={escrowStage}
-                  offerStep={offerStep}
-                  blocked={overLimit !== null || (readiness !== null && readiness.status !== "ready" && !fundSent)}
+                  offerStep={walletStep !== null}
+                  blocked={stepOff}
                   canAbandon={canAbandon}
+                  fundSent={fundSent}
                 />
               ) : null}
             </div>
@@ -210,35 +269,37 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
                 rows.some((r) => r.decisionId) ? (
                   <a
                     className="inline-flex min-h-9 items-center rounded-full border border-white/15 px-4 text-[13px] font-semibold text-white/75 transition-colors hover:border-white/40 hover:text-text"
-                    href={`/api/campaigns/${encodeURIComponent(c.id)}/review-log`}
+                    href={`/api/campaigns/${encodeURIComponent(c.id)}/review-log?from=${encodeURIComponent(c.slug)}`}
                   >
                     Download review log
                   </a>
                 ) : null
               }
             >
-              <SubmissionsBoard campaignId={c.id} funderPubkey={c.funderPubkey} rows={rows} counts={counts} closed={c.closedAt !== null} escrow={escrowShape} payLock={payLock} winners={winners} />
+              <SubmissionsBoard campaignId={c.id} funderPubkey={c.funderPubkey} rows={rows} counts={counts} closed={over} ended={deadlinePassed(c, now)} escrow={escrowShape} payLock={payLock} winners={winners} />
             </Section>
           ) : null}
 
-          {/* A funded campaign must always be closable: the panel renders without submissions too. */}
-          {open ? (
+          {/* A funded campaign must always be closable: the panel renders without submissions too. So must an unfunded one with money in its escrow. */}
+          {canClose ? (
             <div id="close" className="scroll-mt-24 xl:scroll-mt-10">
             <ClosePanel
               campaignId={c.id}
               funderPubkey={c.funderPubkey}
-              blockers={closeBlockers(stage, c, counts, now)}
-              unpaidPasses={counts.readyToPay}
+              blockers={blockers}
+              unpaid={unpaidLine(counts, c.prizes, noRoom)}
+              reReviews={c.founderSealedReview ? null : reReviewLine(subs.filter((r) => !blocked.has(r.submission.contributorPubkey)), now)}
               ended={deadlinePassed(c, now)}
-              reviewer={user.roles.has("reviewer")}
+              sent={closing}
+              {...(stray === null ? {} : { unfunded: unfundedText(stray, c.budget, walletStep !== null) })}
             />
             </div>
           ) : null}
 
-          {stage === "closed_awaiting_return" || stage === "settled" ? <MoneyStory campaign={c} ops={ops} rows={rows} paidAmount={counts.paidAmount} /> : null}
+          {stage === "closed_awaiting_return" || stage === "settled" ? <MoneyStory campaign={c} stage={stage} counts={counts} ops={ops} releases={rows.flatMap((r) => r.releaseTxHash ?? [])} /> : null}
 
           <Section title="On-chain activity">
-            <ActivityLog ops={ops} />
+            <ActivityLog ops={ops} closed={c.closedAt !== null} pressable={pressable} />
           </Section>
         </div>
 
@@ -269,7 +330,7 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
             <div className="mt-3">
               <CopyLink path={`/c/${c.slug}`} />
             </div>
-            <p className="mt-2.5 text-[12.5px] leading-relaxed text-white/60">Share after funding. Submissions open only while the escrow holds the budget.</p>
+            <p className="mt-2.5 text-[12.5px] leading-relaxed text-white/60">{linkHint(stage, { expired: deadlinePassed(c, now), paused: counts.paused, barred: counts.escrow.sent !== "fund" && (otherwise === "barred" || otherwise === "revoked"), closing })}</p>
           </div>
 
           <div data-surface="paper" className="rounded-[28px] bg-paper p-6 text-paper-ink">
@@ -281,6 +342,51 @@ export default async function CampaignPage({ params }: { params: Promise<{ slug:
       </BoardSelection>
     </div>
   );
+}
+
+const isWalletStep = (kind: NextStep["kind"]): kind is "deploy" | "fund" => kind === "deploy" || kind === "fund";
+
+/** Why an unfunded campaign cannot go live, as the start of a sentence. Null while deploy or fund is its next step, and for a block, which has a panel of its own. */
+function whyNotOffered(step: NextStep, c: Campaign): string | null {
+  if (step.kind === "expired") return `Deadline passed ${formatDateShort(c.deadlineAt)}. This campaign can take no submissions`;
+  if (step.kind === "barred") return "This campaign can no longer go live";
+  if (step.kind === "revoked") return "This wallet no longer has funder access";
+  return null;
+}
+
+/** What the escrow of a campaign that was never funded holds, when it is a cent or more; null also when it cannot be read. */
+async function strayMoney(c: Campaign): Promise<string | null> {
+  if (!c.escrowContractId) return null;
+  try {
+    const held = toStroops(await within(ledgerBalance(c.escrowContractId), READINESS_TIMEOUT_MS));
+    return held >= ESCROW_DUST_STROOPS ? fromStroops(held) : null;
+  } catch (e) {
+    log.warn("escrow of an unfunded campaign not readable", { slug: c.slug, err: e instanceof Error ? e.message : String(e) });
+    return null;
+  }
+}
+
+/** `settledOutside`, read only while the records have a payout open: the close does not wait for one that is over. Null also when the escrow cannot be read. */
+async function settledPayouts(c: Campaign, payouts: readonly Payout[], ops: readonly EscrowOp[]): Promise<SettledOutside | null> {
+  const open = payouts.filter((p) => payoutState(p.status, true) === "unrecorded");
+  if (!c.escrowContractId || open.length === 0) return null;
+  try {
+    return await within(settledOutside(c.escrowContractId, open, ops), READINESS_TIMEOUT_MS);
+  } catch (e) {
+    log.warn("payouts not compared with the escrow", { slug: c.slug, err: e instanceof Error ? e.message : String(e) });
+    return null;
+  }
+}
+
+/** Why an unfunded campaign can be closed, and what to do instead. `held` from the budget up may be a fund whose reply was lost. */
+function unfundedText(held: string, budget: string, canFund: boolean): string {
+  const close = "close it: the dispute resolver then returns the money to your wallet, less the escrow's 0.3% fee";
+  const holds = `This escrow holds ${formatUsdc(held)}`;
+  if (!canFund) return `${holds} although the campaign was never funded. To get the money back, ${close}.`;
+  if (coversBudget(held, budget)) {
+    return `${holds} and no fund of this campaign is recorded. If you sent it from here, press Fund budget first: that records it and nothing more leaves your wallet. If you give the campaign up, ${close}.`;
+  }
+  return `${holds} although the campaign was never funded. If you fund it, that money comes back with the remainder. If you give the campaign up, ${close}.`;
 }
 
 interface Cap {
@@ -301,13 +407,17 @@ function capsOf(details: Record<string, unknown> | undefined): Cap[] {
   });
 }
 
+const LIMIT_STEP = { deploy: { done: "deployed", button: "Deploy" }, fund: { done: "funded", button: "Fund budget" } };
+type LimitStep = keyof typeof LIMIT_STEP;
+
 /**
- * A draft that does not fit under the funder's limits, as checklist items:
+ * A campaign that does not fit under the funder's limits, as checklist items:
  * one per limit it breaks, said in plain words from the refusal's figures,
  * each with a meter that runs past the cap. The service's exact refusal stays
  * one click away, folded. Amounts go to the meter as decimal strings.
  */
-function limitItems(message: string, caps: Cap[], budget: string): LimitItem[] {
+function limitItems(message: string, caps: Cap[], budget: string, step: LimitStep): LimitItem[] {
+  const { done, button } = LIMIT_STEP[step];
   const parts = message.split("; ");
   const said = (prefix: string) => parts.find((p) => p.startsWith(prefix)) ?? (parts.length === 1 ? message : null);
   const exact = (part: string | null) =>
@@ -319,7 +429,7 @@ function limitItems(message: string, caps: Cap[], budget: string): LimitItem[] {
             ▾
           </span>
         </summary>
-        <p className="mt-1 font-mono text-[11.5px] leading-relaxed [overflow-wrap:anywhere]">{`This campaign can't be deployed while a limit is reached: ${part}.`}</p>
+        <p className="mt-1 font-mono text-[11.5px] leading-relaxed [overflow-wrap:anywhere]">{`This campaign can't be ${done} while a limit is reached: ${part}.`}</p>
       </details>
     ) : null;
   const items = caps.map((k): LimitItem =>
@@ -329,7 +439,7 @@ function limitItems(message: string, caps: Cap[], budget: string): LimitItem[] {
           title: Number(k.used) > Number(k.limit) ? `Open campaigns: ${k.used} in use, over the cap of ${k.limit}` : `Open campaigns: ${k.used} of ${k.limit} in use`,
           body: (
             <div className="space-y-3">
-              <p className="text-white/75">{campaignsCapText(Number(k.used), Number(k.limit))}</p>
+              <p className="text-white/75">{campaignsCapText(Number(k.used), Number(k.limit), button)}</p>
               <div>
                 <LimitMeter label="Open campaigns" value={`${k.used} of ${k.limit} in use, plus this one`} used={Number(k.used)} max={Number(k.limit)} adding={1} over />
               </div>
@@ -342,7 +452,7 @@ function limitItems(message: string, caps: Cap[], budget: string): LimitItem[] {
           title: `Open budget: no room for ${formatUsdc(budget)}`,
           body: (
             <div className="space-y-3">
-              <p className="text-white/75">{budgetCapText(k.used, k.limit, budget)}</p>
+              <p className="text-white/75">{budgetCapText(k.used, k.limit, budget, button)}</p>
               <div>
                 <LimitMeter
                   label="Open budget"
@@ -367,7 +477,7 @@ function limitItems(message: string, caps: Cap[], budget: string): LimitItem[] {
           title: "A funder limit is reached",
           body: (
             <div className="space-y-3">
-              <p className="text-white/75">This wallet is at one of its funder limits, so this campaign can&apos;t be deployed yet. Closing campaigns frees room; Deploy stays off until this one fits.</p>
+              <p className="text-white/75">This wallet is at one of its funder limits, so this campaign can&apos;t be {done} yet. Closing campaigns frees room; {button} stays off until this one fits.</p>
               {exact(message)}
             </div>
           ),
@@ -376,24 +486,24 @@ function limitItems(message: string, caps: Cap[], budget: string): LimitItem[] {
 }
 
 /**
- * The open-campaign cap in words: deploying needs used + 1 within the limit,
+ * The open-campaign cap in words: this one needs used + 1 within the limit,
  * so used + 1 - limit campaigns must close first (services/campaign.ts).
  */
-function campaignsCapText(used: number, limit: number): string {
+function campaignsCapText(used: number, limit: number, button: string): string {
   const toClose = Math.max(1, used + 1 - limit);
   const now =
     used > limit
       ? `This wallet runs ${used} open campaigns, more than the ${limit} it may have at once.`
       : `This wallet already runs ${used} of the ${limit} open campaigns it may have at once, so this one would be one too many.`;
-  return `${now} ${toClose === 1 ? "Close one campaign" : `Close ${toClose} campaigns`} first; Deploy stays off until this one fits.`;
+  return `${now} ${toClose === 1 ? "Close one campaign first, or abandon one that was" : `Close ${toClose} campaigns first, or abandon those that were`} never funded; ${button} stays off until this one fits.`;
 }
 
 /**
- * The open-budget cap in words: deploying needs used + budget within the
+ * The open-budget cap in words: this one needs used + budget within the
  * limit, so campaigns holding at least used + budget - limit must close first
  * (services/campaign.ts). A budget over the whole limit never fits.
  */
-function budgetCapText(used: string, limit: string, budget: string): string {
+function budgetCapText(used: string, limit: string, budget: string, button: string): string {
   const u = toStroops(used);
   const l = toStroops(limit);
   const b = toStroops(budget);
@@ -404,7 +514,7 @@ function budgetCapText(used: string, limit: string, budget: string): string {
     u > l
       ? `Open campaigns already hold ${formatUsdc(used)}, over this wallet's ${formatUsdc(limit)} open budget.`
       : `Open campaigns already hold ${formatUsdc(used)} of this wallet's ${formatUsdc(limit)} open budget, which leaves ${formatUsdc(fromStroops(l - u))}: not enough for this campaign's ${formatUsdc(budget)}.`;
-  return `${now} Close campaigns holding at least ${formatUsdc(fromStroops(u + b - l))} first; Deploy stays off until this one fits.`;
+  return `${now} Close campaigns with a budget of at least ${formatUsdc(fromStroops(u + b - l))} first, or abandon those that were never funded; ${button} stays off until this one fits.`;
 }
 
 /** A page section. `headingId` lets a control elsewhere on the page scroll to the heading and focus it. */
@@ -441,13 +551,17 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
  * what has been paid, over the escrow drawn as one slot per reward. Figures
  * come from the recorded payouts; the live chain balance sits under them.
  */
-function MoneyHero({ campaign: c, counts, meter, toPay, children }: { campaign: Campaign; counts: SubmissionCounts; meter: ReturnType<typeof slotParts>; toPay: number; children: ReactNode }) {
+function MoneyHero({ campaign: c, counts, meter, toPay, now, children }: { campaign: Campaign; counts: SubmissionCounts; meter: ReturnType<typeof slotParts>; toPay: number; now: Date; children: ReactNode }) {
   const funded = c.fundedAt !== null;
-  const hero = figure(funded ? (c.closedAt ? counts.paidAmount : leftOf(c.budget, counts.paidAmount)) : c.budget);
+  const hero = figure(funded ? (c.closedAt ? counts.paidAmount : leftOver(c, counts)) : c.budget);
   const small = "block font-display leading-[0.82]";
   const reward = c.prizes ? prizeSum(c.prizes) : c.rewardAmount;
+  // Nothing can be paid after the close, so a closed campaign shows how many it paid instead.
+  const side = c.closedAt
+    ? { label: "Posts paid", n: counts.paid, note: `of ${plural(counts.total, "submission", "submissions")}` }
+    : { label: "Ready to pay", n: toPay, note: `${toPay - counts.awaitingSignature} to approve · ${counts.awaitingSignature} to release` };
   return (
-    <section aria-label="Money" className="rounded-[30px] border border-white/[0.07] bg-[#0d0d0d] p-5 md:p-8">
+    <section aria-label="Budget" className="rounded-[30px] border border-white/[0.07] bg-[#0d0d0d] p-5 md:p-8">
       <div className="flex flex-wrap items-end gap-x-16 gap-y-8">
         <div className="min-w-0">
           <Label>{funded ? (c.closedAt ? "Paid out" : "Left of budget") : "Budget"}</Label>
@@ -456,18 +570,18 @@ function MoneyHero({ campaign: c, counts, meter, toPay, children }: { campaign: 
               <CountUp value={hero} />
             </span>
             <span className="mt-2 block text-[13px] text-white/60">
-              {funded ? (c.closedAt ? "USDC released to contributors" : `USDC of ${figure(c.budget)} not yet paid out`) : "USDC, not in escrow yet"}
+              {funded ? (c.closedAt ? "USDC released to contributors" : `USDC of ${figure(c.budget)} still in escrow`) : `USDC, ${budgetLine(c, counts, now)}`}
             </span>
           </p>
         </div>
         <div className="grid grid-cols-2 gap-x-10 gap-y-6 sm:gap-x-14">
           <div className="min-w-0">
-            <Label>Ready to pay</Label>
+            <Label>{side.label}</Label>
             <p className="mt-3">
-              <span className={cx(small, figureSize(String(toPay)), toPay > 0 ? "text-text" : "text-white/60")} style={{ fontVariationSettings: figureAxes(String(toPay), 64, 900) }}>
-                <CountUp value={String(toPay)} />
+              <span className={cx(small, figureSize(String(side.n)), side.n > 0 ? "text-text" : "text-white/60")} style={{ fontVariationSettings: figureAxes(String(side.n), 64, 900) }}>
+                <CountUp value={String(side.n)} />
               </span>
-              <span className="mt-2 block text-[13px] text-white/60">{`${counts.readyToPay} to approve · ${counts.awaitingSignature} to release`}</span>
+              <span className="mt-2 block text-[13px] text-white/60">{side.note}</span>
             </p>
           </div>
           <div className="min-w-0">
@@ -498,7 +612,9 @@ function MoneyHero({ campaign: c, counts, meter, toPay, children }: { campaign: 
             <SlotLegend parts={meter.parts} />
           ) : (
             <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-white/55">
-              {c.prizes ? `${meter.total} ${meter.total === 1 ? "prize" : "prizes"}, given after the deadline` : `${meter.total} rewards once the budget is in escrow`}
+              {c.prizes
+                ? `${plural(meter.total, "prize", "prizes")}${tooLateToFund(c, counts, now) ? "" : ", given after the deadline"}`
+                : `${plural(meter.total, "reward", "rewards")}${tooLateToFund(c, counts, now) ? "" : " once the budget is in escrow"}`}
             </p>
           )}
           {children}
@@ -521,7 +637,6 @@ function NextStepStrip({
   campaign: c,
   step,
   viewer,
-  reviewer,
   payLock,
   escrowFixes,
   noRoom,
@@ -529,7 +644,6 @@ function NextStepStrip({
   campaign: Campaign;
   step: NextStep;
   viewer: string;
-  reviewer: boolean;
   payLock: PayLock | null;
   /** Deploy or fund only: how many checklist items stand in the way, and whether the button below is off. */
   escrowFixes: { count: number; blocked: boolean } | null;
@@ -592,7 +706,7 @@ function NextStepStrip({
                 : ""}
           </p>
           {control ? <div className="mt-5">{control}</div> : null}
-          {sealed && payLock.sealedHref ? (
+          {(sealed || step.kind === "review") && payLock?.sealedHref ? (
             <Link href={payLock.sealedHref} className={cx(quietLink, "mt-5")}>
               Open sealed reviews →
             </Link>
@@ -608,70 +722,11 @@ function NextStepStrip({
           </div>
         ) : null}
       </div>
-      {step.kind === "review" && reviewer ? (
-        <Link href="/review" className={cx(quietLink, "mt-5")}>
-          Open the review queue →
-        </Link>
-      ) : null}
       {step.kind === "remainder" && c.disputeResolverPubkey === viewer ? (
         <Link href="/admin" className={cx(quietLink, "mt-5")}>
           Return the remainder from Admin →
         </Link>
       ) : null}
     </section>
-  );
-}
-
-/** Closed and settled campaigns, in the yellow of money that moved: what went in, what was paid and what came back, each with its transaction. */
-function MoneyStory({ campaign: c, ops, rows, paidAmount }: { campaign: Campaign; ops: readonly EscrowOp[]; rows: BoardRow[]; paidAmount: string }) {
-  const fundTx = confirmedTx(ops, "fund");
-  const releases = rows.filter((r): r is BoardRow & { releaseTxHash: string } => r.releaseTxHash !== null);
-  return (
-    <section aria-label="Money" data-surface="yellow" className="rounded-[30px] bg-accent p-6 text-accent-ink md:p-9">
-      <Label className="text-black/60">Money</Label>
-      <p className="mt-2 font-display text-[clamp(2.6rem,6vw,4.75rem)] leading-[0.86]" style={{ fontVariationSettings: ax(110, 900) }}>
-        {c.remainderTxHash ? "Settled." : "Closed."}
-      </p>
-      <dl className="mt-8 border-t-2 border-black">
-        <MoneyRow label="Funded" amount={formatUsdc(c.budget)}>
-          {fundTx ? <TxLink hash={fundTx} /> : <span className="text-black/65">No fund tx recorded</span>}
-        </MoneyRow>
-        <MoneyRow label="Paid" amount={`${formatUsdc(paidAmount)} in ${releases.length} ${releases.length === 1 ? "payout" : "payouts"}`}>
-          {releases.length === 0 ? <span className="text-black/65">None</span> : releases.map((r) => <TxLink key={r.submissionId} hash={r.releaseTxHash} />)}
-        </MoneyRow>
-        <MoneyRow label="Returned" amount={c.remainderTxHash ? "Remainder to the funder" : "Awaiting the resolver"}>
-          {c.remainderTxHash ? (
-            <TxLink hash={c.remainderTxHash} />
-          ) : (
-            <span data-surface="dark" className="rounded-full bg-black/90 [&>span]:border-0 [&>span]:bg-transparent [&>span]:text-white">
-              <HashChip value={c.disputeResolverPubkey} head={4} tail={4} href={publicEnv.explorerAccountUrl(c.disputeResolverPubkey)} />
-            </span>
-          )}
-        </MoneyRow>
-      </dl>
-    </section>
-  );
-}
-
-/** A transaction on yellow: a black chip, as in the public payouts list. Marked as a dark surface, so its focus ring is yellow against the black chip (globals.css). */
-function TxLink({ hash }: { hash: string }) {
-  return (
-    <span data-surface="dark" className="inline-flex rounded-full bg-[#000] [&>span]:border-0 [&>span]:bg-transparent [&>span]:text-white [&>span:hover]:text-accent">
-      <HashChip value={hash} href={publicEnv.explorerTxUrl(hash)} />
-    </span>
-  );
-}
-
-function MoneyRow({ label, amount, children }: { label: string; amount: string; children: ReactNode }) {
-  return (
-    <div className="grid grid-cols-[minmax(0,1fr)] gap-3 border-b border-black/20 py-5 sm:grid-cols-[140px_minmax(0,1fr)]">
-      <dt className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-black/60 sm:pt-2">{label}</dt>
-      <dd className="min-w-0 space-y-3">
-        <p className="font-display text-[clamp(1.6rem,3vw,2.25rem)] leading-none" style={{ fontVariationSettings: ax(80, 850) }}>
-          {amount}
-        </p>
-        <div className="flex flex-wrap gap-2">{children}</div>
-      </dd>
-    </div>
   );
 }

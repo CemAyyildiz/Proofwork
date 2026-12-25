@@ -1,30 +1,47 @@
 import "server-only";
 import { and, desc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { PROOFWORK_FUNDERS } from "@/config/network";
+import { publicEnv } from "@/config/public-env";
 import { db, type Db } from "@/db/client";
-import { accounts, campaigns, decisions, escrowOps, funderRequests, payouts, submissions, xAccounts } from "@/db/schema";
+import { accounts, campaigns, decisions, escrowOps, funderRequests, payouts, profiles, submissions, xAccounts } from "@/db/schema";
+import { leftOver, NO_SUBMISSIONS } from "@/domain/campaign-status";
+import { goLiveRefusal } from "@/domain/go-live";
 import { idempotencyKey } from "@/lib/ids";
+import { closeInFlight } from "./escrow-ops";
 import { approveKeyParts, deliverKeyParts } from "./op-keys";
-import { listPublicCampaigns, type PublicCampaign } from "./submission";
+import { listPublicCampaigns, type ListedCampaign } from "./submission";
 import { countSubmissionsByCampaign } from "./submission-counts";
 
 /**
  * What the public pages show about campaigns as a whole: the directory rows,
  * the latest payouts and the running totals. Everything here is already
- * public on chain or on a campaign page; no wallet or X account is returned.
+ * public on chain or on a campaign page; no contributor's wallet or X account
+ * is returned, and the one wallet that is, the funder's, is in the escrow's
+ * own roles.
  */
-export interface DirectoryRow extends PublicCampaign {
+export interface DirectoryRow extends ListedCampaign {
   /** Team name from the funder's approved access request, when there is one. */
   team: string | null;
   submissions: number;
   paid: number;
 }
 
+/**
+ * The listed campaigns, open ones first, newest first within each group. One
+ * whose funder is blocked is not open: no new prize can be given there, so
+ * nobody is sent to do its task. Nor is one whose close was sent and is not
+ * recorded yet: it takes no post.
+ */
 export async function publicDirectory(conn: Db = db, now = new Date()): Promise<DirectoryRow[]> {
   const list = await listPublicCampaigns(conn, now);
   if (list.length === 0) return [];
   const ids = list.map((c) => c.id);
   const counts = await countSubmissionsByCampaign(ids, conn);
-  const funders = await conn.select({ id: campaigns.id, funder: campaigns.funderPubkey }).from(campaigns).where(inArray(campaigns.id, ids));
+  const funders = await conn
+    .select({ id: campaigns.id, funder: campaigns.funderPubkey, blockedAt: accounts.blockedAt })
+    .from(campaigns)
+    .leftJoin(accounts, eq(accounts.pubkey, campaigns.funderPubkey))
+    .where(inArray(campaigns.id, ids));
   const teams = await conn
     .select({ pubkey: funderRequests.pubkey, team: funderRequests.team })
     .from(funderRequests)
@@ -33,11 +50,13 @@ export async function publicDirectory(conn: Db = db, now = new Date()): Promise<
   const teamOf = new Map<string, string>();
   // Newest first, so the first name seen for a wallet is its current one.
   for (const t of teams) if (!teamOf.has(t.pubkey)) teamOf.set(t.pubkey, t.team);
-  const funderOf = new Map(funders.map((f) => [f.id, f.funder]));
-  return list.map((c) => {
+  const funderOf = new Map(funders.map((f) => [f.id, f]));
+  const rows = list.map((c) => {
     const n = counts.get(c.id);
-    return { ...c, team: teamOf.get(funderOf.get(c.id) ?? "") ?? null, submissions: n?.total ?? 0, paid: n?.paid ?? 0 };
+    const f = funderOf.get(c.id);
+    return { ...c, open: c.open && !f?.blockedAt && n?.escrow.sent !== "close", team: teamOf.get(f?.funder ?? "") ?? null, submissions: n?.total ?? 0, paid: n?.paid ?? 0 };
   });
+  return [...rows.filter((c) => c.open), ...rows.filter((c) => !c.open)];
 }
 
 export interface RecentPayout {
@@ -92,6 +111,8 @@ export interface PublicTotals {
   xVerified: number;
   /** Distinct contributors with a payout released on chain from a listed campaign. */
   paidContributors: number;
+  /** Of `campaigns`, those Proofwork funded itself; null on a network where none of its wallets is listed. */
+  ownCampaigns: number | null;
 }
 
 /**
@@ -99,7 +120,7 @@ export interface PublicTotals {
  * metrics still count them. Accounts and X links are counted whole, per
  * deployment. Counts only: no wallet address leaves here.
  */
-export async function publicTotals(conn: Db = db): Promise<PublicTotals> {
+export async function publicTotals(conn: Db = db, ownFunders: readonly string[] = PROOFWORK_FUNDERS[publicEnv.network]): Promise<PublicTotals> {
   const [paid] = await conn
     .select({
       amount: sql<string>`coalesce(sum(${payouts.amount}), 0)::text`,
@@ -117,7 +138,10 @@ export async function publicTotals(conn: Db = db): Promise<PublicTotals> {
     .innerJoin(campaigns, eq(campaigns.id, submissions.campaignId))
     .where(and(isNotNull(decisions.txHash), isNull(campaigns.unlistedAt)));
   const [funded] = await conn
-    .select({ n: sql<number>`count(*)::int` })
+    .select({
+      n: sql<number>`count(*)::int`,
+      own: ownFunders.length > 0 ? sql<number>`count(*) filter (where ${inArray(campaigns.funderPubkey, [...ownFunders])})::int` : sql<null>`null`,
+    })
     .from(campaigns)
     .where(and(isNotNull(campaigns.fundedAt), isNull(campaigns.unlistedAt)));
   // A row a block created for a wallet that never signed in is not registered.
@@ -131,6 +155,7 @@ export async function publicTotals(conn: Db = db): Promise<PublicTotals> {
     registered: registered?.n ?? 0,
     xVerified: linked?.n ?? 0,
     paidContributors: paid?.contributors ?? 0,
+    ownCampaigns: funded?.own ?? null,
   };
 }
 
@@ -223,17 +248,102 @@ export async function latestDecisionEvidence(conn: Db = db): Promise<DecisionEvi
   };
 }
 
-/** Team name and submission counts of one campaign, for its public page. */
-export async function campaignFacts(campaignId: string, conn: Db = db): Promise<{ team: string | null; submissions: number; paid: number }> {
-  const counts = (await countSubmissionsByCampaign([campaignId], conn)).get(campaignId);
+export interface CampaignFacts {
+  /** Team name from the funder's approved access request, when there is one. */
+  team: string | null;
+  /** The funder's wallet, the same one the escrow names. */
+  funder: string;
+  /** `/u/<funder>` exists for everyone: the wallet saved a name and is not blocked. */
+  funderPage: boolean;
+  /** The operator blocked the funder's wallet: no post is taken and no new prize can be given while it lasts. */
+  funderBlocked: boolean;
+  /** The funder has a close on its way, or one that was sent and is not recorded yet: no post is taken meanwhile (`closeInFlight`). */
+  closing: boolean;
+  /** The campaign's team decides in a sealed review, which has no re-review. */
+  sealed: boolean;
+  submissions: number;
+  /** Still waiting for a review or a re-review. */
+  inReview: number;
+  /** Passes without a payout that can still be given one: now, or once a block of the funder's wallet ends. */
+  toPick: number;
+  /** Posts whose pass is on chain, whatever came of it. */
+  passed: number;
+  /** Payouts at any step: on a winner campaign, the prizes given. */
+  given: number;
+  paid: number;
+  /** Of `given`: prizes and rewards a settled dispute left unpaid. */
+  lost: number;
+  /** Released to contributors. This and the two below are USDC decimal strings. */
+  paidAmount: string;
+  /** Sent to somebody else when a dispute over a prize was settled. */
+  elsewhere: string;
+  /** Still in the escrow by the records, or what was in it at the close (`leftOver`). */
+  left: string;
+  /** The budget was sent to the escrow and is not recorded there: nobody has asked yet whether it arrived. */
+  fundSent: boolean;
+  /** No budget is in or on its way, and a rule for new campaigns came to refuse this one (`goLiveRefusal`): it never takes a post. */
+  barred: boolean;
+}
+
+/** What a campaign's public page says about it beside its own row: who funds it and what became of its posts. `resolver` is `pinnedDisputeResolver()`. */
+export async function campaignFacts(campaignId: string, conn: Db = db, resolver: string | null = null): Promise<CampaignFacts> {
+  const counts = (await countSubmissionsByCampaign([campaignId], conn)).get(campaignId) ?? NO_SUBMISSIONS;
+  const [c] = await conn
+    .select({
+      funder: campaigns.funderPubkey,
+      budget: campaigns.budget,
+      rewardAmount: campaigns.rewardAmount,
+      prizes: campaigns.prizes,
+      disputeResolverPubkey: campaigns.disputeResolverPubkey,
+      founderSealedReview: campaigns.founderSealedReview,
+      fundedAt: campaigns.fundedAt,
+      blockedAt: accounts.blockedAt,
+      name: profiles.displayName,
+    })
+    .from(campaigns)
+    .leftJoin(accounts, eq(accounts.pubkey, campaigns.funderPubkey))
+    .leftJoin(profiles, eq(profiles.pubkey, campaigns.funderPubkey))
+    .where(eq(campaigns.id, campaignId))
+    .limit(1);
   const [team] = await conn
     .select({ team: funderRequests.team })
     .from(funderRequests)
-    .innerJoin(campaigns, eq(campaigns.funderPubkey, funderRequests.pubkey))
-    .where(and(eq(campaigns.id, campaignId), eq(funderRequests.status, "approved")))
+    .where(and(eq(funderRequests.pubkey, c?.funder ?? ""), eq(funderRequests.status, "approved")))
     .orderBy(desc(funderRequests.decidedAt))
     .limit(1);
-  return { team: team?.team ?? null, submissions: counts?.total ?? 0, paid: counts?.paid ?? 0 };
+  // A pass is final, so a submission holds at most one.
+  const [passed] = await conn
+    .select({ n: sql<number>`count(distinct ${submissions.id})::int` })
+    .from(submissions)
+    .innerJoin(decisions, eq(decisions.submissionId, submissions.id))
+    .where(and(eq(submissions.campaignId, campaignId), eq(decisions.outcome, "PASS"), isNotNull(decisions.txHash)));
+  const [given] = await conn
+    .select({ n: sql<number>`count(*)::int` })
+    .from(payouts)
+    .innerJoin(submissions, eq(submissions.id, payouts.submissionId))
+    .where(eq(submissions.campaignId, campaignId));
+  const blocked = Boolean(c?.blockedAt);
+  const fundSent = counts.escrow.sent === "fund";
+  return {
+    team: team?.team ?? null,
+    funder: c?.funder ?? "",
+    funderPage: Boolean(c?.name) && !blocked,
+    funderBlocked: blocked,
+    closing: await closeInFlight(campaignId, conn),
+    sealed: c?.founderSealedReview ?? false,
+    submissions: counts.total,
+    inReview: counts.inReview,
+    toPick: counts.readyToPay - counts.unfinished + (blocked ? counts.blocked : 0),
+    passed: passed?.n ?? 0,
+    given: given?.n ?? 0,
+    paid: counts.paid,
+    lost: counts.lost,
+    paidAmount: counts.paidAmount,
+    elsewhere: counts.escrow.elsewhere,
+    left: c ? leftOver(c, counts) : "0",
+    fundSent,
+    barred: c !== undefined && c.fundedAt === null && !fundSent && goLiveRefusal(c, resolver) !== null,
+  };
 }
 
 export interface CampaignPayout {
@@ -242,12 +352,14 @@ export interface CampaignPayout {
   releaseTxHash: string;
   releasedAt: Date;
   decisionId: string | null;
+  /** When the paid post was found deleted on X. Null while it is there. */
+  postRemovedAt: Date | null;
 }
 
 /** Released payouts of one campaign, newest first, each with the decision that passed it. */
 export async function campaignPayouts(campaignId: string, conn: Db = db): Promise<CampaignPayout[]> {
   const rows = await conn
-    .select({ submissionId: submissions.id, shortId: submissions.shortId, amount: payouts.amount, releaseTxHash: payouts.releaseTxHash, releasedAt: payouts.releasedAt })
+    .select({ submissionId: submissions.id, shortId: submissions.shortId, amount: payouts.amount, releaseTxHash: payouts.releaseTxHash, releasedAt: payouts.releasedAt, postRemovedAt: submissions.postRemovedAt })
     .from(payouts)
     .innerJoin(submissions, eq(submissions.id, payouts.submissionId))
     .where(and(eq(submissions.campaignId, campaignId), eq(payouts.status, "released"), isNotNull(payouts.releaseTxHash), isNotNull(payouts.releasedAt)))
@@ -262,7 +374,7 @@ export async function campaignPayouts(campaignId: string, conn: Db = db): Promis
   for (const d of passed) if (!decisionOf.has(d.submissionId)) decisionOf.set(d.submissionId, d.id);
   return rows.flatMap((r) =>
     r.releaseTxHash && r.releasedAt
-      ? [{ shortId: r.shortId, amount: r.amount, releaseTxHash: r.releaseTxHash, releasedAt: r.releasedAt, decisionId: decisionOf.get(r.submissionId) ?? null }]
+      ? [{ shortId: r.shortId, amount: r.amount, releaseTxHash: r.releaseTxHash, releasedAt: r.releasedAt, decisionId: decisionOf.get(r.submissionId) ?? null, postRemovedAt: r.postRemovedAt }]
       : [],
   );
 }

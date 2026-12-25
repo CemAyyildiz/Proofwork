@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { sendJson } from "@/lib/send-json";
 import { Button } from "@/components/ui/button";
+import { useFormError } from "@/components/use-form-error";
 import { ax } from "@/components/workspace/kit";
 
 interface Candidate {
@@ -17,7 +18,7 @@ export function SealedReviewCreate({ candidates }: { candidates: Candidate[] }) 
   const router = useRouter();
   const [submissionId, setSubmissionId] = useState(candidates[0]?.submissionId ?? "");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useFormError();
 
   async function prepare() {
     setBusy(true);

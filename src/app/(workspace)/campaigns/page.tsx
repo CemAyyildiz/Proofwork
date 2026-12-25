@@ -4,30 +4,43 @@ import { AccessRequestForm } from "@/components/access-request-form";
 import { SignedOut } from "@/components/signed-out";
 import { buttonClasses } from "@/components/ui/button";
 import { HashChip } from "@/components/ui/hash-chip";
-import { CampaignList, leftOf, mostUrgent, type CampaignListItem } from "@/components/workspace/campaign-list";
+import { CampaignList, mostUrgent, type CampaignListItem } from "@/components/workspace/campaign-list";
+import { BlockedFunder } from "@/components/workspace/blocked-wallet";
 import { ax, figure, figureAxes, figureSize, isZero, Label, Panel } from "@/components/workspace/kit";
 import { CountUp } from "@/components/workspace/motion-bits";
 import { PageHeader } from "@/components/workspace/page-header";
+import { TeamStart } from "@/components/workspace/team-start";
+import { funderLimits, pinnedDisputeResolver } from "@/config/env";
 import { publicEnv } from "@/config/public-env";
 import { db } from "@/db/client";
 import type { Campaign, FunderRequest } from "@/db/schema";
-import { NO_SUBMISSIONS } from "@/domain/campaign-status";
+import { leftOver, NO_SUBMISSIONS } from "@/domain/campaign-status";
 import { addAmounts } from "@/escrow/amount";
 import { currentUser } from "@/lib/current-user";
 import { formatDateShort, shortKey } from "@/lib/format";
-import { canManageCampaign, funderAccessState, type FunderAccessState } from "@/services/access";
+import { funderAccessState, openableCampaigns, type FunderAccessState } from "@/services/access";
 import { listCampaignsForFunder, submissionCountsFor } from "@/services/campaign";
+import { blockState } from "@/services/moderation";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Campaigns" };
 
 export default async function CampaignsPage() {
   const user = await currentUser();
-  if (!user) return <SignedOut />;
+  if (!user) {
+    // A team arrives here from the home page: it reads how access works before it connects anything.
+    return (
+      <div className="space-y-8">
+        <SignedOut />
+        <TeamStart limits={funderLimits()} className="mx-auto max-w-[460px] rounded-[28px] border border-white/[0.07] bg-[#0d0d0d] p-6 md:p-8" />
+      </div>
+    );
+  }
   // An unlisted campaign (a test run) leaves this list once it is closed; while open it stays, so its work can be finished.
   const owned = (await listCampaignsForFunder(user.pubkey)).filter((c) => c.unlistedAt === null || c.closedAt === null);
   const now = new Date();
   const wallet = <WalletLine pubkey={user.pubkey} />;
+  const block = await blockState(user.pubkey, db);
 
   if (user.roles.has("funder")) {
     const items = await withCounts(owned);
@@ -39,11 +52,14 @@ export default async function CampaignsPage() {
           description={wallet}
           action={
             // The page's one yellow action is the most urgent next step; New campaign takes it only when nothing waits on you.
-            <Link href="/campaigns/new" className={buttonClasses(urgent ? "secondary" : "primary", "md")}>
-              New campaign
-            </Link>
+            block ? null : (
+              <Link href="/campaigns/new" className={buttonClasses(urgent ? "secondary" : "primary", "md")}>
+                New campaign
+              </Link>
+            )
           }
         />
+        {block ? <BlockedFunder reason={block.reason} /> : null}
         {items.length === 0 ? (
           <Panel className="px-6 py-12 text-center sm:px-10 sm:py-16">
             <p className="font-display text-[clamp(2.4rem,5vw,3.75rem)] leading-[0.9]" style={{ fontVariationSettings: ax(80, 850) }}>
@@ -56,9 +72,11 @@ export default async function CampaignsPage() {
               </span>
               . Campaigns are listed under the wallet that funded them.
             </p>
-            <Link href="/campaigns/new" className={`${buttonClasses("secondary", "md")} mt-7`}>
-              New campaign
-            </Link>
+            {block ? null : (
+              <Link href="/campaigns/new" className={`${buttonClasses("secondary", "md")} mt-7`}>
+                New campaign
+              </Link>
+            )}
           </Panel>
         ) : (
           <>
@@ -70,8 +88,8 @@ export default async function CampaignsPage() {
     );
   }
 
-  // Without the funder role a wallet still reaches the campaigns it funded, so it can pay out and close them.
-  const kept = await withCounts(owned.filter((c) => canManageCampaign(c, user)));
+  // Without the funder role a wallet still reaches its campaigns that have an escrow, so it can pay out, close and abandon them.
+  const kept = (await withCounts(await openableCampaigns(owned, user, db))).map((item) => ({ ...item, counts: { ...item.counts, revoked: true as const } }));
   const access = await funderAccessState(user.pubkey, db);
 
   return (
@@ -85,14 +103,15 @@ export default async function CampaignsPage() {
           </Link>
         </p>
       ) : null}
-      <FunderAccess state={access.state} request={access.request} />
+      {block ? <BlockedFunder reason={block.reason} /> : <FunderAccess state={access.state} request={access.request} />}
       {kept.length > 0 ? (
         <section className="space-y-5">
           <h2 className="font-display text-[clamp(1.8rem,3vw,2.4rem)] leading-none" style={{ fontVariationSettings: ax(85, 820) }}>
-            Campaigns you funded
+            {kept.every(({ campaign: c }) => c.fundedAt !== null) ? "Campaigns you funded" : "Your campaigns"}
           </h2>
           <p className="max-w-[640px] text-sm text-white/60">
-            This wallet no longer has funder access. You can still approve payouts, release them and close these campaigns.
+            This wallet no longer has funder access. You can still {block ? "release approved payouts" : "approve payouts, release them"} and close these campaigns.
+            {kept.some(({ campaign: c }) => c.escrowContractId !== null && c.fundedAt === null && c.closedAt === null) ? " One that was never funded can be abandoned on its page." : ""}
           </p>
           <CampaignList items={kept} now={now} urgent={mostUrgent(kept, now)} viewer={user.pubkey} />
         </section>
@@ -113,7 +132,7 @@ function WalletLine({ pubkey }: { pubkey: string }) {
 
 async function withCounts(list: Campaign[]): Promise<CampaignListItem[]> {
   const counts = await submissionCountsFor(list.map((c) => c.id));
-  return list.map((campaign) => ({ campaign, counts: counts.get(campaign.id) ?? NO_SUBMISSIONS }));
+  return list.map((campaign) => ({ campaign, counts: { ...(counts.get(campaign.id) ?? NO_SUBMISSIONS), resolver: pinnedDisputeResolver() } }));
 }
 
 /**
@@ -123,9 +142,9 @@ async function withCounts(list: Campaign[]): Promise<CampaignListItem[]> {
  */
 function Totals({ items }: { items: readonly CampaignListItem[] }) {
   const live = items.filter((i) => i.campaign.fundedAt !== null && i.campaign.closedAt === null);
-  const left = live.reduce((s, i) => addAmounts(s, leftOf(i.campaign.budget, i.counts.paidAmount)), "0");
+  const left = live.reduce((s, i) => addAmounts(s, leftOver(i.campaign, i.counts)), "0");
   const paid = items.reduce((s, i) => addAmounts(s, i.counts.paidAmount), "0");
-  const toPay = items.reduce((s, i) => s + i.counts.readyToPay + i.counts.awaitingSignature, 0);
+  const toPay = items.reduce((s, i) => s + i.counts.payable, 0);
   const review = items.reduce((s, i) => s + i.counts.inReview, 0);
   const side: Array<{ value: string; label: string }> = [
     { value: String(toPay), label: toPay === 1 ? "post ready to pay" : "posts ready to pay" },
@@ -210,11 +229,12 @@ function FunderAccess({ state, request }: { state: FunderAccessState; request: F
           <>
             <Heading>Request funder access</Heading>
             <p className="mt-4 text-[15px] leading-relaxed text-white/60">
-              Creating and funding a campaign needs funder access for this wallet. Tell the operator who you are and what you
-              plan to run. The answer shows on this page.
+              Creating and funding a campaign needs funder access for this wallet. Say who you are, what you plan to run and
+              with what budget.
             </p>
           </>
         )}
+        <TeamStart limits={funderLimits()} className="mt-8 border-t border-white/[0.07] pt-6" />
       </div>
       <Panel tone="paper" className="p-6 md:p-8">
         <AccessRequestForm />

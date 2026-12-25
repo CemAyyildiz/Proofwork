@@ -23,7 +23,7 @@ beforeAll(() => {
   vi.stubEnv("SESSION_SECRET", SESSION_KEY);
 });
 
-const { bindXAccount, createFlow, finishConnect, flowSlug, startConnect, verifyFlow, xAccountFor, FLOW_TTL_SECONDS } = await import(
+const { bindXAccount, callbackQuerySchema, createFlow, finishConnect, flowTarget, startConnect, stateTarget, verifyFlow, xAccountFor, FLOW_TTL_SECONDS } = await import(
   "@/services/x-account"
 );
 const { decodeSession, encodeSession } = await import("@/lib/session");
@@ -154,7 +154,8 @@ describe("flow state", () => {
     const flow = createFlow(WALLET_A, SLUG, NOW);
     const held = peek(flow.token);
     expect(verifyFlow(flow.token, { pubkey: WALLET_A, state: flow.state }, NOW + 1_000)).toEqual({ codeVerifier: held.cv });
-    expect(flowSlug(flow.token)).toBe(SLUG);
+    expect(flowTarget(flow.token)).toEqual({ slug: SLUG });
+    expect(stateTarget(flow.state)).toEqual({ slug: SLUG });
   });
 
   it("derives the challenge from the verifier with S256 and never repeats a state or verifier", () => {
@@ -191,19 +192,30 @@ describe("flow state", () => {
       expect(verifyFlow(token, { pubkey: WALLET_A, state: flow.state }, NOW)).toBeNull();
       expect(verifyFlow(token, { pubkey: WALLET_B, state: flow.state }, NOW)).toBeNull();
     }
-    expect(flowSlug(`${forged}.${sig}`)).toBeNull();
+    expect(flowTarget(`${forged}.${sig}`)).toBeNull();
   });
 
   it("is signed apart from the session cookie: neither verifies as the other", () => {
     const flow = createFlow(WALLET_A, SLUG, NOW);
     expect(decodeSession(flow.token, NOW)).toBeNull();
     const session = encodeSession(WALLET_A, NOW);
-    expect(flowSlug(session)).toBeNull();
+    expect(flowTarget(session)).toBeNull();
     // A flow body signed the way the session cookie is signed: the shape is right, the key is not.
     const [body = ""] = flow.token.split(".");
     const underSessionKey = createHmac("sha256", SESSION_KEY).update(body).digest("base64url");
-    expect(flowSlug(`${body}.${underSessionKey}`)).toBeNull();
+    expect(flowTarget(`${body}.${underSessionKey}`)).toBeNull();
     expect(verifyFlow(`${body}.${underSessionKey}`, { pubkey: WALLET_A, state: flow.state }, NOW)).toBeNull();
+  });
+
+  it("fits the longest target into a state X carries whole and the callback accepts", () => {
+    const longest = "a".repeat(80);
+    const { state } = createFlow(WALLET_A, "welcome", NOW, `/c/${longest}?ref=x`);
+    expect(state.length).toBeLessThanOrEqual(200);
+    expect(callbackQuerySchema.safeParse({ state }).success).toBe(true);
+    expect(stateTarget(state)).toEqual({ slug: "welcome", next: `/c/${longest}#submit` });
+    // Only a flow the welcome started carries a next, and one that is no campaign page stays out of the state.
+    expect(stateTarget(createFlow(WALLET_A, SLUG, NOW, "/c/other").state)).toEqual({ slug: SLUG });
+    expect(stateTarget(createFlow(WALLET_A, "welcome", NOW, "/explore").state)).toEqual({ slug: "welcome" });
   });
 
   it("only returns to a campaign slug, never a URL or a path", () => {
@@ -382,12 +394,14 @@ describe("finishConnect", () => {
     it.each([
       ["no flow cookie", undefined],
       ["a flow cookie this server did not sign", "e30.bm90LWEtc2lnbmF0dXJl"],
-    ])("has no campaign to return to with %s", async (_label, flowToken) => {
+    ])("binds nothing with %s, and the signed state only says where to return", async (_label, flowToken) => {
       const x = new FakeX();
       x.approveAs("111");
       const { state } = approved(WALLET_A, x);
       const out = await finishConnect({ pubkey: WALLET_A, flowToken, query: { state, code: CODE }, x, conn, now: NOW });
-      expect(out).toEqual({ slug: null, outcome: "retry" });
+      expect(out).toEqual({ slug: SLUG, outcome: "elsewhere" });
+      const forged = await finishConnect({ pubkey: WALLET_A, flowToken, query: { state: `${state}x`, code: CODE }, x, conn, now: NOW });
+      expect(forged).toEqual({ slug: null, outcome: "retry" });
       expect(x.identified).toEqual([]);
       expect(await conn.select().from(xAccounts)).toHaveLength(0);
     });

@@ -146,14 +146,16 @@ export async function loadCampaignEvidence(conn: Db, slug: string): Promise<Camp
       case "approve":
         detail = byKey.get(op.idempotencyKey) ?? "";
         break;
-      case "release": {
+      case "release":
+      case "resolve": {
         const idx = milestoneOf(op);
         const pay = idx === null ? undefined : payByMilestone.get(idx);
-        detail = pay
-          ? `${contributor(pay.s.shortId, pay.s.contributorPubkey)} · ${pay.p.place === null ? "" : `${ordinal(pay.p.place)} place · `}${formatUsdc(pay.p.amount)} · milestone ${idx}`
-          : idx === null
-            ? ""
-            : `milestone ${idx}`;
+        const parts = idx === null ? [] : [`milestone ${idx}`];
+        if (pay) {
+          const got = op.kind === "release" ? formatUsdc(pay.p.amount) : `${pay.p.status === "failed" ? "nothing" : formatUsdc(pay.p.amount)} to the contributor`;
+          parts.unshift(contributor(pay.s.shortId, pay.s.contributorPubkey), ...(pay.p.place === null ? [] : [`${ordinal(pay.p.place)} place`]), got);
+        }
+        detail = parts.join(" · ");
         break;
       }
       case "dispute":
@@ -220,7 +222,7 @@ export function cell(s: string): string {
     .replace(/[\\`*_[\]|<>]/g, (ch) => `\\${ch}`);
 }
 
-export function renderCampaignEvidence(e: CampaignEvidence, opts: { siteUrl: string; generatedAt: Date; fileName?: string }): string {
+export function renderCampaignEvidence(e: CampaignEvidence, opts: { generatedAt: Date; fileName?: string }): string {
   const c = e.campaign;
   const out: string[] = [];
   // The command as it was run, so running it again writes this same file.
@@ -243,7 +245,7 @@ export function renderCampaignEvidence(e: CampaignEvidence, opts: { siteUrl: str
   out.push(`| Closed | ${c.closedAt ? iso(c.closedAt) : "no"} |`);
   out.push("");
   out.push(
-    `Contributors appear as submission short ID and truncated wallet. "${NO_HASH}" marks an op whose effect was confirmed by reading the escrow after a submit error, so its hash was never returned to the app; the escrow state itself is the proof.`,
+    `Contributors appear as submission short ID and truncated wallet. "${NO_HASH}" marks a step the app confirmed by reading the escrow, after a submit error or because it was done outside the app, so it does not know the hash; the escrow state itself is the proof.`,
     "",
   );
 
@@ -280,7 +282,7 @@ export function renderCampaignEvidence(e: CampaignEvidence, opts: { siteUrl: str
     out.push("| Submission | Ledger key | Round | Outcome | Reason code | Record hash | Tx | Verify |", "|---|---|---|---|---|---|---|---|");
     for (const d of e.decisions) {
       const tx = d.txHash ? txCell(d.txHash) : "not committed";
-      const verify = `[verify](${opts.siteUrl.replace(/\/+$/, "")}/verify/${d.decisionId})`;
+      const verify = `[verify](${publicEnv.siteOrigin}/verify/${d.decisionId})`;
       out.push(
         `| ${cell(d.shortId)} | ${cell(d.ledgerKey)} | ${d.round} | ${d.outcome} | ${d.reasonCode} | \`${truncateMiddle(d.decisionHash, 16, 0)}\` | ${tx} | ${verify} |`,
       );

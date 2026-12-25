@@ -2,14 +2,16 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { BriefNotes } from "@/components/brief-notes";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
+import { useFormError } from "@/components/use-form-error";
 import { ax, figure, figureAxes, stroopsOf } from "@/components/workspace/kit";
 import { LimitMeter } from "@/components/workspace/limit-meter";
-import { describePrizes, equalSplit, MAX_PRIZES, ordinal } from "@/domain/prizes";
-import { fromStroops, toStroops } from "@/escrow/amount";
+import { describePrizes, equalSplit, MAX_PRIZES, ordinal, shortfall } from "@/domain/prizes";
+import { ESCROW_DUST_STROOPS, fromStroops, toStroops } from "@/escrow/amount";
 import { sendJson } from "@/lib/send-json";
-import { formatDateShort, formatUsdc } from "@/lib/format";
+import { capital, formatDateShort, formatUsdc } from "@/lib/format";
 
 const field =
   "mt-2 w-full rounded-[18px] border border-white/10 bg-white/[0.03] px-4 py-3.5 text-[15px] text-text outline-none transition-colors duration-200 placeholder:text-white/25 hover:border-white/20 focus-visible:border-accent focus-visible:outline-none";
@@ -24,9 +26,10 @@ export interface FunderLimitsView {
   openBudget: string;
 }
 
-/** What the preview card shows while the form is filled in. Read from the inputs; the form still submits its own fields. */
+/** What the preview card and the hints under the brief show while the form is filled in. Read from the inputs; the form still submits its own fields. */
 interface Draft {
   title: string;
+  brief: string;
   budget: string;
 }
 
@@ -60,7 +63,7 @@ function clampWinners(text: string, fallback: number): number {
  * Why the prizes as set cannot be saved, or null. Mirrors the server's rules
  * (domain/prizes.ts, createCampaignSchema), which stay the judge.
  */
-function prizeProblem(mode: PrizeMode, budget: string, count: number, prizes: readonly string[]): string | null {
+export function prizeProblem(mode: PrizeMode, budget: string, count: number, prizes: readonly string[]): string | null {
   const budgetStroops = stroopsOf(budget);
   if (budgetStroops === null) {
     if (budget === "") return "Set a budget.";
@@ -69,8 +72,15 @@ function prizeProblem(mode: PrizeMode, budget: string, count: number, prizes: re
   if (mode === "equal" && prizes.length === 0) return `The budget is too small to split between ${count} winners.`;
   if (prizes.some((p) => p.includes(","))) return USE_A_DOT;
   if (prizes.length < count || prizes.some((p) => stroopsOf(p) === null)) return "Give every place a positive USDC amount, at most 7 decimals.";
-  const sum = prizes.reduce((t, p) => t + (stroopsOf(p) ?? 0n), 0n);
-  return sum > budgetStroops ? "The prizes add up to more than the budget." : null;
+  const why = shortfall(budget, prizes);
+  return why && `${capital(why)}.`;
+}
+
+/** What happens to the part of the budget no prize uses. Less than a cent is never returned (`nothingLeft`). */
+export function spareLine(spare: bigint): string {
+  if (spare <= 0n) return "";
+  if (spare < ESCROW_DUST_STROOPS) return " Less than one cent is left over; it stays in the escrow.";
+  return ` The other ${formatUsdc(fromStroops(spare))} of the budget goes back to you with the remainder after you close.`;
 }
 
 /** The server names a refused field by its key; the form shows it under these labels. */
@@ -82,27 +92,25 @@ export function CampaignForm({
   pinnedDisputeResolver,
   now,
   limits,
-  sealedReviewAvailable = false,
 }: {
   /** The deployment's resolver key; when set the funder cannot choose another one. */
   pinnedDisputeResolver: string | null;
   now: number;
   limits: FunderLimitsView;
-  sealedReviewAvailable?: boolean;
 }) {
   const router = useRouter();
   const budgetLeft = toStroops(limits.maxOpenBudget) - toStroops(limits.openBudget);
   // A limit is reached: the server refuses a new campaign, so say it before the form is filled in.
   const blocked =
     limits.openCampaigns >= limits.maxOpenCampaigns
-      ? "You have reached the open-campaign limit, so a new campaign can't be created. Close a campaign first."
+      ? "You have reached the open-campaign limit, so a new campaign can't be created. Close a campaign first, or abandon one that was never funded."
       : budgetLeft <= 0n
-        ? "You have reached the open-budget limit, so a new campaign can't be created. Close a campaign first."
+        ? "You have reached the open-budget limit, so a new campaign can't be created. Close a campaign first, or abandon one that was never funded."
         : null;
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useFormError();
   const [days, setDays] = useState(7);
-  const [draft, setDraft] = useState<Draft>({ title: "", budget: "" });
+  const [draft, setDraft] = useState<Draft>({ title: "", brief: "", budget: "" });
   const [winners, setWinners] = useState(3);
   // The field's raw text, so a cleared field can be typed into; it is clamped into `winners` on blur and on submit.
   const [winnersText, setWinnersText] = useState("3");
@@ -133,7 +141,6 @@ export function CampaignForm({
       budget: draft.budget,
       deadlineAt: new Date(Date.now() + days * 86_400_000).toISOString(),
       disputeResolverPubkey: f.get("disputeResolverPubkey"),
-      founderSealedReview: f.get("founderSealedReview") === "on",
     };
     try {
       const { slug } = await sendJson<{ slug: string }>("/api/campaigns", body, { labels: FIELD_LABELS });
@@ -150,7 +157,7 @@ export function CampaignForm({
       const v = f.get(k);
       return typeof v === "string" ? v : "";
     };
-    setDraft({ title: text("title"), budget: dotDecimal(text("budget")) });
+    setDraft({ title: text("title"), brief: text("brief"), budget: dotDecimal(text("budget")) });
   }
 
   return (
@@ -170,18 +177,21 @@ export function CampaignForm({
             style={{ fontVariationSettings: ax(88, 780) }}
           />
         </label>
-        <label className="block">
-          <span className={labelText}>Brief</span>
-          <textarea
-            name="brief"
-            required
-            minLength={20}
-            maxLength={4000}
-            rows={6}
-            className={cx(field, "leading-relaxed")}
-            placeholder="What should contributors do? What must the post include? Be specific: the rubric's 'follows the brief' signal is scored against this text."
-          />
-        </label>
+        <div>
+          <label className="block">
+            <span className={labelText}>Brief</span>
+            <textarea
+              name="brief"
+              required
+              minLength={20}
+              maxLength={4000}
+              rows={6}
+              className={cx(field, "leading-relaxed")}
+              placeholder="What should contributors do? What must the post include? Be specific: the rubric's 'follows the brief' signal is scored against this text."
+            />
+          </label>
+          <BriefNotes brief={draft.brief} />
+        </div>
         <AmountField name="budget" label="Total budget (USDC)" placeholder="100" />
         <PrizeEditor
           budget={draft.budget}
@@ -227,17 +237,6 @@ export function CampaignForm({
             the 0.3% protocol fee.
           </p>
         </fieldset>
-        {sealedReviewAvailable ? (
-          <label className="flex cursor-pointer gap-3.5 rounded-[20px] border border-white/10 bg-white/[0.02] p-4 text-sm transition-colors has-[:checked]:border-accent/50">
-            <input name="founderSealedReview" type="checkbox" className="mt-0.5 size-4 accent-[var(--color-accent)]" />
-            <span>
-              <span className="block font-semibold">Founder-sealed review</span>
-              <span className="mt-1 block text-[13px] leading-relaxed text-white/60">
-                Reviews are fixed to your wallet and Proofwork&apos;s configured founder wallet. Only the founder can record the final decision and sign reward release.
-              </span>
-            </span>
-          </label>
-        ) : null}
         <label className="block">
           <span className={labelText}>Dispute resolver public key</span>
           {pinnedDisputeResolver ? (
@@ -249,8 +248,11 @@ export function CampaignForm({
             <input name="disputeResolverPubkey" required pattern="G[A-Z2-7]{55}" className={cx(field, "font-mono text-[13px]")} />
           )}
           <span className="mt-2 block text-[13px] leading-relaxed text-white/60">
-            Proofwork&apos;s resolver key, kept in a wallet and never on the server. After you close the campaign, it signs the return of what is left in
-            the escrow. Proofwork builds that transaction to pay your wallet only; the escrow contract itself lets the resolver name the destination.{" "}
+            {pinnedDisputeResolver
+              ? "Proofwork's resolver key, kept in a wallet and never on the server."
+              : "This site sets no key, so enter the one of somebody you trust, not your own."}{" "}
+            After you close the campaign, it signs the return of what is left in the escrow. Proofwork builds that transaction to pay your
+            wallet only; the escrow contract itself lets the resolver name the destination.{" "}
             <a href="/custody" target="_blank" rel="noreferrer" className="text-white/75 underline decoration-white/30 underline-offset-4 hover:text-text">
               Custody and fees{"\u00a0"}↗
             </a>
@@ -261,7 +263,10 @@ export function CampaignForm({
             {error}
           </p>
         ) : null}
-        <div className="flex flex-wrap items-center gap-4 border-t border-white/[0.07] pt-6">
+        <p className="border-t border-white/[0.07] pt-6 text-[13px] text-white/75">
+          A saved campaign cannot be changed. Check the title, the brief, the prizes, the budget and the deadline first.
+        </p>
+        <div className="flex flex-wrap items-center gap-4">
           <Button type="submit" disabled={blocked !== null || problem !== null} busy={busy} busyLabel="Saving…">
             Save campaign
           </Button>
@@ -414,7 +419,9 @@ function PrizeEditor({
       {mode === "equal" ? (
         <p className="text-[13px] text-white/70">
           {prizes[0]
-            ? `Each of the ${winners} winners gets ${formatUsdc(prizes[0])}: the budget shared equally.`
+            ? winners === 1
+              ? `The one winner gets ${formatUsdc(prizes[0])}: the whole budget.`
+              : `Each of the ${winners} winners gets ${formatUsdc(prizes[0])}: the budget shared equally.`
             : budgetStroops !== null
               ? `The budget is too small to split between ${winners} winners.`
               : "Set a budget to share it between the winners."}
@@ -444,7 +451,7 @@ function PrizeEditor({
         <p className={cx("text-[13px]", over ? "font-medium text-fail" : "text-white/60")}>
           {over
             ? `The prizes add up to ${formatUsdc(fromStroops(sum))}, more than the ${formatUsdc(fromStroops(budgetStroops))} budget.`
-            : `The prizes add up to ${formatUsdc(fromStroops(sum))}.${spare > 0n ? ` The other ${formatUsdc(fromStroops(spare))} of the budget goes back to you with the remainder after you close.` : ""}`}
+            : `The prizes add up to ${formatUsdc(fromStroops(sum))}.${spareLine(spare)}`}
         </p>
       ) : null}
     </fieldset>
@@ -474,14 +481,14 @@ function Preview({ draft, prizes, winners, days, closesAt }: { draft: Draft; pri
           <span className="rounded-full bg-black px-2.5 py-1 font-mono text-[11px] text-accent">{`${days}d left`}</span>
         </div>
         <p
-          className={cx("mt-6 line-clamp-3 font-display text-[clamp(1.8rem,2.6vw,2.3rem)] leading-[0.95] [overflow-wrap:anywhere]", !draft.title && "text-black/25")}
+          className={cx("mt-6 line-clamp-3 font-display text-[clamp(1.8rem,2.6vw,2.3rem)] leading-[0.95] [overflow-wrap:anywhere]", !draft.title && "text-black/45")}
           style={{ fontVariationSettings: ax(85, 800) }}
         >
           {draft.title || "Your campaign title"}
         </p>
         <div className="mt-auto pt-8">
           <p
-            className={cx("font-display text-[clamp(5rem,9vw,7rem)] leading-[0.8] transition-colors [overflow-wrap:anywhere]", !pool && "text-black/20")}
+            className={cx("font-display text-[clamp(5rem,9vw,7rem)] leading-[0.8] transition-colors [overflow-wrap:anywhere]", !pool && "text-black/45")}
             style={{ fontVariationSettings: figureAxes(pool ? figure(pool) : "0") }}
           >
             {pool ? figure(pool) : "0"}

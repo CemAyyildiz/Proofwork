@@ -2,7 +2,7 @@ import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
 import { campaigns, decisions, escrowOps, submissions } from "@/db/schema";
-import { STALE_SUBMITTED_MS } from "@/services/escrow-ops";
+import { CLOSING, STALE_SUBMITTED_MS } from "@/services/escrow-ops";
 import { requestAppeal } from "@/services/review";
 import { makeTestDb } from "./db";
 
@@ -77,18 +77,18 @@ describe("requestAppeal", () => {
     let calls = 0;
     vi.spyOn(conn, "select").mockImplementation(((...args: Parameters<typeof conn.select>) => {
       calls += 1;
-      // The decision count is the second read; the close is queued ahead of it.
-      if (calls === 2) void conn.update(campaigns).set({ closedAt: new Date() }).where(eq(campaigns.id, CAMPAIGN)).execute();
+      // The first two reads are the block and the submission; the close lands after them.
+      if (calls === 3) void conn.update(campaigns).set({ closedAt: new Date() }).where(eq(campaigns.id, CAMPAIGN)).execute();
       return select(...args);
     }) as typeof conn.select);
-    await expect(appeal()).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(appeal()).rejects.toMatchObject({ code: "CONFLICT", message: "submission changed concurrently; retry" });
     expect(await status()).toBe("rejected");
   });
 
   it.each(["intent", "submitted"] as const)("refused while a %s close is in flight", async (opStatus) => {
     await fail(1);
     await conn.insert(escrowOps).values({ id: "op_close", campaignId: CAMPAIGN, kind: "dispute", idempotencyKey: "dispute-close:cmp_1", payload: {}, status: opStatus });
-    await expect(appeal()).rejects.toMatchObject({ code: "CONFLICT", message: "campaign is closing" });
+    await expect(appeal()).rejects.toMatchObject({ code: "CONFLICT", message: CLOSING });
     expect(await status()).toBe("rejected");
   });
 
@@ -117,6 +117,28 @@ describe("requestAppeal", () => {
     await fail(2);
     await expect(appeal()).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/already been used/) });
     expect(await status()).toBe("rejected");
+  });
+
+  it.each(["decided", "paid"] as const)("refused for a post that is %s: a PASS is final, and nothing goes back to review", async (passed) => {
+    // As the table can hold it, with one decision: the status alone has to refuse.
+    await fail(1);
+    await conn.update(submissions).set({ status: passed }).where(eq(submissions.id, SUB));
+    await expect(appeal()).rejects.toMatchObject({ code: "CONFLICT", message: "only a rejected submission can be appealed" });
+    expect(await status()).toBe(passed);
+  });
+
+  it("a PASS landing between the checks and the write stays a PASS", async () => {
+    await fail(1);
+    const select = conn.select.bind(conn);
+    let calls = 0;
+    vi.spyOn(conn, "select").mockImplementation(((...args: Parameters<typeof conn.select>) => {
+      calls += 1;
+      // The first two reads are the block and the submission; this lands after its status was read.
+      if (calls === 3) void conn.update(submissions).set({ status: "decided" }).where(eq(submissions.id, SUB)).execute();
+      return select(...args);
+    }) as typeof conn.select);
+    await expect(appeal()).rejects.toMatchObject({ code: "CONFLICT", message: "submission changed concurrently; retry" });
+    expect(await status()).toBe("decided");
   });
 
   it("refused for another contributor", async () => {

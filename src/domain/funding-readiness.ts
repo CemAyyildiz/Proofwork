@@ -10,8 +10,8 @@ import type { FunderAccount } from "@/wallet/onboarding";
 
 /**
  * Spendable XLM a wallet must hold for each escrow transaction it still has
- * to sign. Measured on testnet from the Week 1 run in
- * the Month 1 escrow cycle in README.md, read on Horizon 2026-10-13:
+ * to sign. Measured on testnet, from the Month 1 escrow cycle in README.md,
+ * read on Horizon 2026-10-13:
  *
  *   deploy 31c9dd13adcad008bd8b82f1a16c3b3265005faf5024c730f7b065e5de5dcff4
  *          fee charged 0.0380569 XLM, fee bid 0.0444693 XLM
@@ -19,7 +19,8 @@ import type { FunderAccount } from "@/wallet/onboarding";
  *          fee charged 0.0298443 XLM, fee bid 0.0698270 XLM
  *
  * The network rejects a transaction whose fee bid the account cannot cover,
- * so the bid is what counts. 0.5 XLM is about seven times the larger bid.
+ * so the bid is what counts. On mainnet the largest one so far was a deploy's,
+ * 0.3483 XLM: 0.5 XLM leaves about 1.4 times that.
  */
 export const TX_FEE_FLOOR_XLM = "0.5";
 
@@ -34,6 +35,8 @@ export type FundingStep = "deploy" | "fund";
 
 /** One thing the wallet lacks. Amounts are decimal strings. */
 export type MissingItem =
+  /** The account's own key counts for less than a transaction needs, and the app takes one signature. */
+  | { item: "signature"; weight: number; needed: number }
   | { item: "account" }
   | { item: "trustline" }
   | { item: "usdc"; have: string; need: string }
@@ -64,11 +67,20 @@ export function assessFunding(account: FunderAccount, budget: string, step: Fund
   const usdc = account.kind === "account" && account.usdc ? account.usdc.spendable : "0";
   const xlm = account.kind === "account" ? account.xlm.spendable : "0";
   const missing: MissingItem[] = [];
+  // First: until it is solved, the account can sign for nothing else on the list.
+  if (account.kind === "account" && account.signing && account.signing.weight < account.signing.needed) {
+    missing.push({ item: "signature", ...account.signing });
+  }
   if (account.kind === "no-account") missing.push({ item: "account" });
   if (noLine) missing.push({ item: "trustline" });
   if (toStroops(usdc) < toStroops(need.usdc)) missing.push({ item: "usdc", have: usdc, need: need.usdc });
   if (toStroops(xlm) < fees) missing.push({ item: "xlm", have: xlm, need: need.xlm, ...(noLine ? { forTrustline: true as const } : {}) });
   return missing.length === 0 ? { status: "ready", usdc, xlm } : { status: "not-ready", missing };
+}
+
+/** The way out leaves the weights as they must stay: every step up to the close is signed by this account. */
+function describeSignature(m: Extract<MissingItem, { item: "signature" }>): string {
+  return `This account needs more than one signature: its own key counts for ${m.weight} and an escrow transaction needs ${m.needed}. Proofwork takes one signature per transaction. Use a wallet that signs alone, or change the account's signing weights so that its own key is enough, and keep them so until the campaign is closed.`;
 }
 
 /**
@@ -78,6 +90,8 @@ export function assessFunding(account: FunderAccount, budget: string, step: Fund
 export function describeMissing(m: MissingItem, network: StellarNetwork = "testnet"): string {
   if (network === "mainnet") return describeMissingOnMainnet(m);
   switch (m.item) {
+    case "signature":
+      return describeSignature(m);
     case "account":
       return "The account does not exist on Stellar testnet yet. Activate it: Friendbot creates it with testnet XLM.";
     case "trustline":
@@ -93,6 +107,8 @@ export function describeMissing(m: MissingItem, network: StellarNetwork = "testn
 
 function describeMissingOnMainnet(m: MissingItem): string {
   switch (m.item) {
+    case "signature":
+      return describeSignature(m);
     case "account":
       return "The account does not exist on Stellar mainnet yet. Send XLM to this address from an exchange or another wallet: an account opens once it holds 1 XLM.";
     case "trustline":

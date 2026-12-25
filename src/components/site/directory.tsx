@@ -1,6 +1,6 @@
 "use client";
 
-import { useClock, useSeen } from "@/components/e/motion";
+import { useClock, useRise, useSeen } from "@/components/e/motion";
 import { cx } from "@/components/ui/cx";
 import { BountyCard, type BountyCardData } from "./bounty-card";
 import { Odometer } from "./odometer";
@@ -20,11 +20,11 @@ export function BountyGrid({ items, variant }: { items: BountyCardData[]; varian
 }
 
 function GridItem({ i, children }: { i: number; children: React.ReactNode }) {
-  const [ref, seen] = useSeen<HTMLLIElement>();
+  const [ref, waiting] = useRise<HTMLLIElement>();
   return (
     <li
       ref={ref}
-      className={cx("transition-all duration-700 ease-[cubic-bezier(0.2,0.7,0.1,1)]", seen ? "translate-y-0 opacity-100" : "translate-y-12 opacity-0")}
+      className={cx("transition-all duration-700 ease-[cubic-bezier(0.2,0.7,0.1,1)]", waiting ? "translate-y-12 opacity-0" : "translate-y-0 opacity-100")}
       style={{ transitionDelay: `${(i % 3) * 90}ms` }}
     >
       {children}

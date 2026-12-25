@@ -1,19 +1,14 @@
 import { cookies } from "next/headers";
-import { noCampaignPath, returnPath, type XOutcome } from "@/domain/x-connect";
+import { deviceOf, noCampaignPath, returnPath, startedFrom, type XOutcome, type XReturn } from "@/domain/x-connect";
 import { currentUser } from "@/lib/current-user";
 import { clientIp, redirectTo } from "@/lib/http";
 import { log } from "@/lib/logger";
 import { enforce, limiters } from "@/lib/ratelimit";
 import { readSession } from "@/lib/session";
-import { callbackQuerySchema, failedOutcome, finishConnect, FLOW_COOKIE, flowCookieOptions, flowSlug } from "@/services/x-account";
+import { callbackQuerySchema, failedOutcome, finishConnect, FLOW_COOKIE, flowCookieOptions, flowTarget, stateTarget } from "@/services/x-account";
 import { getX } from "@/x";
 
 export const runtime = "nodejs";
-
-/** Back to the campaign the flow started on, or to the campaign list when no cookie of ours names one. */
-function back(slug: string | null, outcome: XOutcome): Response {
-  return redirectTo(slug ? returnPath(slug, outcome) : noCampaignPath(outcome));
-}
 
 /**
  * X sends the contributor back here, by navigation, so every answer is a
@@ -24,6 +19,14 @@ function back(slug: string | null, outcome: XOutcome): Response {
  * where the single-use authorization code stops it.
  */
 export async function GET(req: Request): Promise<Response> {
+  /** Back to where the flow started, or to the campaign list when nothing of ours says where that was. */
+  const back = (target: XReturn | null, outcome: XOutcome): Response => {
+    log.info("x connect ended", { from: startedFrom(target), outcome, device: deviceOf(req.headers.get("user-agent")) });
+    return redirectTo(target ? returnPath(target, outcome) : noCampaignPath(outcome));
+  };
+  const parsed = callbackQuerySchema.safeParse(Object.fromEntries(new URL(req.url).searchParams));
+  // A query that fails the schema carries no usable state: the flow is refused.
+  const query = parsed.success ? parsed.data : {};
   let flowToken: string | undefined;
   try {
     const jar = await cookies();
@@ -31,27 +34,20 @@ export async function GET(req: Request): Promise<Response> {
     jar.set(FLOW_COOKIE, "", { ...flowCookieOptions(), maxAge: 0 });
 
     const session = await readSession();
-    await enforce(limiters.x, `x-callback:${clientIp(req)}:${session?.pk ?? "anon"}`);
-    const query = callbackQuerySchema.safeParse(Object.fromEntries(new URL(req.url).searchParams));
+    // With neither cookie the visit reaches neither X nor the database, so it is not counted:
+    // people behind one address, each sent back to another browser, would use up each other's tries.
+    if (flowToken !== undefined || session) await enforce(limiters.x, `x-callback:${clientIp(req)}:${session?.pk ?? "anon"}`);
     const user = await currentUser();
-    const { slug, outcome } = await finishConnect({
-      pubkey: user?.pubkey ?? null,
-      flowToken,
-      // A query that fails the schema carries no usable state: the flow is refused.
-      query: query.success ? query.data : {},
-      x: getX(),
-    });
-    // Typical cause: X sent the contributor back to another browser than the one that started.
-    if (slug === null) log.warn("x callback without a usable flow cookie", { outcome });
-    return back(slug, outcome);
+    const { slug, next, outcome } = await finishConnect({ pubkey: user?.pubkey ?? null, flowToken, query, x: getX() });
+    return back(slug === null ? null : { slug, ...(next ? { next } : {}) }, outcome);
   } catch (e) {
     const outcome = failedOutcome("callback", e);
-    let slug: string | null = null;
+    let target: XReturn | null = null;
     try {
-      slug = flowSlug(flowToken);
+      target = flowTarget(flowToken) ?? stateTarget(query.state);
     } catch {
-      // Reading the cookie needs the environment too; if that is what failed, there is no campaign to name.
+      // Checking a signature needs the environment too; if that is what failed, there is no campaign to name.
     }
-    return back(slug, outcome);
+    return back(target, outcome);
   }
 }

@@ -3,10 +3,11 @@
 import Link from "next/link";
 import { ArrowUpRight, Plus } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { axes, clamp, ease, FONT, useClock, useSeen, useTrack } from "@/components/e/motion";
+import { axes, clamp, ease, FONT, useClock, useRise, useSeen, useTrack } from "@/components/e/motion";
 import { useReducedMotion } from "@/components/use-reduced-motion";
 import { cx } from "@/components/ui/cx";
 import { SIGNALS } from "@/domain/rubric";
+import { capital } from "@/lib/format";
 
 /* The moving parts of the bounty page; the page itself stays a server component. */
 
@@ -71,7 +72,7 @@ export function SubmitBar({ label }: { label: string }) {
         hidden ? "translate-y-full" : "translate-y-0",
       )}
     >
-      <a href="#submit" className="flex h-13 items-center justify-center gap-2 rounded-full bg-accent px-5 text-center font-semibold text-black">
+      <a href="#submit" className="flex h-13 items-center justify-center gap-2 rounded-full bg-accent px-4 text-center text-[14px] font-semibold text-black sm:text-[16px]">
         {label} <span aria-hidden="true">↓</span>
       </a>
     </div>
@@ -118,14 +119,14 @@ function Signal({ i, s }: { i: number; s: (typeof SIGNALS)[number] }) {
     <li ref={ref} data-seen={seen ? "1" : "0"} className="group/sig border-b border-black/15">
       <details className="group/d">
         <summary className="flex cursor-pointer list-none items-center gap-4 py-5 sm:gap-5 [&::-webkit-details-marker]:hidden">
-          <span className={`w-9 shrink-0 text-3xl leading-none text-black/25 sm:w-10 ${FONT}`} style={{ fontVariationSettings: axes(70, 900) }}>
+          <span aria-hidden="true" className={`w-9 shrink-0 text-3xl leading-none text-black/45 sm:w-10 ${FONT}`} style={{ fontVariationSettings: axes(70, 900) }}>
             {String(i + 1).padStart(2, "0")}
           </span>
           <span className="min-w-0 flex-1">
             <span className={`block text-[clamp(1.25rem,2.2vw,1.75rem)] leading-tight ${FONT}`} style={{ fontVariationSettings: axes(95, 750) }}>
               {s.label}
             </span>
-            <span className="mt-1 block text-[15px] text-black/60">{s.question.charAt(0).toUpperCase() + s.question.slice(1)}</span>
+            <span className="mt-1 block text-[15px] text-black/60">{capital(s.question)}</span>
           </span>
           <span
             className="hidden translate-y-2 rounded-full border border-black/20 px-2.5 py-1 font-mono text-[11px] text-black/55 opacity-0 transition-all duration-500 group-data-[seen=1]/sig:translate-y-0 group-data-[seen=1]/sig:opacity-100 sm:inline"
@@ -162,10 +163,21 @@ export interface PayoutRowData {
   href: string;
   ago: string;
   verify: string | null;
+  /** The paid post was found deleted on X, and whether the payment came first. Null while it is there. */
+  removed: "after-payment" | "before-payment" | null;
 }
 
 /** Yellow: everything this bounty has paid, one row per release transaction. `fee` says what one reward arrives as. */
-export function Payouts({ payouts, fee, winners, closed }: { payouts: PayoutRowData[]; fee: { gross: string; net: string }; /** Prizes by place, not a reward per approved post. */ winners: boolean; closed: boolean }) {
+export function Payouts({
+  payouts,
+  fee,
+  none,
+}: {
+  payouts: PayoutRowData[];
+  fee: { gross: string; net: string };
+  /** What it says while there is no payout (`noPayouts`). */
+  none: { heading: string; line: string };
+}) {
   const reduced = useReducedMotion();
   const track = useRef<HTMLElement>(null);
   const big = useRef<HTMLHeadingElement>(null);
@@ -183,15 +195,11 @@ export function Payouts({ payouts, fee, winners, closed }: { payouts: PayoutRowD
     <section ref={track} data-bar-hide aria-labelledby="paid-title" className="overflow-hidden bg-accent px-5 py-24 text-black sm:px-6">
       <div className="mx-auto max-w-6xl">
         <p className="font-mono text-xs uppercase tracking-[0.2em] text-black/65">Released from this escrow</p>
-        <h2 id="paid-title" ref={big} className={`mt-2 text-[clamp(3rem,10vw,8.5rem)] leading-[0.85] sm:whitespace-nowrap ${FONT}`} style={{ fontVariationSettings: axes(60, 900) }}>
-          {payouts.length === 0 ? "Nobody yet." : `${payouts.length} ${payouts.length === 1 ? "payout" : "payouts"}.`}
+        <h2 id="paid-title" ref={big} className={`mt-5 text-[clamp(3rem,10vw,8.5rem)] leading-[0.85] sm:whitespace-nowrap ${FONT}`} style={{ fontVariationSettings: axes(60, 900) }}>
+          {payouts.length === 0 ? none.heading : `${payouts.length} ${payouts.length === 1 ? "payout" : "payouts"}.`}
         </h2>
         {payouts.length === 0 ? (
-          <p className="mt-6 max-w-md text-lg">
-            {closed
-              ? "This bounty closed without a payout."
-              : `${winners ? "Prizes go out once the funder picks the winners." : "The first approved post here gets paid first."} Every payout shows up with its transaction.`}
-          </p>
+          <p className="mt-6 max-w-md text-lg">{none.line}</p>
         ) : (
           <>
             <p className="mt-6 max-w-lg text-[15px] text-black/70">
@@ -211,13 +219,13 @@ export function Payouts({ payouts, fee, winners, closed }: { payouts: PayoutRowD
 }
 
 function PayoutRow({ p, i }: { p: PayoutRowData; i: number }) {
-  const [ref, seen] = useSeen<HTMLLIElement>();
+  const [ref, waiting] = useRise<HTMLLIElement>();
   return (
     <li
       ref={ref}
       className={cx(
         "grid grid-cols-[auto_1fr] items-center gap-x-5 gap-y-3 border-b border-black/20 py-5 transition-all duration-700 ease-[cubic-bezier(0.2,0.7,0.1,1)] sm:grid-cols-[auto_1fr_auto] md:grid-cols-[9rem_1fr_auto_auto] md:gap-x-6",
-        seen ? "translate-x-0 opacity-100" : "translate-x-10 opacity-0",
+        waiting ? "translate-x-10 opacity-0" : "translate-x-0 opacity-100",
       )}
       style={{ transitionDelay: `${(i % 6) * 60}ms` }}
     >
@@ -227,6 +235,7 @@ function PayoutRow({ p, i }: { p: PayoutRowData; i: number }) {
       <span>
         <span className="block font-semibold">Submission {p.shortId}</span>
         <span className="block text-sm text-black/65">USDC released · {p.ago}</span>
+        {p.removed ? <span className="block text-sm font-semibold">Post removed from X{p.removed === "after-payment" ? " after payment" : ""}</span> : null}
       </span>
       <span className="col-span-2 flex flex-wrap items-center gap-2 sm:col-span-1 sm:justify-end md:contents">
         {p.verify ? (

@@ -1,12 +1,12 @@
 import Link from "next/link";
 import { cx } from "@/components/ui/cx";
-import { SETTINGS_SECTIONS, settingsPath, type SettingsSection } from "@/domain/profile";
+import { SETTINGS_SECTIONS, SETTINGS_TITLES, settingsPath, type SettingsSection } from "@/domain/profile";
 
-const ITEMS: Record<SettingsSection, { title: string; hint: string }> = {
-  profile: { title: "Profile", hint: "Name, bio, contact" },
-  connections: { title: "Connections", hint: "X account" },
-  wallet: { title: "Wallet and sessions", hint: "Address, USDC, sign-out" },
-  privacy: { title: "Privacy and data", hint: "Export, erase" },
+const HINTS: Record<SettingsSection, string> = {
+  profile: "Name, bio, contact",
+  connections: "X account",
+  wallet: "Address, USDC, sign-out",
+  privacy: "Export, erase",
 };
 
 /**
@@ -38,8 +38,8 @@ export function SettingsNav({ current }: { current: SettingsSection }) {
                   aria-hidden="true"
                   className={cx("absolute left-1.5 top-1/2 hidden w-[3px] -translate-y-1/2 rounded-full bg-accent transition-[height,opacity] duration-300 ease-expo lg:block", active ? "h-6 opacity-100" : "h-0 opacity-0")}
                 />
-                <span className="text-[14px] font-semibold">{ITEMS[s].title}</span>
-                <span className={cx("hidden text-[12px] lg:block", active ? "text-white/65" : "text-white/55")}>{ITEMS[s].hint}</span>
+                <span className="text-[14px] font-semibold">{SETTINGS_TITLES[s]}</span>
+                <span className={cx("hidden text-[12px] lg:block", active ? "text-white/65" : "text-white/55")}>{HINTS[s]}</span>
               </Link>
             </li>
           );

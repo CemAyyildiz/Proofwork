@@ -1,12 +1,13 @@
 "use client";
 
 import type { ModuleInterface } from "@creit.tech/stellar-wallets-kit/types";
-import { ask } from "./ask";
+import { ask, type Ask } from "./ask";
+import { messageOf } from "./errors";
 
 /**
- * Three wallets could leave a page on "Waiting for wallet…" for good, with nothing said:
- * each guard here bounds one of those waits. They wrap a module in place, before the kit
- * gets it.
+ * What the wallets do that a page cannot live with: a wait that never ends, a failure
+ * without a word, a request the visitor does not see. Each guard here mends one wallet.
+ * They wrap a module in place, before the kit gets it.
  */
 
 /** The visitor turned back: not an error, the button just resets. */
@@ -19,17 +20,32 @@ export class WalletCancelled extends Error {
 
 type Call = (...args: unknown[]) => Promise<unknown>;
 
-function wrap(module: ModuleInterface, methods: readonly (keyof ModuleInterface)[], around: (call: () => Promise<unknown>) => Promise<unknown>): void {
+function wrap(module: ModuleInterface, methods: readonly (keyof ModuleInterface)[], around: (call: () => Promise<unknown>, name: keyof ModuleInterface, args: unknown[]) => Promise<unknown>): void {
   const m = module as unknown as Record<string, Call>;
   for (const name of methods) {
     const original = m[name]!.bind(module);
-    m[name] = (...args) => around(() => original(...args));
+    m[name] = (...args) => around(() => original(...args), name, args);
   }
 }
 
 const SIGNING = ["signTransaction", "signMessage", "signAuthEntry"] as const;
 
-const messageOf = (e: unknown) => (e && typeof e === "object" ? (e as { message?: unknown }).message : undefined);
+/** How long a wallet's own window goes unanswered before the page says where to look for it. */
+export const WINDOW_WAIT_MS = 20_000;
+
+/**
+ * An extension asks in a window of its own, and its library waits for the answer without end.
+ * With that window lost behind the browser the page waited too, and so did every connect
+ * button on it. After a while a dialog says where to look, and its Cancel ends the wait.
+ */
+export function guardWindow(module: ModuleInterface): void {
+  wrap(module, SIGNING, (call) => besideDialog(call, () => lostWindow(module.productName), WINDOW_WAIT_MS));
+}
+
+const lostWindow = (wallet: string): Ask => ({
+  title: `Waiting for ${wallet}`,
+  text: `${wallet} asks for your approval in a window of its own. It may be behind this one. Approve it there, or cancel here and try again.`,
+});
 
 /**
  * xBull signs in a window of its own. A browser opens one only right after a tap, and the
@@ -85,6 +101,17 @@ export const HOT_CLOSED_MS = 15_000;
  * have been picked since, which a late failure here would end.
  */
 export function guardHot(module: ModuleInterface): void {
+  wrap(module, ["getAddress", ...SIGNING], async (call, name) => {
+    try {
+      return await call();
+    } catch (e) {
+      // HOT's own error has no message; what the wallet answered, if anything, is in its payload.
+      if (e instanceof Error && e.message) throw e;
+      const said = e instanceof Error && "payload" in e ? e.payload : e;
+      const text = typeof said === "string" && said.trim() ? said : messageOf(said);
+      throw new Error(text ?? `HOT Wallet did not ${name === "getAddress" ? "connect" : "sign"}. Try again.`, { cause: e });
+    }
+  });
   wrap(module, SIGNING, (call) => {
     let timer: ReturnType<typeof setInterval> | undefined;
     const closed = new Promise<never>((_, reject) => {
@@ -104,7 +131,62 @@ export function guardHot(module: ModuleInterface): void {
   });
 }
 
-/** How long a signature waits for a phone's wallet app before the page offers a way into it. */
+/** What LOBSTR's extension says to a tab it has no key for. */
+const LOBSTR_UNKNOWN_TAB = /connection key is missing|reconnect the wallet to continue/i;
+
+/**
+ * LOBSTR's extension knows a page by a key that it keeps per tab and gives out with the
+ * address. A sign-in is shared by every tab and outlives them, so in a new one the first
+ * signature was refused: ask for the address again there, and sign.
+ */
+export function guardLobstr(module: ModuleInterface): void {
+  wrap(module, ["signTransaction", "signMessage"], async (call, _name, args) => {
+    try {
+      return await call();
+    } catch (e) {
+      if (!LOBSTR_UNKNOWN_TAB.test(messageOf(e) ?? "")) throw e;
+      const { address } = await module.getAddress();
+      const wanted = (args[1] as { address?: string } | undefined)?.address;
+      // LOBSTR signs with the account it has open, whatever it is asked for.
+      if (wanted && address !== wanted) throw new Error("LOBSTR is on another account. Open the account you signed in with in LOBSTR, then try again.");
+      return call();
+    }
+  });
+}
+
+/** A sentence about a transaction that needs one before it is approved, or null. */
+export type Note = (unsignedXdr: unknown) => string | null;
+
+/** Runs a signature with a dialog beside it from `afterMs` on, whose Cancel ends the wait. */
+async function besideDialog(call: () => Promise<unknown>, dialog: () => Ask, afterMs = 0): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let close: (() => void) | undefined;
+  const cancelled = new Promise<never>((_, reject) => {
+    const show = () => {
+      const prompt = ask(dialog());
+      close = prompt.close;
+      void prompt.answer.then((a) => a === "cancel" && reject(new WalletCancelled()));
+    };
+    if (afterMs > 0) timer = setTimeout(show, afterMs);
+    else show();
+  });
+  return Promise.race([call(), cancelled]).finally(() => {
+    clearTimeout(timer);
+    close?.();
+  });
+}
+
+/** Hana signs in with a transaction, which its own window shows without saying what it is for. */
+export function guardHana(module: ModuleInterface, note: Note): void {
+  wrap(module, ["signTransaction"], (call, _name, args) => {
+    const text = note(args[0]);
+    return text === null
+      ? besideDialog(call, () => lostWindow(module.productName), WINDOW_WAIT_MS)
+      : besideDialog(call, () => ({ title: `Approve in ${module.productName}`, text }));
+  });
+}
+
+/** How long a signature waits for the wallet app before the page says where it is waiting. */
 export const WC_PROMPT_MS = 1500;
 
 /** The link of the wallet app this browser last paired with, kept for later visits. */
@@ -134,10 +216,13 @@ function appLink(url: string): string | null {
 }
 
 /**
- * Over WalletConnect the wallet is another app, and nothing brings the visitor back into it
- * for a signature: the page just waited. On a phone it now offers the app they picked.
+ * Over WalletConnect the wallet is another app, on this phone or on another device, and
+ * nothing brings the visitor to it for a signature: the page just waited, for up to five
+ * minutes. Now it says where the request is and can be cancelled. On a phone it also offers
+ * the app they picked. An approval that comes after a cancel is dropped: the wallet only
+ * signs, the page is what sends.
  */
-export function guardWalletConnect(module: ModuleInterface): void {
+export function guardWalletConnect(module: ModuleInterface, { phone, note }: { phone: boolean; note: Note }): void {
   wrap(module, ["getAddress"], async (call) => {
     saveLink(null);
     const open = window.open;
@@ -153,28 +238,19 @@ export function guardWalletConnect(module: ModuleInterface): void {
       if (window.open === watching) window.open = open;
     }
   });
-  wrap(module, SIGNING, async (call) => {
+  wrap(module, SIGNING, async (call, name, args) => {
     // The wallet's own browser shows the request over the page.
     if (await module.isPlatformWrapper?.()) return call();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let close: (() => void) | undefined;
-    const cancelled = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        const href = savedLink();
-        const prompt = ask({
-          title: "Approve in your wallet",
-          text: href
-            ? "The request is waiting in your wallet app. Approve it there, then come back to this page."
-            : "The request is waiting in your wallet app. Open the app, approve it there, then come back to this page.",
-          ...(href ? { action: "Open wallet", href } : {}),
-        });
-        close = prompt.close;
-        void prompt.answer.then((a) => a === "cancel" && reject(new WalletCancelled()));
-      }, WC_PROMPT_MS);
-    });
-    return Promise.race([call(), cancelled]).finally(() => {
-      clearTimeout(timer);
-      close?.();
-    });
+    const dialog = (): Ask => {
+      const href = phone ? savedLink() : undefined;
+      const where = !phone
+        ? "Open your wallet app on your phone and approve the request there."
+        : href
+          ? "The request is waiting in your wallet app. Approve it there, then come back to this page."
+          : "The request is waiting in your wallet app. Open the app, approve it there, then come back to this page.";
+      const about = name === "signTransaction" ? note(args[0]) : null;
+      return { title: "Approve in your wallet", text: about ? `${where} ${about}` : where, ...(href ? { action: "Open wallet", href } : {}) };
+    };
+    return besideDialog(call, dialog, WC_PROMPT_MS);
   });
 }

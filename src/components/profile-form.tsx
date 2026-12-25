@@ -5,11 +5,12 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
+import { useFormError } from "@/components/use-form-error";
 import { sendJson } from "@/lib/send-json";
 import { PROFILE_LIMITS, profilePath, TELEGRAM_PATTERN } from "@/domain/profile";
 
 export const formField =
-  "mt-2 w-full rounded-[18px] border border-white/10 bg-white/[0.03] px-4 py-3.5 text-[15px] text-text outline-none transition-colors duration-200 placeholder:text-white/25 hover:border-white/20 focus-visible:border-accent focus-visible:outline-none";
+  "mt-2 w-full rounded-[18px] border border-white/10 bg-white/[0.03] px-4 py-3.5 text-base text-text sm:text-[15px] outline-none transition-colors duration-200 placeholder:text-white/25 hover:border-white/20 focus-visible:border-accent focus-visible:outline-none";
 const legend = "font-display text-[1.6rem] leading-none";
 export const formLabel = "font-mono text-[11px] font-medium uppercase tracking-[0.16em] text-white/60";
 
@@ -46,7 +47,7 @@ export function ProfileForm({
 }) {
   const router = useRouter();
   const [busy, setBusy] = useState<"save" | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useFormError();
   const [done, setDone] = useState(false);
 
   async function act(kind: "save", work: () => Promise<void>) {
@@ -102,7 +103,7 @@ export function ProfileForm({
               maxLength={PROFILE_LIMITS.displayName}
               defaultValue={initial.displayName}
               autoComplete="nickname"
-              placeholder="How contributors and funders see you"
+              placeholder="The name on your public page"
               className={formField}
             />
           </label>

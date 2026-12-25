@@ -1,5 +1,6 @@
-import { POST_HIDDEN } from "@/domain/post-state";
-import { evaluate, MAX_SIGNAL_SECONDS, SIGNALS, type Outcome, type ReasonCode, type SignalId, type Signals } from "@/domain/rubric";
+import type { ReviewRefusal } from "@/domain/review-refusal";
+import { completeSignals, evaluate, MAX_SIGNAL_SECONDS, SIGNALS, UNANSWERED, type Answers, type Outcome, type ReasonCode, type SignalId, type Signals } from "@/domain/rubric";
+import { capital, clause } from "@/lib/format";
 
 /** A queue item as the review page hands it to the browser: dates as ISO strings. */
 export interface ReviewItem {
@@ -8,10 +9,16 @@ export interface ReviewItem {
   workUrl: string;
   submittedAt: string;
   status: string;
-  campaign: { id: string; slug: string; title: string; brief: string; deadlineAt: string };
+  /** When the post was written, from its ID (ISO); null when the link carries none. */
+  postedAt: string | null;
+  campaign: { id: string; slug: string; title: string; brief: string; deadlineAt: string; createdAt: string };
   priorDecision: { outcome: string; reasonCode: string; note: string } | null;
   /** Other submissions in the campaign linked by funding source; null = not checked. */
   sharedFundingCount: number | null;
+  /** The campaign's funder created this contributor's wallet. */
+  funderCreatedWallet: boolean;
+  /** Paid posts of this contributor that X no longer has. */
+  removedPaidPosts: number;
   /** X did not find the post at its last check, since this time (ISO); it is re-checked before a PASS. Null = found. */
   postMissingSince: string | null;
   /** X answered that the post's author is protected or suspended, since this time (ISO): PASS is refused while it lasts. Null = not hidden. */
@@ -20,6 +27,21 @@ export interface ReviewItem {
   postLatestId: string | null;
   /** Other wallets the submission's X account has been bound to; 0 = none. */
   xOtherWallets: number;
+}
+
+/**
+ * One round of review: a submission is reviewed once, and once more after the
+ * contributor asks. Everything the page keeps while it stays open (answers,
+ * clock, what was recorded) is kept under this key, so a re-review of a post
+ * decided on the same page is open again and starts empty.
+ */
+export function roundKey(item: Pick<ReviewItem, "submissionId" | "status">): string {
+  return `${item.submissionId}:${item.status}`;
+}
+
+/** The items still to decide: not recorded here, and not taken out of the queue (`gone`). Both hold round keys. */
+export function openItems(items: readonly ReviewItem[], recorded: ReadonlySet<string>, gone: ReadonlySet<string>): ReviewItem[] {
+  return items.filter((i) => !recorded.has(roundKey(i)) && !gone.has(roundKey(i)));
 }
 
 /** What a recorded decision leaves behind. `txHash` null: stored without an on-chain reference to show. */
@@ -31,6 +53,8 @@ export interface Receipt {
   reasonCode: string;
   decisionId: string;
   txHash: string | null;
+  /** The decision an earlier attempt had already sent, recorded in place of the answers just given. */
+  resumed: boolean;
 }
 
 /** The note rule the server enforces (`decideSchema`): at least this many characters after trimming. */
@@ -39,27 +63,27 @@ export const NOTE_MIN = 3;
 /** Seconds the server accepts for one review (`decideSchema.secondsTotal`). */
 const MAX_REVIEW_SECONDS = 24 * 3600;
 
-/** One submission's unrecorded answers. Kept per submission by the queue, so Skip and Previous lose nothing. */
+/** One round's unrecorded answers. Kept per round (`roundKey`) by the queue, so Skip and Previous lose nothing. */
 export interface Draft {
-  signals: Signals;
+  signals: Answers;
   reason: ReasonCode | "";
   note: string;
   /** The signal whose "fails when" text the guide shows. */
   guide: SignalId;
 }
 
-/** Every signal starts passing on every card. A funding warning informs the reviewer and never presets an answer. */
+/** Every question starts unanswered on every card: what is recorded is what the reviewer answered. A funding warning informs and never presets an answer. */
 export function emptyDraft(): Draft {
   return {
-    signals: Object.fromEntries(SIGNALS.map((s) => [s.id, true])) as Signals,
+    signals: { ...UNANSWERED },
     reason: "",
     note: "",
     guide: SIGNALS[0].id,
   };
 }
 
-export function draftFor(drafts: ReadonlyMap<string, Draft>, submissionId: string): Draft {
-  return drafts.get(submissionId) ?? emptyDraft();
+export function draftFor(drafts: ReadonlyMap<string, Draft>, round: string): Draft {
+  return drafts.get(round) ?? emptyDraft();
 }
 
 /** Sets one signal and points the guide at it. Changing an answer clears the chosen reason: the failed set moved. */
@@ -69,7 +93,11 @@ export function withSignal(draft: Draft, id: SignalId, value: boolean): Draft {
 }
 
 export interface CommitState {
-  outcome: Outcome;
+  /** The answers as they are recorded; null while a question is open. */
+  answers: Signals | null;
+  /** What the answers come to; null while a question is open. */
+  outcome: Outcome | null;
+  /** The yeses so far. */
   passCount: number;
   /** Reason codes the reviewer may pick: the failed signals' codes. Empty on PASS. */
   failedCodes: ReasonCode[];
@@ -82,10 +110,23 @@ export interface CommitState {
 /**
  * Whether a draft can be recorded, and what would be recorded. The record
  * button and the ⌘/Ctrl + ↵ shortcut both go through this: a decision is sent
- * only with a note of at least NOTE_MIN characters and a reason set.
+ * only with every question answered, a note of at least NOTE_MIN characters
+ * and a reason set.
  */
 export function commitState(draft: Draft): CommitState {
-  const { outcome, passCount, failed } = evaluate(draft.signals);
+  const answers = completeSignals(draft.signals);
+  if (answers === null) {
+    const open = SIGNALS.filter((s) => draft.signals[s.id] === null).length;
+    return {
+      answers,
+      outcome: null,
+      passCount: SIGNALS.filter((s) => draft.signals[s.id] === true).length,
+      failedCodes: [],
+      reasonCode: "",
+      blocker: `${open} ${open === 1 ? "question" : "questions"} still to answer.`,
+    };
+  }
+  const { outcome, passCount, failed } = evaluate(answers);
   const failedCodes = SIGNALS.filter((s) => failed.includes(s.id)).map((s) => s.failCode as ReasonCode);
   const reasonCode: ReasonCode | "" = outcome === "PASS" ? "R00_PASS" : draft.reason !== "" && failedCodes.includes(draft.reason) ? draft.reason : "";
   const noteShort = draft.note.trim().length < NOTE_MIN;
@@ -97,7 +138,7 @@ export function commitState(draft: Draft): CommitState {
         : noteShort
           ? `Write a note of at least ${NOTE_MIN} characters to record.`
           : null;
-  return { outcome, passCount, failedCodes, reasonCode, blocker };
+  return { answers, outcome, passCount, failedCodes, reasonCode, blocker };
 }
 
 /**
@@ -133,22 +174,28 @@ export function nextAfter(ids: readonly string[], left: string, alsoLeaving: Rea
  * The queue line "N of M · K waiting". M counts what this session was given,
  * less what left because someone else decided it; N is the current item's
  * place after the ones already recorded; K is what is still open besides it.
- * Server order is kept: nothing is re-sorted.
+ * Server order is kept: nothing is re-sorted. The sets and the current item
+ * are round keys.
  */
 export function queueCounts(
   items: readonly ReviewItem[],
   recorded: ReadonlySet<string>,
   gone: ReadonlySet<string>,
-  currentId: string | null,
+  current: string | null,
 ): { position: number; total: number; waiting: number } {
-  const inQueue = items.filter((i) => !gone.has(i.submissionId));
-  const open = inQueue.filter((i) => !recorded.has(i.submissionId));
-  const at = currentId === null ? -1 : open.findIndex((i) => i.submissionId === currentId);
+  const inQueue = openItems(items, new Set(), gone);
+  const open = openItems(inQueue, recorded, gone);
+  const at = current === null ? -1 : open.findIndex((i) => roundKey(i) === current);
   return {
     position: at === -1 ? 0 : inQueue.length - open.length + at + 1,
     total: inQueue.length,
     waiting: open.length - (at === -1 ? 0 : 1),
   };
+}
+
+/** What a number key does to an answer: the first press answers yes, each one after that switches it. */
+export function toggled(answer: boolean | null): boolean {
+  return answer !== true;
 }
 
 /** The signal a number key toggles: "1" is the first rubric row. */
@@ -224,22 +271,53 @@ export type CommitResult =
    */
   | { kind: "error"; message: string; postMissing?: true; postHidden?: true };
 
-const STELLAR_FAILED = "Couldn't write to Stellar. Try again.";
+/** No answer, or a server that gave up midway: the decision may be on Stellar by then. The next try is told so (`decided_by_you`). */
+const NO_ANSWER = "Proofwork did not answer, so this decision may or may not be recorded. Record it again: if it was, the card says so.";
+
+const REFUSED_BY_STELLAR = "Stellar refused the transaction, so nothing was recorded. Try again.";
+
+/** A server message as a sentence: capital first, one period last. */
+const sentence = (message: string) => `${capital(clause(message))}.`;
+
+/**
+ * What the server says about the ledger: the lock is busy, Stellar did not
+ * answer, the account is low on XLM, or the decision was sent and is not
+ * confirmed yet. A refusal carries the network's own code, which helps no reviewer.
+ */
+function ledgerMessage(body: Record<string, unknown>, message: string | null): string | null {
+  if (message === null || (body["error"] !== "LEDGER" && body["error"] !== "UNAVAILABLE")) return null;
+  return message.startsWith("decision commit rejected") ? REFUSED_BY_STELLAR : sentence(message);
+}
 
 /** What a reviewer or funder reads when X did not answer a post re-check. */
 export const X_CHECK_FAILED = "Couldn't check the post with X. Try again.";
 
-/** The 409s that mean someone (or an earlier attempt) already decided the item: `decide` refuses it as no longer reviewable. */
-function alreadyDecided(message: string | null): boolean {
-  return message === "submission already decided" || (message !== null && /^submission is \w+, not reviewable$/.test(message));
+/** `details.reason` of a refusal, when the server gave one this card knows. */
+function refusalOf(body: Record<string, unknown>): ReviewRefusal | null {
+  const details = body["details"];
+  const reason = typeof details === "object" && details !== null ? (details as Record<string, unknown>)["reason"] : undefined;
+  return typeof reason === "string" ? (reason as ReviewRefusal) : null;
+}
+
+/** What the server does not take in the note, or null. The card's other fields cannot be sent wrong. */
+function noteRefusal(body: Record<string, unknown>): string | null {
+  const issue = (body["details"] as { issues?: Array<{ path: unknown[]; message: string }> } | null | undefined)?.issues?.[0];
+  return issue?.path[0] === "note" ? issue.message : null;
 }
 
 /**
- * What a decision post did, from the response. `uncertain`: an earlier
- * attempt for this item got no response, so it may have been recorded and a
- * 409 now says so instead of blaming another reviewer.
+ * What a repost, sent in before the app refused them, fails. The server lets
+ * none pass, and one No would still be a PASS.
  */
-export function commitResult(res: CommitResponse, item: ReviewItem, reasonCode: ReasonCode, uncertain: boolean): CommitResult {
+const REPOST_FAILS: readonly SignalId[] = ["content_original", "task_done", "follows_brief"];
+
+const repostAdvice = () => {
+  const [a, b, c] = REPOST_FAILS.map((id) => `“${SIGNALS.find((s) => s.id === id)?.label}”`);
+  return `A FAIL takes three No answers: nothing in a repost was written by this person, so answer No to ${a}, ${b} and ${c}.`;
+};
+
+/** What a decision post did, from the response. */
+export function commitResult(res: CommitResponse, item: ReviewItem, reasonCode: ReasonCode): CommitResult {
   const body = typeof res.body === "object" && res.body !== null ? (res.body as Record<string, unknown>) : {};
   const message = typeof body["message"] === "string" ? body["message"] : null;
   const ok = res.status >= 200 && res.status < 300;
@@ -255,33 +333,42 @@ export function commitResult(res: CommitResponse, item: ReviewItem, reasonCode: 
         reasonCode: typeof body["reasonCode"] === "string" ? body["reasonCode"] : reasonCode,
         decisionId: body["id"],
         txHash: typeof txHash === "string" && txHash !== "" ? txHash : null,
+        resumed: body["resumed"] === true,
       },
     };
   }
   // X did not answer the post re-check before a PASS: nothing was written, and Stellar was never asked.
   if (!ok && body["error"] === "X") return { kind: "error", message: X_CHECK_FAILED };
-  if (ok || res.status === 0 || res.status >= 500) return { kind: "error", message: STELLAR_FAILED };
-  if (res.status === 409 && message === "campaign is closed") {
-    return { kind: "left", scope: "campaign", notice: "This campaign is closed. Its submissions left the queue." };
-  }
-  if (res.status === 409 && alreadyDecided(message)) {
-    return {
-      kind: "left",
-      scope: "item",
-      notice: uncertain ? "Your earlier attempt may have been recorded. Check the review log." : "Already decided by another reviewer. The submission left the queue.",
-    };
-  }
+  if (ok || res.status === 0 || res.status >= 500) return { kind: "error", message: ledgerMessage(body, message) ?? NO_ANSWER };
   if (res.status === 404) return { kind: "left", scope: "item", notice: "This submission no longer exists." };
-  if (res.status === 409 && message === "Post deleted on X") {
-    return { kind: "left", scope: "item", notice: "The post was removed from X. The submission left the queue." };
+  const said = sentence(message ?? `The decision was refused (${res.status})`);
+  switch (refusalOf(body)) {
+    case "campaign_closed":
+      return { kind: "left", scope: "campaign", notice: "This campaign is closed. Its submissions left the queue." };
+    case "own_campaign":
+      return { kind: "left", scope: "campaign", notice: `${said} The campaign's submissions left your queue.` };
+    case "already_decided":
+      return { kind: "left", scope: "item", notice: "Already decided by another reviewer. The submission left the queue." };
+    case "decided_by_you":
+      return { kind: "left", scope: "item", notice: "Your decision on this submission is already recorded. It is in the review log." };
+    case "post_removed":
+      return { kind: "left", scope: "item", notice: "The post was removed from X. The submission left the queue." };
+    case "post_missing":
+      return { kind: "error", message: said, postMissing: true };
+    case "post_hidden":
+      return { kind: "error", message: said, postHidden: true };
+    case "post_repost":
+      return { kind: "error", message: `${said} ${repostAdvice()}` };
+    case "reviewer_role":
+      return { kind: "error", message: "This wallet no longer has the reviewer role, so nothing was recorded. Ask the operator; your answers are kept while this page stays open." };
+    case null:
+      break;
   }
-  if (res.status === 409 && message?.startsWith("Post not found on X")) return { kind: "error", message, postMissing: true };
-  if (res.status === 409 && message === POST_HIDDEN) return { kind: "error", message, postHidden: true };
-  if (res.status === 401 || res.status === 403) {
-    return { kind: "error", message: "Your session ended or lost the reviewer role. Sign in again; your answers are kept." };
-  }
-  if (res.status === 429) return { kind: "error", message: "Too many decisions in a short time. Wait a minute." };
-  return { kind: "error", message: message ?? `The decision was refused (${res.status}).` };
+  // The wallet button turns into Connect wallet in place (lib/signed-out.ts), so the answers are still here afterwards.
+  if (res.status === 401) return { kind: "error", message: "Your sign-in ended. Press Connect wallet, then record again; your answers are kept." };
+  if (res.status === 429) return { kind: "error", message: "Too many decisions in a short time. Wait a few minutes." };
+  const note = noteRefusal(body);
+  return { kind: "error", message: note === null ? said : `Your note: ${clause(note)}.` };
 }
 
 /**

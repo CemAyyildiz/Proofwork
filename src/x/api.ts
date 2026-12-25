@@ -35,7 +35,20 @@ import { POSTS_PER_LOOKUP, type PostAuthor, type XPort } from "./port";
  *     on a 200 or as the body of a 4xx; the second is answered as hidden,
  *     never as not found
  *   - 429 carries `x-rate-limit-reset`, a Unix timestamp
- * Not exercised against X yet: the first live call must confirm this shape.
+ * Used against X since the live run of 2026-10-29. The repost reference below
+ * is newer and has not met a real repost yet (`pnpm x:check`).
+ *
+ * Reposts: a repost is a post of its own, with its own ID and the account that
+ * reposted as `author_id`. What tells it apart is a reference of type
+ * `retweeted` to the post it repeats; a reply (`replied_to`) and a quote
+ * (`quoted`) refer to a post too, but are the author's own work. X's current
+ * documentation asks for the references with `expansions=referenced_posts`, the
+ * one before it with `tweet.fields=referenced_tweets`, and live replies still
+ * use older field names elsewhere, so both spellings are asked and read. X
+ * answers 400 to a name it does not take: the lookup then asks with the next
+ * spelling and at last without one, so a renamed parameter can cost the repost
+ * check but never every submission. Only the reference's type is parsed. Not
+ * exercised against X yet: `pnpm x:check` on a repost confirms it.
  *
  * Batch lookup, read from docs.x.com (Get Posts by IDs) on 2026-12-10:
  *   - GET https://api.x.com/2/tweets?ids=<1 to 100 IDs, comma-separated>,
@@ -77,8 +90,22 @@ const tokenSchema = z.object({ access_token: z.string().min(1) });
 const meSchema = z.object({ data: z.object({ id: xUserIdSchema }) });
 /** The edit history is taken as it comes and checked in `editChain`, so a bad one costs the flag, not the lookup. */
 const editHistory = z.unknown().optional();
+/** The posts a post refers to, checked in `isRepost`: a list X sent in another shape says nothing. */
+const references = z.unknown().optional();
 /** `text`, `includes` and every other field of the reply are stripped here. */
-const postSchema = z.object({ data: z.object({ author_id: xUserIdSchema, edit_history_tweet_ids: editHistory }) });
+const postSchema = z.object({
+  data: z.object({ author_id: xUserIdSchema, edit_history_tweet_ids: editHistory, referenced_posts: references, referenced_tweets: references }),
+});
+
+/** How the single lookup asks for the referenced posts, in the order tried. The last asks for the author alone. */
+const LOOKUP_QUERIES = ["expansions=author_id,referenced_posts", "expansions=author_id&tweet.fields=referenced_tweets", "expansions=author_id"] as const;
+
+const repostReference = z.object({ type: z.enum(["retweeted", "reposted"]) });
+
+/** True only when a reference X sent says this post repeats another one. */
+function isRepost(...lists: readonly unknown[]): boolean {
+  return lists.some((list) => Array.isArray(list) && list.some((r) => repostReference.safeParse(r).success));
+}
 
 /** X saying the post is not there: missing or deleted. Older replies name the twitter.com host. */
 const NOT_FOUND = /^https:\/\/api\.(?:x|twitter)\.com\/2\/problems\/resource-not-found$/;
@@ -142,6 +169,13 @@ function latestOf(asked: string, chain: readonly string[] | undefined, step: Ste
   return newest;
 }
 
+/** Every version of `asked` when it was edited, or undefined. A chain that leaves out `asked` is another post's. */
+function versionsOf(asked: string, chain: readonly string[] | undefined): readonly string[] | undefined {
+  if (!chain?.includes(asked)) return undefined;
+  const ids = chain.filter((id) => postIdSchema.safeParse(id).success);
+  return ids.length > 1 ? ids : undefined;
+}
+
 function parseJson(text: string): unknown {
   try {
     return JSON.parse(text);
@@ -159,6 +193,9 @@ export interface XApiConfig {
 }
 
 export class XApi implements XPort {
+  /** Index into LOOKUP_QUERIES of the first spelling X has not refused. */
+  private lookupQuery = 0;
+
   constructor(
     private readonly config: XApiConfig,
     private readonly fetchImpl: typeof fetch = fetch,
@@ -203,23 +240,49 @@ export class XApi implements XPort {
   async postAuthor(postId: string): Promise<PostAuthor> {
     // The ID becomes part of the path, so it is checked here whatever the caller did.
     if (!postIdSchema.safeParse(postId).success) throw failed("post", { reason: "id" });
-    const { status, text, resetAt } = await this.send("post", `${POST_URL}/${postId}?expansions=author_id`, {
-      method: "GET",
-      headers: { authorization: `Bearer ${this.config.bearerToken}` },
-    });
+    const { status, text, resetAt } = await this.lookup(postId);
     if (!NO_POST_STATUSES.has(status)) throw failed("post", { reason: "status", status, ...(resetAt === undefined ? {} : { resetAt }) });
     const json = parseJson(text);
     if (status === 200) {
       const post = postSchema.safeParse(json);
       if (post.success) {
-        const { author_id, edit_history_tweet_ids } = post.data.data;
-        return { found: true, authorId: author_id, latestId: latestOf(postId, editChain(edit_history_tweet_ids, "post"), "post") };
+        const { author_id, edit_history_tweet_ids, referenced_posts, referenced_tweets } = post.data.data;
+        const chain = editChain(edit_history_tweet_ids, "post");
+        const versions = versionsOf(postId, chain);
+        return {
+          found: true,
+          authorId: author_id,
+          latestId: latestOf(postId, chain, "post"),
+          ...(versions ? { versions } : {}),
+          ...(isRepost(referenced_posts, referenced_tweets) ? { repost: true } : {}),
+        };
       }
     }
     const problems = noPostSchema.safeParse(json);
     const answer = problems.success ? noPostAnswer(problems.data.map((p) => p.type)) : undefined;
     if (answer) return answer;
     throw failed("post", { reason: status === 200 ? "body" : "status", status });
+  }
+
+  /**
+   * The request behind `postAuthor`, asking for the referenced posts too. A
+   * spelling X refused with a 400 is not tried again by this instance, unless
+   * no spelling worked: then the 400 was about something else, or both names
+   * are gone, and the next lookup starts over.
+   */
+  private async lookup(postId: string): Promise<{ status: number; text: string; resetAt?: number }> {
+    const first = this.lookupQuery;
+    for (let i = first; ; i++) {
+      const last = i === LOOKUP_QUERIES.length - 1;
+      const res = await this.send("post", `${POST_URL}/${postId}?${LOOKUP_QUERIES[i]}`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${this.config.bearerToken}` },
+      });
+      if (res.status === 400 && !last) continue;
+      if (last && res.status !== 400) log.warn("x repost check unavailable", { step: "post", status: 400 });
+      if (!last && i > first) this.lookupQuery = i;
+      return res;
+    }
   }
 
   async postsStatus(ids: readonly string[]): Promise<Map<string, PostAuthor>> {

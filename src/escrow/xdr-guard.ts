@@ -1,6 +1,7 @@
 import { Address, FeeBumpTransaction, nativeToScVal, scValToNative, type Transaction, TransactionBuilder, xdr } from "@stellar/stellar-sdk";
 import { AppError } from "@/lib/errors";
 import { log } from "@/lib/logger";
+import { fromStroops } from "./amount";
 import { ESCROW_CODES, type EscrowCodeShape } from "./codes";
 
 export { ESCROW_CODES, type EscrowCodeShape } from "./codes";
@@ -28,15 +29,20 @@ export { ESCROW_CODES, type EscrowCodeShape } from "./codes";
  * the configured passphrase, so a signature over it is valid only there.
  */
 
-export const REFUSED_MESSAGE = "transaction built by the escrow service did not match the request";
+export const REFUSED_MESSAGE = "transaction built by the escrow service did not match the request. Nothing was signed or sent.";
 
 /**
  * Ceiling on the fee of one provider-built transaction, server- or
- * wallet-signed. The dearest TW has built for this app is a mainnet deploy at
- * 0.35 XLM (bd_deploy 1481eec1…, 3482576 stroops); the cap only stops an
- * envelope built to drain the paying account through its fee.
+ * wallet-signed, on an escrow with `lines` milestones: 2 XLM and 0.2 XLM for
+ * each. It only stops an envelope built to drain the paying account through
+ * its fee, so it stays well above what the network asks. The fee is mostly
+ * rent for the escrow's ledger entry and grows with its milestones: a mainnet
+ * deploy bid 0.35 XLM (bd_deploy 1481eec1…), an append of ten winners about
+ * 1.5, and restoring an archived escrow of eight about 2.
  */
-export const MAX_FEE_STROOPS = 20_000_000n; // 2 XLM
+export function maxFeeStroops(lines: number): bigint {
+  return 20_000_000n + 2_000_000n * BigInt(lines);
+}
 
 /**
  * Latest `maxTime` an envelope may carry, from now. Every envelope TW has
@@ -58,8 +64,6 @@ export const ESCROW_FUNCTIONS = {
   resolve: "resolve_milestone_dispute",
   withdraw_remaining: "withdraw_remaining_funds",
 } as const;
-
-export type EscrowCallKind = keyof typeof ESCROW_FUNCTIONS;
 
 /** What the deployer's `init_fn` must be: the escrow's own initialiser. */
 const INIT_FN = "initialize_escrow";
@@ -130,8 +134,15 @@ export type EscrowCall =
   | { kind: "resolve"; source: string; contractId: string; index: number; distributions: Distribution[] }
   | { kind: "withdraw_remaining"; source: string; contractId: string; distributions: Distribution[] };
 
-/** A failed check; turned into the one ESCROW error at the boundary of `guardEscrowXdr`. */
-class Mismatch extends Error {}
+/** A failed check; turned into an ESCROW error at the boundary of `guardEscrowXdr`, with `explain` for the user when there is more to say. */
+class Mismatch extends Error {
+  constructor(
+    what: string,
+    readonly explain?: string,
+  ) {
+    super(what);
+  }
+}
 
 function check(ok: boolean, what: string): asserts ok {
   if (!ok) throw new Mismatch(what);
@@ -141,22 +152,28 @@ function check(ok: boolean, what: string): asserts ok {
  * Parses `unsignedXdr` and checks it is exactly `call` for escrow code
  * `escrowCode` (a wasm hash in `ESCROW_CODES`): one contract call from
  * `call.source` on the expected contract, to the function of its kind, with
- * the arguments that carry money or identity equal to the request, expiring
- * within `MAX_VALIDITY_SECONDS` of `now`. A deploy must install that same
- * code. Returns the parsed transaction for a server key to sign; throws
- * ESCROW otherwise.
+ * the arguments that carry money or identity equal to the request, under a
+ * bounded fee and no condition but an expiry within `MAX_VALIDITY_SECONDS` of
+ * `now`. A deploy must install that same code. Returns the parsed transaction
+ * for a server key to sign; throws ESCROW otherwise.
  */
-export function guardEscrowXdr(unsignedXdr: string, passphrase: string, call: EscrowCall, escrowCode: string, now: Date = new Date()): Transaction {
+export function guardEscrowXdr(unsignedXdr: string, passphrase: string, call: EscrowCall, escrowCode: string, o: GuardOptions = {}): Transaction {
   try {
-    return inspect(unsignedXdr, passphrase, call, escrowCode, now);
+    return inspect(unsignedXdr, passphrase, call, escrowCode, o);
   } catch (e) {
     if (!(e instanceof Mismatch)) throw e;
     log.warn("escrow transaction refused", { op: call.kind, check: e.message });
-    throw new AppError("ESCROW", REFUSED_MESSAGE, { op: call.kind });
+    throw new AppError("ESCROW", e.explain ?? REFUSED_MESSAGE, { op: call.kind, check: e.message });
   }
 }
 
-function inspect(unsignedXdr: string, passphrase: string, call: EscrowCall, escrowCode: string, now: Date): Transaction {
+export interface GuardOptions {
+  /** How many milestones the escrow holds, for the fee cap. A deploy and an append carry the number themselves. Default 1. */
+  lines?: number;
+  now?: Date;
+}
+
+function inspect(unsignedXdr: string, passphrase: string, call: EscrowCall, escrowCode: string, { lines = 1, now = new Date() }: GuardOptions): Transaction {
   const shape = ESCROW_CODES[escrowCode];
   check(shape !== undefined, "unknown escrow code");
   check(call.kind !== "deploy" || call.deployer.wasmHash === escrowCode, "deploy of other escrow code");
@@ -169,9 +186,14 @@ function inspect(unsignedXdr: string, passphrase: string, call: EscrowCall, escr
   check(!(parsed instanceof FeeBumpTransaction), "fee-bump envelope");
   const tx = parsed;
   check(tx.source === call.source, "transaction source");
-  check(BigInt(tx.fee) <= MAX_FEE_STROOPS, "fee over the cap");
-  const maxTime = BigInt(tx.timeBounds?.maxTime ?? "0");
-  check(maxTime !== 0n && maxTime <= BigInt(Math.floor(now.getTime() / 1000) + MAX_VALIDITY_SECONDS), "expiry");
+  const maxFee = maxFeeStroops(call.kind === "deploy" || call.kind === "append_milestones" ? call.escrow.milestones.length : lines);
+  if (BigInt(tx.fee) > maxFee) {
+    throw new Mismatch(
+      "fee over the cap",
+      `the network fee of this transaction would be up to ${fromStroops(BigInt(tx.fee))} XLM, more than the ${fromStroops(maxFee)} XLM this app accepts. Nothing was signed or sent.`,
+    );
+  }
+  checkConditions(tx, now);
   check(tx.operations.length === 1, "operation count");
   const [op] = tx.operations;
   check(op !== undefined && op.type === "invokeHostFunction", "operation type");
@@ -185,6 +207,87 @@ function inspect(unsignedXdr: string, passphrase: string, call: EscrowCall, escr
   checkArgs(call, args, shape);
   checkAuth(call, op.auth ?? [], target, invoke);
   return tx;
+}
+
+/**
+ * An expiry within `MAX_VALIDITY_SECONDS` and no other condition, as TW
+ * builds them. A condition on the sequence number is the dangerous one: the
+ * network then takes any higher number, and an envelope that carries the
+ * highest there is leaves the signing account unable to send anything ever
+ * again (CAP-21). Without one, only the account's next number is valid.
+ */
+function checkConditions(tx: Transaction, now: Date): void {
+  const maxTime = BigInt(tx.timeBounds?.maxTime ?? "0");
+  check(maxTime !== 0n && maxTime <= BigInt(Math.floor(now.getTime() / 1000) + MAX_VALIDITY_SECONDS), "expiry");
+  check(BigInt(tx.timeBounds?.minTime ?? "0") === 0n, "start time");
+  const none = (v: { toString(): string } | undefined) => v === undefined || v.toString() === "0";
+  // A minimum number of 0 is a condition too, unlike an age or a gap of 0.
+  check(tx.minAccountSequence === undefined && none(tx.minAccountSequenceAge) && none(tx.minAccountSequenceLedgerGap), "sequence condition");
+  check(tx.ledgerBounds === undefined, "ledger bounds");
+  check((tx.extraSigners ?? []).length === 0, "extra signers");
+  check(tx.memo.type === "none", "memo");
+}
+
+/**
+ * What a transaction did to an escrow whose money or close it touched, read
+ * from the transaction. Amounts are decimal strings.
+ */
+export type EscrowCallRead =
+  | { kind: "release"; index: number }
+  | { kind: "dispute"; index: number }
+  | { kind: "resolve"; index: number; distributions: Array<{ address: string; amount: string }> }
+  | { kind: "withdraw_remaining"; distributions: Array<{ address: string; amount: string }> };
+
+/**
+ * The other direction: what the envelope of a transaction that is already on
+ * chain asked of the escrow `contractId`, so that a step taken outside the app
+ * can be recorded from the transaction and not from somebody's word. Null for
+ * anything but one release, dispute, resolution or withdrawal on that escrow,
+ * read by the argument shapes of the code it runs. Whether the transaction
+ * succeeded is Horizon's to say, not the envelope's.
+ */
+export function readEscrowCall(envelopeXdr: string, passphrase: string, contractId: string, escrowCode: string): EscrowCallRead | null {
+  const shape = ESCROW_CODES[escrowCode];
+  if (!shape) return null;
+  let parsed: Transaction | FeeBumpTransaction;
+  try {
+    parsed = TransactionBuilder.fromXDR(envelopeXdr, passphrase);
+  } catch {
+    return null;
+  }
+  try {
+    const { operations } = parsed instanceof FeeBumpTransaction ? parsed.innerTransaction : parsed;
+    const [op] = operations;
+    check(operations.length === 1 && op?.type === "invokeHostFunction", "operation");
+    check(op.func.switch().name === "hostFunctionTypeInvokeContract", "host function");
+    const invoke = op.func.invokeContract();
+    check(scAddress(invoke.contractAddress()) === contractId, "contract");
+    const args = invoke.args();
+    const fee = shape.feeAccount === null ? 0 : 1;
+    switch (invoke.functionName().toString()) {
+      case ESCROW_FUNCTIONS.release:
+        check(args.length === 2 + fee, "argument count");
+        return { kind: "release", index: u32(args[1 + fee]) };
+      case ESCROW_FUNCTIONS.dispute:
+        check(args.length === 2, "argument count");
+        return { kind: "dispute", index: u32(args[0]) };
+      case ESCROW_FUNCTIONS.resolve:
+        check(args.length === 3 + fee, "argument count");
+        return { kind: "resolve", index: u32(args[1]), distributions: distributionsOf(args[2 + fee]) };
+      case ESCROW_FUNCTIONS.withdraw_remaining:
+        check(args.length === 2 + fee, "argument count");
+        return { kind: "withdraw_remaining", distributions: distributionsOf(args[1 + fee]) };
+      default:
+        return null;
+    }
+  } catch (e) {
+    if (e instanceof Mismatch) return null;
+    throw e;
+  }
+}
+
+function distributionsOf(v: xdr.ScVal | undefined): Array<{ address: string; amount: string }> {
+  return map(v).map((e) => ({ address: address(e.key()), amount: fromStroops(i128(e.val())) }));
 }
 
 function checkArgs(call: EscrowCall, args: xdr.ScVal[], shape: EscrowCodeShape): void {

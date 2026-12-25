@@ -13,12 +13,16 @@ import { ProfileForm, type CountryOption } from "@/components/profile-form";
 import { SettingsSection } from "@/components/settings-section";
 import { DataSection, SessionsSection, WalletSection } from "@/components/settings-panels";
 import { SignedOut } from "@/components/signed-out";
+import { BlockedAccount } from "@/components/workspace/blocked-wallet";
 import { XAccountSection } from "@/components/x-account-section";
+import { XNoticeText } from "@/components/x-notice";
 import { xConfig } from "@/config/env";
-import { COUNTRY_CODES, profilePath, profileTabOf, profileTabPath, settingsSectionOf, type ProfileTab, type SettingsSection as Section } from "@/domain/profile";
+import { db } from "@/db/client";
+import { COUNTRY_CODES, profilePath, profileTabOf, profileTabPath, SETTINGS_TITLES, settingsSectionOf, type ProfileTab, type SettingsSection as Section } from "@/domain/profile";
 import { xOutcomeSchema } from "@/domain/x-connect";
 import { currentUser } from "@/lib/current-user";
 import { formatDate } from "@/lib/format";
+import { blockState, type BlockState } from "@/services/moderation";
 import { mySubmissions, type MySubmissionRow } from "@/services/my-submissions";
 import { getOwnProfile, profileHeader, profileView, xProfileUrl, type OwnProfile, type ProfileHeader, type ProfileView } from "@/services/profile";
 import { xAccountFor } from "@/services/x-account";
@@ -53,25 +57,34 @@ const RECENT = { work: 4, funded: 3 } as const;
  */
 export default async function ProfilePage({ searchParams }: { searchParams: Promise<Search> }) {
   const user = await currentUser();
-  if (!user) return <SignedOut />;
   const params = await searchParams;
+  if (!user) {
+    const outcome = xOutcomeSchema.safeParse(params.x);
+    const said = xNotice(outcome.success ? outcome.data : null, { signedIn: false, connected: false });
+    return (
+      <>
+        {said ? <XNoticeText notice={said} className="mx-auto max-w-[460px] text-[14px]" /> : null}
+        <SignedOut />
+      </>
+    );
+  }
   const tab = profileTabOf(params);
 
   let header: ProfileHeader;
   let body: ReactNode;
   if (tab === "overview") {
-    const view = await profileView(user.pubkey);
+    const [view, block] = await Promise.all([profileView(user.pubkey), blockState(user.pubkey, db)]);
     header = view;
-    body = <Overview view={view} />;
+    body = <Overview view={view} block={block} />;
   } else if (tab === "submissions") {
     const [h, rows] = await Promise.all([profileHeader(user.pubkey), mySubmissions(user.pubkey)]);
     header = h;
     body = <Submissions rows={rows} />;
   } else {
     // Settings reads the profile and the X account anyway: the header is built from those reads.
-    const [profile, x] = await Promise.all([getOwnProfile(user.pubkey), xAccountFor(user.pubkey)]);
+    const [profile, x, block] = await Promise.all([getOwnProfile(user.pubkey), xAccountFor(user.pubkey), blockState(user.pubkey, db)]);
     header = { pubkey: user.pubkey, displayName: profile?.displayName ?? null, xUrl: x ? xProfileUrl(x.xUserId) : null };
-    body = settingsTab({ pubkey: user.pubkey, params, profile, x });
+    body = settingsTab({ pubkey: user.pubkey, params, profile, x, block });
   }
 
   return (
@@ -83,7 +96,8 @@ export default async function ProfilePage({ searchParams }: { searchParams: Prom
   );
 }
 
-function Overview({ view }: { view: ProfileView }) {
+/** `block`: every step of the setup would be refused, and nobody else can open the public page, so its link is not offered to share. */
+function Overview({ view, block }: { view: ProfileView; block: BlockState | null }) {
   const now = new Date();
   const named = view.displayName !== null;
   const work = view.submissions.slice(0, RECENT.work);
@@ -97,7 +111,7 @@ function Overview({ view }: { view: ProfileView }) {
 
   return (
     <div className="space-y-10">
-      {named && view.xUrl !== null ? null : <SetupChecklist named={named} xConnected={view.xUrl !== null} />}
+      {block ? <BlockedAccount reason={block.reason} /> : named && view.xUrl !== null ? null : <SetupChecklist named={named} xConnected={view.xUrl !== null} />}
       {named ? (
         <IdentityCard
           view={view}
@@ -107,7 +121,7 @@ function Overview({ view }: { view: ProfileView }) {
               <Link href={profilePath(view.pubkey)} className={primary}>
                 View public page <span aria-hidden="true">→</span>
               </Link>
-              <ShareButton path={profilePath(view.pubkey)} className={secondary} />
+              {block ? null : <ShareButton path={profilePath(view.pubkey)} className={secondary} />}
             </>
           )}
         />
@@ -150,24 +164,32 @@ function Submissions({ rows }: { rows: MySubmissionRow[] }) {
   );
 }
 
-const SECTION_INTRO: Record<Section, { title: string; lead: string }> = {
-  profile: {
-    title: "Profile",
-    lead: "Your name and bio go on a public page with your approved work, your payouts and the listed campaigns you funded. Telegram, city and country stay private.",
-  },
-  connections: { title: "Connections", lead: "Accounts linked to this wallet. Proofwork pays only for posts written by the connected X account." },
-  wallet: { title: "Wallet and sessions", lead: "The Stellar wallet you signed in with, and where it is signed in." },
-  privacy: { title: "Privacy and data", lead: "What Proofwork keeps about this wallet: download it, or erase your profile." },
+const SECTION_LEAD: Record<Section, string> = {
+  profile:
+    "Your name and bio go on a public page with your approved work, your payouts and the listed campaigns you funded. Telegram, city and country stay private.",
+  connections: "Accounts linked to this wallet. Proofwork pays only for posts written by the connected X account.",
+  wallet: "The Stellar wallet you signed in with, and where it is signed in.",
+  privacy: "What Proofwork keeps about this wallet: download it, or erase your profile.",
 };
 
 /** The Settings tab, called rather than rendered, so the form and the sections are elements of the page itself. One section shows at a time. */
-function settingsTab({ pubkey, params, profile, x }: { pubkey: string; params: Search; profile: OwnProfile | null; x: { xUserId: string; connectedAt: Date } | null }) {
+function settingsTab({ pubkey, params, profile, x, block }: { pubkey: string; params: Search; profile: OwnProfile | null; x: { xUserId: string; connectedAt: Date } | null; block: BlockState | null }) {
   const section = settingsSectionOf(params);
-  const intro = SECTION_INTRO[section];
+  const xOutcome = xOutcomeSchema.safeParse(params.x);
+  const notice = xNotice(xOutcome.success ? xOutcome.data : null, { signedIn: true, connected: x !== null });
   let content: ReactNode;
-  if (section === "profile") {
+  if (block && (section === "profile" || section === "connections")) {
     content = (
+      <>
+        {notice ? <XNoticeText notice={notice} className="text-[14px]" /> : null}
+        <BlockedAccount reason={block.reason} />
+      </>
+    );
+  } else if (section === "profile") {
+    content = (
+      // Another wallet signing in here starts with its own fields, not with what the last one had in them.
       <ProfileForm
+        key={pubkey}
         pubkey={pubkey}
         saved={profile?.displayName != null}
         countries={countryOptions()}
@@ -181,9 +203,7 @@ function settingsTab({ pubkey, params, profile, x }: { pubkey: string; params: S
       />
     );
   } else if (section === "connections") {
-    const xOutcome = xOutcomeSchema.safeParse(params.x);
-    const notice = xNotice(xOutcome.success ? xOutcome.data : null, { signedIn: true, connected: x !== null });
-    content = <XAccountSection connectedSince={x ? formatDate(x.connectedAt) : null} available={xConfig() !== null} notice={notice} />;
+    content = <XAccountSection wallet={pubkey} connectedSince={x ? formatDate(x.connectedAt) : null} available={xConfig() !== null} notice={notice} />;
   } else if (section === "wallet") {
     content = (
       <div className="space-y-5">
@@ -192,13 +212,14 @@ function settingsTab({ pubkey, params, profile, x }: { pubkey: string; params: S
       </div>
     );
   } else {
-    content = <DataSection erased={params.erased === "1"} />;
+    // Every saved profile has a name, so without one nothing is stored. The address alone can be an old one.
+    content = <DataSection erased={params.erased === "1" && profile?.displayName == null} />;
   }
 
   return (
     <div className="grid grid-cols-1 gap-8 lg:grid-cols-[220px_minmax(0,1fr)] lg:gap-12">
       <SettingsNav current={section} />
-      <SettingsSection id={section} title={intro.title} lead={intro.lead}>
+      <SettingsSection id={section} title={SETTINGS_TITLES[section]} lead={SECTION_LEAD[section]}>
         {content}
       </SettingsSection>
     </div>

@@ -30,7 +30,10 @@ export function SiteFooter() {
         </nav>
       </div>
       <p className="mx-auto mt-6 max-w-6xl text-[12.5px] leading-relaxed text-white/55">
-        Independent software, not affiliated with, sponsored or endorsed by the Stellar Development Foundation.{publicEnv.isMainnet ? "" : " Testnet only."}
+        Independent software, not affiliated with, sponsored or endorsed by the Stellar Development Foundation.{publicEnv.isMainnet ? "" : " Testnet only."}{" "}
+        <a href="/third-party-notices.txt" className="underline decoration-white/25 underline-offset-4 transition-colors hover:text-white">
+          Third-party notices
+        </a>
       </p>
     </footer>
   );

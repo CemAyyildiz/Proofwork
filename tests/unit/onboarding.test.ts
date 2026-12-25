@@ -3,17 +3,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { onboardingView } from "@/components/contributor-state";
 import { env } from "@/config/env";
 import { horizonFunderAccountReader } from "@/services/campaign";
-import { horizonFundingSourceReader, horizonTrustlineReader } from "@/services/submission";
+import { horizonFundingSourceReader, horizonReceiverReader } from "@/services/submission";
 import {
   OnboardingError,
   buildChangeTrustXdr,
+  canTake,
   fundWithFriendbot,
+  canBePaid,
   hasUsdcTrustline,
   isSignatureRejection,
   readAccount,
   readFunderAccount,
   readFundingSource,
   submitSignedXdr,
+  usdcRoom,
   walletErrorMessage,
 } from "@/wallet/onboarding";
 import { fakeFetch } from "./fake-fetch";
@@ -39,8 +42,10 @@ const createdBy = (funder: string, account = ADDR) => ({
   account,
 });
 
+/** What a trustline opened without a limit gets, the app's own included. */
+const MAX_LIMIT = "922337203685.4775807";
 const xlm = { asset_type: "native", balance: "10000.0000000" };
-const usdc = (issuer = ISSUER) => ({ asset_type: "credit_alphanum4", asset_code: "USDC", asset_issuer: issuer, balance: "0" });
+const usdc = (issuer = ISSUER) => ({ asset_type: "credit_alphanum4", asset_code: "USDC", asset_issuer: issuer, balance: "0.0000000", limit: MAX_LIMIT, buying_liabilities: "0.0000000" });
 
 function horizonReplying(status: number, body: unknown) {
   const seen: string[] = [];
@@ -54,7 +59,7 @@ function horizonReplying(status: number, body: unknown) {
 describe("readAccount", () => {
   it("reads a ready wallet when a USDC line from the configured issuer exists", async () => {
     const { cfg, seen } = horizonReplying(200, { sequence: "123", balances: [xlm, usdc()] });
-    expect(await readAccount(ADDR, cfg)).toEqual({ kind: "ready" });
+    expect(await readAccount(ADDR, cfg)).toEqual({ kind: "ready", sequence: "123", line: { balance: "0.0000000", limit: MAX_LIMIT, buyingLiabilities: "0.0000000" } });
     expect(seen).toEqual([`${HORIZON}/accounts/${ADDR}`]);
   });
 
@@ -73,6 +78,13 @@ describe("readAccount", () => {
     expect(await readAccount(ADDR, cfg)).toEqual({ kind: "no-trustline", sequence: "7" });
     const ok = horizonReplying(200, { sequence: "7", balances: [xlm, { ...usdc(), is_authorized: true }] });
     expect((await readAccount(ADDR, ok.cfg)).kind).toBe("ready");
+  });
+
+  it("does not take a line for ready that Horizon says too little about", async () => {
+    for (const missing of ["balance", "limit", "buying_liabilities"]) {
+      const { cfg } = horizonReplying(200, { sequence: "7", balances: [xlm, { ...usdc(), [missing]: undefined }] });
+      await expect(readAccount(ADDR, cfg)).rejects.toMatchObject({ kind: "unreachable" });
+    }
   });
 
   it("does not count a USDC line from another issuer", async () => {
@@ -97,6 +109,23 @@ describe("readAccount", () => {
     const { cfg, seen } = horizonReplying(200, {});
     await expect(readAccount("../../evil", cfg)).rejects.toMatchObject({ kind: "rejected" });
     expect(seen).toEqual([]);
+  });
+});
+
+describe("canTake", () => {
+  const line = (balance: string, limit: string, buyingLiabilities = "0.0000000") => ({ balance, limit, buyingLiabilities });
+
+  it("compares the limit with what the line holds and what its buy offers are owed, to the stroop", () => {
+    expect(canTake(line("0.0000000", MAX_LIMIT), "50")).toBe(true);
+    expect(canTake(line("90.0000000", "100.0000000"), "10")).toBe(true);
+    expect(canTake(line("90.0000000", "100.0000000"), "10.0000001")).toBe(false);
+    expect(canTake(line("0.0000000", "100.0000000", "95.0000000"), "10")).toBe(false);
+    expect(canTake(line("0.0000000", "0.0000001"), "1")).toBe(false);
+  });
+
+  it("knows the room that is left, never below zero", () => {
+    expect(usdcRoom(line("90.5000000", "100.0000000", "1.0000000"))).toBe("8.5");
+    expect(usdcRoom(line("100.0000000", "100.0000000", "1.0000000"))).toBe("0");
   });
 });
 
@@ -269,6 +298,23 @@ describe("hasUsdcTrustline", () => {
   });
 });
 
+describe("canBePaid", () => {
+  const holding = (balance: string, limit: string, buying = "0.0000000") =>
+    horizonReplying(200, { sequence: "1", balances: [xlm, { ...usdc(), balance, limit, buying_liabilities: buying }] }).cfg;
+
+  it("needs a USDC line with room for the whole amount", async () => {
+    expect(await canBePaid(ADDR, "1", horizonReplying(404, {}).cfg)).toBe(false);
+    expect(await canBePaid(ADDR, "1", horizonReplying(200, { sequence: "1", balances: [xlm] }).cfg)).toBe(false);
+    expect(await canBePaid(ADDR, "10", holding("0.0000000", "10.0000000"))).toBe(true);
+    expect(await canBePaid(ADDR, "10", holding("0.0000001", "10.0000000"))).toBe(false);
+    expect(await canBePaid(ADDR, "10", holding("0.0000000", "10.0000000", "0.0000001"))).toBe(false);
+  });
+
+  it("says so when Horizon does not answer, instead of calling the wallet unable", async () => {
+    await expect(canBePaid(ADDR, "1", horizonReplying(503, {}).cfg)).rejects.toMatchObject({ kind: "unreachable" });
+  });
+});
+
 describe("default Horizon readers", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -296,7 +342,7 @@ describe("default Horizon readers", () => {
         return { status: 200, body: { sequence: "1", balances: [xlm, usdc(env.USDC_ISSUER)] } };
       }),
     );
-    expect(await horizonTrustlineReader(ADDR)).toBe(true);
+    expect(await horizonReceiverReader(ADDR, "1")).toBe(true);
     expect(seen).toEqual([`${env.HORIZON_URL}/accounts/${ADDR}`]);
   });
 
@@ -385,6 +431,10 @@ describe("buildChangeTrustXdr", () => {
     const op = tx.operations[0] as Operation.ChangeTrust;
     expect(op.type).toBe("changeTrust");
     expect(op.line).toMatchObject({ code: "USDC", issuer: ISSUER });
+    // The highest there is, so the same transaction also makes room on a line whose limit is too low.
+    expect(op.limit).toBe(MAX_LIMIT);
+    // A bid, not a price: the network takes 100 stroops unless its ledgers are full, and then refuses a bid of 100.
+    expect(tx.fee).toBe("10000");
   });
 });
 
@@ -400,6 +450,27 @@ describe("submitSignedXdr", () => {
     expect(new URLSearchParams(body).get("tx")).toBe("AAAA+/=");
   });
 
+  describe("a signature Stellar refuses", () => {
+    const owner = Keypair.random();
+    /** The trustline step of `owner`, as a wallet hands it back. */
+    async function signed(by: Keypair[], networkPassphrase: string = Networks.TESTNET): Promise<string> {
+      const tx = TransactionBuilder.fromXDR(await buildChangeTrustXdr(owner.publicKey(), "4242", { usdcIssuer: ISSUER, networkPassphrase }), networkPassphrase);
+      tx.sign(...by);
+      return tx.toXDR();
+    }
+    const refused = fakeFetch(() => ({ status: 400, body: { extras: { result_codes: { transaction: "tx_bad_auth" } } } }));
+
+    it.each([
+      ["another account's", () => signed([Keypair.random()]), "Your wallet signed with another account than the one connected here. Switch to that account in the wallet and try again."],
+      ["none at all", () => signed([]), "Your wallet signed with another account than the one connected here. Switch to that account in the wallet and try again."],
+      ["for another network", () => signed([owner], Networks.PUBLIC), "Your wallet signed for another network. Switch it to Stellar testnet and try again."],
+      ["the account's own, where it asks for more", () => signed([owner]), "This account asks for more than one signature, which this page cannot collect. Do this step in the wallet you use for shared signing, then check again here."],
+      ["one that cannot be read", async () => "AAAA", "Stellar refused this wallet's signature. Check which account and network the wallet is on, and try again."],
+    ])("%s: names the cause", async (_whose, xdr, says) => {
+      await expect(submitSignedXdr(await xdr(), { horizonUrl: HORIZON, fetch: refused })).rejects.toMatchObject({ kind: "rejected", message: says });
+    });
+  });
+
   it("surfaces Horizon result codes on a rejected transaction", async () => {
     const f = fakeFetch(() => ({ status: 400, body: { extras: { result_codes: { transaction: "tx_failed", operations: ["op_line_full"] } } } }));
     await expect(submitSignedXdr("AAAA", { horizonUrl: HORIZON, fetch: f })).rejects.toThrow("tx_failed, op_line_full");
@@ -408,6 +479,25 @@ describe("submitSignedXdr", () => {
   it.each([{ transaction: "tx_failed", operations: ["op_low_reserve"] }, { transaction: "tx_insufficient_balance" }])("says the wallet needs more XLM for %j", async (result_codes) => {
     const f = fakeFetch(() => ({ status: 400, body: { extras: { result_codes } } }));
     await expect(submitSignedXdr("AAAA", { horizonUrl: HORIZON, fetch: f })).rejects.toThrow(/^This wallet needs more XLM/);
+  });
+
+  it.each([
+    ["tx_insufficient_fee", "Stellar is busy and asks for a higher network fee right now. Nothing was charged. Try again in a few minutes."],
+    ["tx_too_late", "This transaction is no longer valid. Try again and sign the new one within 5 minutes."],
+    ["tx_bad_seq", "This transaction is no longer valid. Try again and sign the new one within 5 minutes."],
+  ])("says what to do on %s, not the code", async (transaction, says) => {
+    const f = fakeFetch(() => ({ status: 400, body: { extras: { result_codes: { transaction } } } }));
+    await expect(submitSignedXdr("AAAA", { horizonUrl: HORIZON, fetch: f })).rejects.toMatchObject({ kind: "rejected", message: says });
+  });
+
+  it("does not call a transaction failed that Stellar may still take", async () => {
+    const answers = [fakeFetch(() => ({ status: 504, body: { title: "Timeout" } })), fakeFetch(() => ({ status: 502, body: {} })), (async () => { throw new TypeError("Load failed"); }) as typeof fetch];
+    for (const f of answers) {
+      await expect(submitSignedXdr("AAAA", { horizonUrl: HORIZON, fetch: f })).rejects.toMatchObject({
+        kind: "unreachable",
+        message: "Stellar has not confirmed the transaction yet. It may still go through, so check again in a minute.",
+      });
+    }
   });
 });
 
@@ -425,15 +515,22 @@ describe("walletErrorMessage", () => {
   it("reads the message of an Error and of a wallet's plain rejection object", () => {
     expect(walletErrorMessage(new Error("boom"))).toBe("boom");
     expect(walletErrorMessage({ code: -1, message: "Freighter is not connected" })).toBe("Freighter is not connected");
-    expect(walletErrorMessage({ code: -1 })).toBe("wallet error");
-    expect(walletErrorMessage("nope")).toBe("wallet error");
+  });
+
+  it("is never empty: a failure without words is still said, and not read as a refusal", () => {
+    for (const silent of [new Error(), new Error(" "), { code: -1 }, { code: -1, message: "" }, "nope", null]) {
+      const said = walletErrorMessage(silent);
+      expect(said).toBe("The wallet gave no answer. Try again.");
+      expect(isSignatureRejection(new Error(said))).toBe(false);
+    }
   });
 });
 
 describe("onboardingView", () => {
   /** X is connected and configured: the wallet check alone decides. */
   const X_OPEN = { connected: true, available: true };
-  const READY = { status: "read", account: { kind: "ready" } } as const;
+  const line = (balance: string, limit = MAX_LIMIT, buyingLiabilities = "0.0000000") => ({ balance, limit, buyingLiabilities });
+  const READY = { status: "read", account: { kind: "ready", sequence: "1", line: line("0.0000000") } } as const;
 
   it("ready wallet: submit enabled, both steps done", () => {
     expect(onboardingView(READY, X_OPEN)).toEqual({ step: "ready", canSubmit: true, activate: "done", trustline: "done" });
@@ -455,6 +552,15 @@ describe("onboardingView", () => {
       activate: "done",
       trustline: "current",
     });
+  });
+
+  it("a line without room for the amount: its limit is the current step, submit disabled", () => {
+    const check = { status: "read", account: { kind: "ready", sequence: "1", line: line("95.0000000", "100.0000000") } } as const;
+    expect(onboardingView(check, X_OPEN, "10")).toEqual({ step: "no-room", canSubmit: false, activate: "done", trustline: "current" });
+    expect(onboardingView(check, X_OPEN, "5").step).toBe("ready");
+    // Without an amount only a line that can take nothing at all is in the way.
+    expect(onboardingView(check, X_OPEN).step).toBe("ready");
+    expect(onboardingView({ status: "read", account: { kind: "ready", sequence: "1", line: line("100.0000000", "100.0000000") } }, X_OPEN).step).toBe("no-room");
   });
 
   it("Horizon down or still checking: no submit allowed", () => {

@@ -17,7 +17,7 @@ beforeAll(() => {
   vi.stubEnv("SESSION_SECRET", "s".repeat(43));
 });
 
-const { bindXAccount, unbindXAccount, xAccountFor, xLinkWalletCount } = await import("@/services/x-account");
+const { bindXAccount, otherWalletsOfX, unbindXAccount, xAccountFor } = await import("@/services/x-account");
 const { createSubmission } = await import("@/services/submission");
 const { reviewQueue } = await import("@/services/review");
 
@@ -127,17 +127,17 @@ describe("unbindXAccount", () => {
   });
 
   it.each([
-    ["pending", {}],
-    ["appealed", { status: "appealed" as const }],
-    ["decided on an open campaign", { status: "decided" as const }],
-    ["removed from X but not withdrawn", { postRemovedAt: new Date() }],
-    ["failed on an open campaign with its appeal unused", { status: "rejected" as const }],
-  ])("in flight (%s): refuses, names the campaign, and keeps the binding and history open", async (_label, fields) => {
+    ["pending", {}, "is in review"],
+    ["appealed", { status: "appealed" as const }, "is in review"],
+    ["decided on an open campaign", { status: "decided" as const }, "has passed"],
+    ["removed from X but not withdrawn", { postRemovedAt: new Date() }, "is in review"],
+    ["failed on an open campaign with its appeal unused", { status: "rejected" as const }, "can still get its re-review"],
+  ])("in flight (%s): refuses, names the campaign and the reason, and keeps the binding and history open", async (_label, fields, why) => {
     await bindXAccount(WALLET_A, X1, conn);
     await addSubmission(WALLET_A, fields);
     await expect(unbindXAccount({ pubkey: WALLET_A }, conn)).rejects.toMatchObject({
       code: "CONFLICT",
-      message: "You have a submission in review or awaiting payout in Campaign 1",
+      message: `Your post in Campaign 1 ${why}. You can disconnect X once that campaign is closed`,
     });
     expect(await xAccountFor(WALLET_A, conn)).toMatchObject({ xUserId: X1 });
     expect((await history())[0]?.unlinkedAt).toBeNull();
@@ -196,20 +196,25 @@ describe("unbindXAccount", () => {
   });
 });
 
-describe("xLinkWalletCount", () => {
+describe("otherWalletsOfX", () => {
+  const others = async (xUserId: string | null, contributorPubkey: string) => (await otherWalletsOfX([{ id: "s", xUserId, contributorPubkey }], conn)).get("s");
+
   it("counts each other wallet once, never the one asked about", async () => {
-    expect(await xLinkWalletCount(X1, WALLET_C, conn)).toBe(0);
+    expect(await others(X1, WALLET_C)).toBe(0);
     await bindXAccount(WALLET_A, X1, conn);
-    expect(await xLinkWalletCount(X1, WALLET_A, conn)).toBe(0);
+    expect(await others(X1, WALLET_A)).toBe(0);
     await unbindXAccount({ pubkey: WALLET_A }, conn);
     await bindXAccount(WALLET_B, X1, conn);
     await unbindXAccount({ pubkey: WALLET_B }, conn);
     await bindXAccount(WALLET_A, X1, conn);
     await unbindXAccount({ pubkey: WALLET_A }, conn);
     await bindXAccount(WALLET_C, X1, conn);
-    expect(await xLinkWalletCount(X1, WALLET_C, conn)).toBe(2);
-    expect(await xLinkWalletCount(X1, WALLET_A, conn)).toBe(2);
-    expect(await xLinkWalletCount("222", WALLET_C, conn)).toBe(0);
+    expect(await others(X1, WALLET_C)).toBe(2);
+    expect(await others(X1, WALLET_A)).toBe(2);
+    expect(await others("222", WALLET_C)).toBe(0);
+    // A submission from before X accounts were connected has none on record.
+    expect(await others(null, WALLET_A)).toBe(0);
+    expect(await otherWalletsOfX([], conn)).toEqual(new Map());
   });
 });
 
@@ -222,7 +227,7 @@ describe("review queue", () => {
     const rebound = await addSubmission(WALLET_B);
     const fresh = await addSubmission(WALLET_C, { xUserId: "222" });
     const legacy = await addSubmission(Keypair.random().publicKey(), { xUserId: null });
-    const counts = new Map((await reviewQueue(conn, new Set())).map((q) => [q.submissionId, q.xOtherWallets]));
+    const counts = new Map((await reviewQueue({ pubkey: "G_ANY_REVIEWER" }, conn, new Set())).map((q) => [q.submissionId, q.xOtherWallets]));
     expect(counts).toEqual(
       new Map([
         [rebound, 1],

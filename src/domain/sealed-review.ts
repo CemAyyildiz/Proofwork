@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { evaluate, reasonCodeSchema, RUBRIC_VERSION, signalsSchema, validateReason, type ReasonCode, type Signals } from "./rubric";
+import type { SealedReview } from "@/db/schema";
+import { evaluate, reasonCodeSchema, RUBRIC_VERSION, signalsSchema, validateReason } from "./rubric";
 
 export const sealedAssessmentSchema = z
   .object({
@@ -48,8 +49,29 @@ export function assessmentsAgree(left: SealedAssessment, right: SealedAssessment
   return assessmentOutcome(left) === assessmentOutcome(right);
 }
 
-export interface FinalAssessmentInput {
-  signals: Signals;
-  reasonCode: ReasonCode;
-  note: string;
+/** How long after the deadline a founder-sealed submission without a round still waits for one. Only the campaign's creator can open it, so skipping it must not pay off at once. */
+export const SEALED_GRACE_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * Whether an undecided submission of a founder-sealed campaign can no longer
+ * be judged, so that it stops holding up the places and the close. A
+ * submission gets one round only. After the campaign's deadline it is over
+ * when that round expired, was never opened before its commit deadline, or
+ * was open and nobody revealed in time; with no round at all, once the grace
+ * period has passed. It does not ask whether the feature is switched on.
+ */
+export function sealedReviewLapsed(deadlineAt: Date, round: Pick<SealedReview, "status" | "commitDeadline" | "revealDeadline"> | null, now: Date): boolean {
+  const passed = (d: Date) => d.getTime() <= now.getTime();
+  if (!passed(deadlineAt)) return false;
+  if (round === null) return now.getTime() - deadlineAt.getTime() >= SEALED_GRACE_MS;
+  switch (round.status) {
+    case "expired":
+      return true;
+    case "draft":
+      return passed(round.commitDeadline);
+    case "open":
+      return passed(round.revealDeadline);
+    default:
+      return false;
+  }
 }

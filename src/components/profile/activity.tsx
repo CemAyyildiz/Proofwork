@@ -1,10 +1,12 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { amount, netOfFee } from "@/components/site/amount";
+import { STAGE_LABEL, type Stage } from "@/components/contributor-state";
+import { amount } from "@/components/site/amount";
 import { cx } from "@/components/ui/cx";
 import { HashChip } from "@/components/ui/hash-chip";
 import { ax, Label } from "@/components/workspace/kit";
 import { publicEnv } from "@/config/public-env";
+import { netOfFee } from "@/escrow/amount";
 import { formatDateShort, formatDay, formatUsdc, truncateMiddle } from "@/lib/format";
 import type { RecentPayout } from "@/services/public-directory";
 import type { ApprovedSubmission, FundedCampaign } from "@/services/profile";
@@ -47,8 +49,11 @@ export function NetAmount({ gross, className }: { gross: string; className?: str
 const STANDING: Record<Exclude<ApprovedSubmission["standing"], "paid">, string> = {
   waiting: "Payout not released yet",
   eligible: "Eligible for a prize",
+  held: "On hold: nothing new can be paid now",
   "no-prize": "Passed review, no prize",
   unpaid: "The campaign closed without paying this post",
+  settled: "Not paid: settled in a dispute",
+  unrecorded: "Released or settled on the escrow, not recorded here",
 };
 
 /**
@@ -145,9 +150,16 @@ export function PayoutLedger({ payouts }: { payouts: RecentPayout[] }) {
   );
 }
 
+function payoutsLine({ paid, unrecorded }: FundedCampaign, closed: boolean): string {
+  const some = (n: number) => `${n} ${n === 1 ? "payout" : "payouts"}`;
+  if (unrecorded > 0) return paid > 0 ? `${some(paid)} released, ${unrecorded} not recorded` : `${some(unrecorded)} not recorded`;
+  return paid > 0 ? `${some(paid)} released` : closed ? "No payouts" : "No payouts yet";
+}
+
 /** A campaign the wallet funded, on paper: its budget, when it was funded, what has been paid from it and whether the rest went back. */
 export function FundedCard({ c, now }: { c: FundedCampaign; now: Date }) {
-  const state = c.closedAt || c.remainderTxHash ? "Closed" : c.deadlineAt.getTime() <= now.getTime() ? "Deadline passed" : "Open";
+  const closed = c.closedAt !== null || c.remainderTxHash !== null;
+  const stage: Stage = closed ? "closed" : c.deadlineAt.getTime() <= now.getTime() ? "ended" : c.paused ? "paused" : "open";
   return (
     <li data-surface="paper" className="relative min-w-0 rounded-[24px] bg-paper p-5 text-paper-ink sm:p-6">
       <div className="flex items-center justify-between gap-3">
@@ -157,9 +169,9 @@ export function FundedCard({ c, now }: { c: FundedCampaign; now: Date }) {
             {formatDay(c.fundedAt)}
           </time>
         </p>
-        <span className={cx("inline-flex h-6 items-center gap-1.5 rounded-full px-2.5 font-mono text-[10.5px] font-semibold uppercase tracking-[0.12em]", state === "Open" ? "bg-black text-accent" : "bg-black/[0.07] text-black/60")}>
+        <span className={cx("inline-flex h-6 items-center gap-1.5 rounded-full px-2.5 font-mono text-[10.5px] font-semibold uppercase tracking-[0.12em]", stage === "open" ? "bg-black text-accent" : "bg-black/[0.07] text-black/60")}>
           <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
-          {state}
+          {STAGE_LABEL[stage]}
         </span>
       </div>
       <Link href={`/c/${c.slug}`} className="mt-3 block rounded-sm font-display text-[1.45rem] leading-[1.02] [overflow-wrap:anywhere] hover:underline" style={{ fontVariationSettings: ax(88, 800) }}>
@@ -169,7 +181,7 @@ export function FundedCard({ c, now }: { c: FundedCampaign; now: Date }) {
         <span>
           <span className="font-semibold text-black">{formatUsdc(c.budget)}</span> budget
         </span>
-        <span>{c.paid === 0 ? "No payouts yet" : `${c.paid} ${c.paid === 1 ? "payout" : "payouts"} released`}</span>
+        <span>{payoutsLine(c, closed)}</span>
         {c.remainderTxHash ? (
           <a href={publicEnv.explorerTxUrl(c.remainderTxHash)} target="_blank" rel="noreferrer" className="inline-flex min-h-11 items-center font-semibold text-black underline decoration-black/25 underline-offset-4 hover:decoration-black sm:min-h-0">
             Closed · remainder returned <span aria-hidden="true">&nbsp;↗</span>

@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { evaluate, MAX_SIGNAL_SECONDS, PASS_THRESHOLD, REASON_LABELS, reasonCodeSchema, reasonLabel, RUBRIC_VERSION, secondsPerSignalSchema, SIGNALS, validateReason, type Signals } from "@/domain/rubric";
+import { DISCLOSURE } from "@/domain/disclosure";
+import { DISCLOSURE_GUIDANCE, evaluate, MAX_SIGNAL_SECONDS, PASS_THRESHOLD, REASON_LABELS, reasonCodeSchema, reasonLabel, RUBRIC_VERSION, secondsPerSignalSchema, SIGNALS, validateReason, type Signals } from "@/domain/rubric";
 import { ledgerKey } from "@/ledger/canonical";
 
 const allPass: Signals = {
@@ -61,6 +62,13 @@ describe("rubric", () => {
     expect(guided.map((s) => s.id)).toEqual(["account_genuine", "content_original", "single_account"]);
     const missing = guided.map((s) => `*Rubric v2: ${s.v2Guidance}*`).filter((t) => !doc.includes(t));
     expect(missing, `not verbatim in the README rubric: ${missing.join(" / ")}`).toEqual([]);
+  });
+
+  it("tells the reviewer what contributors are told about labelling the post, and that a missing label changes no answer by itself", () => {
+    expect(DISCLOSURE_GUIDANCE).toContain(DISCLOSURE);
+    expect(DISCLOSURE_GUIDANCE).toContain("A missing label is a reason to answer no only when the brief asks for one.");
+    // The README guide quotes it under signal 4; once there, it must be this text.
+    expect(readDoc()).toContain(`*${DISCLOSURE_GUIDANCE}*`);
   });
 
   it("labels every reason code and passes an unknown code through", () => {

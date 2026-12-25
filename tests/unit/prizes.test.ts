@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allEqual, describePrizes, equalSplit, largestPrize, MAX_PRIZES, ordinal, prizeFor, prizeSum } from "@/domain/prizes";
+import { allEqual, describePrizes, equalSplit, largestPrize, MAX_PRIZES, ordinal, prizeFor, prizeSum, shortfall } from "@/domain/prizes";
 
 describe("prizes", () => {
   it("adds up and picks the largest in stroops", () => {
@@ -24,6 +24,23 @@ describe("prizes", () => {
     expect(equalSplit("", 3)).toEqual([]);
     expect(equalSplit("100", 0)).toEqual([]);
     expect(equalSplit("100", MAX_PRIZES + 1)).toEqual([]);
+  });
+
+  it("says when the budget cannot pay them all, also when Trustless Work cuts it a stroop short", () => {
+    expect(shortfall("100", ["50", "30", "20"])).toBeNull();
+    expect(shortfall("100", ["50", "30", "20.0000001"])).toBe("the prizes add up to more than the budget");
+    // 0.41 × 10^7 is 4099999.9999999995 in floating point; 0.21 and 0.2 come out whole.
+    expect(shortfall("0.41", ["0.21", "0.2"])).toMatch(/^make the budget 0\.01 USDC larger: .*0\.0000001 USDC short.*last prize/);
+    expect(shortfall("0.42", ["0.21", "0.2"])).toBeNull();
+    // One prize as large as the budget is cut exactly as the budget is.
+    expect(shortfall("0.41", ["0.41"])).toBeNull();
+    expect(shortfall("0.41", ["0.25"])).toBeNull();
+  });
+
+  it("no whole budget is refused for that, however it is split", () => {
+    for (let budget = 1; budget <= 300; budget++) {
+      for (let winners = 1; winners <= MAX_PRIZES; winners++) expect(shortfall(String(budget), equalSplit(String(budget), winners)), `${budget} between ${winners}`).toBeNull();
+    }
   });
 
   it("names places in English", () => {

@@ -6,7 +6,7 @@ import { jsonRoute, parseRouteId } from "@/lib/http";
 import { enforce, limiters } from "@/lib/ratelimit";
 import { canManageCampaign } from "@/services/access";
 import { getCampaignById } from "@/services/campaign";
-import { MAX_PRIZES } from "@/domain/prizes";
+import { MAX_PLACES } from "@/domain/prizes";
 import { approveForPayout, approveWinners, confirmClose, confirmReleaseOp, prepareClose, prepareReleaseOp } from "@/services/payout";
 
 export const runtime = "nodejs";
@@ -26,9 +26,9 @@ const submissionIds = z
  * prize list and answers a reused place as a conflict.
  */
 const winners = z
-  .array(z.object({ submissionId: z.string().min(1).max(64), place: z.number().int().min(1).max(MAX_PRIZES) }))
+  .array(z.object({ submissionId: z.string().min(1).max(64), place: z.number().int().min(1).max(MAX_PLACES) }))
   .min(1)
-  .max(MAX_PRIZES)
+  .max(MAX_PLACES)
   .refine((ws) => new Set(ws.map((w) => w.submissionId)).size === ws.length, "duplicate submission id");
 
 const schema = z.discriminatedUnion("action", [
@@ -46,18 +46,19 @@ const schema = z.discriminatedUnion("action", [
 ]);
 
 /**
- * Final approval, release and close, for the campaign's owner with the funder
- * role or, without it, for the owner of a funded campaign (`canManageCampaign`):
- * a funder whose access was revoked can still pay out and close what it
- * already funded, and nothing else. Every service below checks ownership
- * again. Create, deploy and fund keep the role gate.
+ * Final approval and release, for the campaign's owner with the funder role
+ * or, without it, for the owner of a funded campaign (`canManageCampaign`):
+ * a funder whose access was revoked can still pay out what it already funded.
+ * A close needs no role: it brings money back, also what somebody sent to an
+ * escrow that was never funded. Every service below checks ownership again.
+ * Create, deploy and fund keep the role gate.
  */
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }): Promise<Response> {
   const { id: rawId } = await ctx.params;
   return jsonRoute(schema, async (input) => {
     const id = parseRouteId(rawId);
     const user = await requireUser(id);
-    await enforce(limiters.payout, `payout:${user.pubkey}`);
+    await (input.action === "prepare" ? enforce(limiters.payoutPrepare, `payout-prepare:${user.pubkey}`) : enforce(limiters.payout, `payout:${user.pubkey}`));
     const c = await getCampaignById(id);
     if (!c) throw AppError.notFound("campaign");
     const rewardAction = input.action === "approve" || (input.action === "prepare" && input.kind === "release") || (input.action === "submit" && input.kind === "release");
@@ -65,15 +66,20 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       if (!c.releaseSignerPubkey || user.pubkey !== c.releaseSignerPubkey) {
         throw AppError.forbidden("founder-sealed rewards require the configured founder wallet");
       }
-    } else if (!canManageCampaign(c, user)) {
-      throw AppError.forbidden(c.funderPubkey === user.pubkey ? "requires funder role" : "not the funder of this campaign");
+    } else if (c.funderPubkey !== user.pubkey) {
+      throw AppError.forbidden("not the funder of this campaign");
+    } else if (rewardAction && !canManageCampaign(c, user)) {
+      throw AppError.forbidden("requires funder role");
     }
     const escrow = getEscrow();
     switch (input.action) {
-      case "approve":
-        return input.winners
-          ? approveWinners(id, input.winners, user, escrow, undefined, undefined, { dryRun: input.dryRun ?? false })
-          : approveForPayout(id, input.submissionIds ?? [], user, escrow, undefined, undefined, { dryRun: input.dryRun ?? false });
+      case "approve": {
+        const { winners: picks, submissionIds = [], dryRun = false } = input;
+        await enforce(limiters.payoutPosts, `payout-posts:${user.pubkey}`, undefined, (picks ?? submissionIds).length);
+        return picks
+          ? approveWinners(id, picks, user, escrow, undefined, undefined, { dryRun })
+          : approveForPayout(id, submissionIds, user, escrow, undefined, undefined, { dryRun });
+      }
       case "prepare":
         return input.kind === "close" ? { ops: [await prepareClose(id, user, escrow)] } : { ops: await prepareReleaseOp(id, input.submissionIds, user, escrow) };
       case "submit": {

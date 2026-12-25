@@ -2,7 +2,10 @@
 
 import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 import { truncateMiddle } from "@/lib/format";
-import { sha256Hex } from "@/components/hash-check";
+import { sealFor, sha256Hex } from "@/components/hash-check";
+import { readDecisionTx } from "@/components/onchain-read";
+import { publicEnv } from "@/config/public-env";
+import { checkOnChain, onchainWords, type OnchainResult } from "@/domain/onchain-check";
 import { Button } from "@/components/ui/button";
 import { cx } from "@/components/ui/cx";
 import { useReducedMotion } from "@/components/use-reduced-motion";
@@ -30,14 +33,16 @@ function highlight(json: string): ReactNode[] {
 
 /**
  * Hashes a real decision record in the browser when the section enters view,
- * and compares it with the memo of the transaction that carries it: the
- * recorded run on testnet, the latest decision on mainnet.
+ * compares it with the recorded hash, then reads the transaction from Stellar
+ * and says "on chain" only when that agrees: the recorded run on testnet, the
+ * latest decision on mainnet.
  */
 export function VerifyPlayground({ record }: { record: LandingEvidence["record"] }) {
   const reduce = useReducedMotion();
   const [ref, seen] = useSeen<HTMLDivElement>();
   const [hex, setHex] = useState<string | null>(null);
   const [shown, setShown] = useState(0);
+  const [chain, setChain] = useState<OnchainResult | null>(null);
   const [busy, setBusy] = useState(false);
   const runRef = useRef(0);
 
@@ -47,6 +52,7 @@ export function VerifyPlayground({ record }: { record: LandingEvidence["record"]
     setBusy(true);
     setHex(null);
     setShown(0);
+    setChain(null);
     const h = await sha256Hex(record.canonicalJson);
     if (!live()) return;
     setHex(h);
@@ -57,6 +63,9 @@ export function VerifyPlayground({ record }: { record: LandingEvidence["record"]
         if (!live()) return;
         setShown(i);
       }
+    const read = await readDecisionTx(publicEnv.horizonUrl, record.txHash);
+    if (!live()) return;
+    setChain(checkOnChain({ txHash: record.txHash, canonicalJson: record.canonicalJson, hash: h, accounts: record.accounts, networkPassphrase: publicEnv.networkPassphrase }, read));
     setBusy(false);
   }
 
@@ -73,7 +82,8 @@ export function VerifyPlayground({ record }: { record: LandingEvidence["record"]
   }, [seen]);
 
   const done = hex !== null && shown >= hex.length;
-  const match = done && hex === record.memoHash;
+  const seal = done ? sealFor(hex, record.memoHash, chain) : null;
+  const match = seal?.tone === "pass";
 
   return (
     <div ref={ref}>
@@ -81,13 +91,13 @@ export function VerifyPlayground({ record }: { record: LandingEvidence["record"]
         {highlight(record.canonicalJson)}
       </pre>
       <div className="mt-4 grid gap-2.5">
-        <HashRow label="Computed in your browser" state={done ? (match ? "match" : "mismatch") : "idle"}>
+        <HashRow label="Computed in your browser" state={done ? (hex === record.memoHash ? "match" : "mismatch") : "idle"}>
           {hex ? hex.slice(0, shown) : "—"}
         </HashRow>
         <HashRow
           label={
             <>
-              Memo on Stellar <span className="normal-case tracking-normal">(tx {truncateMiddle(record.txHash, 6, 6)})</span>
+              Recorded hash <span className="normal-case tracking-normal">(tx {truncateMiddle(record.txHash, 6, 6)})</span>
             </>
           }
           state="idle"
@@ -96,8 +106,8 @@ export function VerifyPlayground({ record }: { record: LandingEvidence["record"]
         </HashRow>
       </div>
       <div className="mt-[18px] flex flex-wrap items-center gap-x-4 gap-y-3">
-        <Button onClick={() => void run(() => true)} busy={busy} busyLabel="Hashing…">
-          Recompute SHA-256
+        <Button onClick={() => void run(() => true)} busy={busy} busyLabel="Checking…">
+          Check again
         </Button>
         <a
           href={record.href}
@@ -113,9 +123,12 @@ export function VerifyPlayground({ record }: { record: LandingEvidence["record"]
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" className="animate-pop stroke-current" aria-hidden="true">
                 {match ? <path d="M5 12l5 5L20 7" /> : <path d="M6 6l12 12M18 6 6 18" />}
               </svg>
-              {match ? "Hash matches the on-chain memo" : "Does not match the recorded hash"}
+              {seal?.title}
             </>
           ) : null}
+        </p>
+        <p className="w-full text-[13px] leading-relaxed text-white/60 [overflow-wrap:anywhere]">
+          {done ? (chain ? onchainWords(chain).detail : "Reading the transaction from Stellar…") : null}
         </p>
       </div>
     </div>

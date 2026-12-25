@@ -3,13 +3,15 @@ Sealed dual review (experimental)
 
 Proofwork can optionally bind one pending submission to exactly two reviewers: the configured founder wallet and the campaign's original creator wallet. A Sub Rosa Core v2 ReceiptOnly round keeps their independent rubric v2 assessments sealed until a shared Drand reveal boundary. The feature is additive and off by default.
 
+Status: an experiment on Stellar testnet. It is refused on mainnet and not available for new campaigns while it is being reworked. The rounds were run by a script; a round has not been completed in the app's own pages.
+
 Enable on a preview deployment
 ------------------------------
 
 1. Create a Neon preview branch; do not point this branch at the production database.
 2. Set DATABASE_URL to the preview branch and run `corepack pnpm db:migrate`.
 3. Set SEALED_DUAL_REVIEW_ENABLED=true and SEALED_REVIEW_ADMIN_PUBKEY to the founder's external wallet. The public key must not match any backend-held signing key.
-4. Deploy the preview. Create a new campaign and select Founder-sealed review before its escrow is deployed.
+4. Deploy the preview. Create a new campaign and select Founder-sealed review before its escrow is deployed. While the review is being reworked the app refuses this step (createCampaign in src/services/campaign.ts).
 5. Fund that new escrow, then connect the campaign creator wallet at /review/sealed and open the round. There are no reviewer address fields: Proofwork derives the pair from trusted configuration and the immutable campaign creator.
 
 Migrations 0007 and 0008 add the sealed review tables and replay protection. Migration 0009 adds a founder-sealed flag and the escrow release-signer public key to campaigns. Both default to the legacy behavior, so existing campaigns and deployed escrows are not rewritten.
@@ -44,4 +46,4 @@ The harness creates three fresh testnet accounts (founder, campaign creator, and
 
 The Trustless Work authorization model is additionally covered by adapter/service tests: a founder-sealed deployment records the external founder as releaseSigner; creator and unrelated payout requests are refused; and a direct creator-signed release attempted against the escrow model fails before the founder-signed release succeeds. A live Trustless Work testnet run requires TW_API_KEY plus a funded testnet-USDC account and must never target a production escrow.
 
-The committed run is recorded in docs/evidence/sub-rosa-sealed-dual-review-testnet.json.
+The committed run of 2026-11-07 is recorded in docs/evidence/sub-rosa-sealed-dual-review-testnet.json. Its value proofworkPinsFirstCommitment was written by the script and not measured, and the script no longer prints it: the rule itself is in src/services/sealed-review.ts, which refuses a reveal or a receipt whose commitment differs from the first one recorded.

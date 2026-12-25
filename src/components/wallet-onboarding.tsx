@@ -15,6 +15,7 @@ import {
   isSignatureRejection,
   readAccount,
   submitSignedXdr,
+  usdcRoom,
   walletErrorMessage,
 } from "@/wallet/onboarding";
 
@@ -29,30 +30,31 @@ const horizon = { horizonUrl: publicEnv.horizonUrl, usdcIssuer: publicEnv.usdcIs
  * contributor's wallet signs the trustline and Proofwork never pays or signs
  * for it. The form also stays locked until the X gate is open (see
  * `onboardingView`). The server re-checks the trustline and the X account on
- * submit.
+ * submit. `amount`: the most this campaign can pay the wallet.
  */
-export function WalletOnboarding({ campaignSlug, address, x }: { campaignSlug: string; address: string; x: XGate }) {
-  return <WalletSetup campaignSlug={campaignSlug} address={address} x={x} />;
+export function WalletOnboarding({ campaignSlug, address, x, amount }: { campaignSlug: string; address: string; x: XGate; amount?: string | undefined }) {
+  return <WalletSetup campaignSlug={campaignSlug} address={address} x={x} amount={amount} />;
 }
 
 /**
  * The same set-up for a wallet that is owed money and can no longer take it,
- * because its USDC trustline was removed after the post was submitted. Shows
- * nothing while the wallet is fine or could not be read.
+ * because its USDC trustline was removed after the post was submitted or has
+ * no room left for `amount`. Shows nothing while the wallet is fine or could
+ * not be read.
  */
-export function PayoutWallet({ address }: { address: string }) {
-  return <WalletSetup campaignSlug={null} address={address} x={{ connected: true, available: true }} />;
+export function PayoutWallet({ address, amount }: { address: string; amount?: string | undefined }) {
+  return <WalletSetup campaignSlug={null} address={address} x={{ connected: true, available: true }} amount={amount} />;
 }
 
 /** `campaignSlug` null: a payout is ahead, so there is no form and only a wallet that needs something shows. */
-function WalletSetup({ campaignSlug, address, x }: { campaignSlug: string | null; address: string; x: XGate }) {
+function WalletSetup({ campaignSlug, address, x, amount }: { campaignSlug: string | null; address: string; x: XGate; amount: string | undefined }) {
   const [check, setCheck] = useState<WalletCheck>({ status: "checking" });
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
   const [cancelled, setCancelled] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const [same, setSame] = useState(false);
-  const [trustTx, setTrustTx] = useState<string | null>(null);
+  const [trustTx, setTrustTx] = useState<{ hash: string; raised: boolean } | null>(null);
   const seq = useRef(0);
   const busyRef = useRef<Busy>(null);
 
@@ -68,6 +70,11 @@ function WalletSetup({ campaignSlug, address, x }: { campaignSlug: string | null
     if (mine === seq.current) setCheck(next);
     return next;
   }, [address]);
+
+  const view = onboardingView(check, x, amount);
+  // The line is there and too full: the same transaction raises its limit.
+  const raising = view.step === "no-room";
+  const room = check.status === "read" && check.account.kind === "ready" ? usdcRoom(check.account.line) : "0";
 
   /** Pressed by hand: says that it is looking, and when nothing changed, that too. */
   async function checkAgain() {
@@ -125,7 +132,7 @@ function WalletSetup({ campaignSlug, address, x }: { campaignSlug: string | null
 
   const addTrustline = () =>
     run("sign", async () => {
-      if (check.status !== "read" || check.account.kind !== "no-trustline") return;
+      if (check.status !== "read" || check.account.kind === "no-account" || view.trustline !== "current") return;
       const xdr = await buildChangeTrustXdr(address, check.account.sequence, {
         usdcIssuer: publicEnv.usdcIssuer,
         networkPassphrase: publicEnv.networkPassphrase,
@@ -133,21 +140,25 @@ function WalletSetup({ campaignSlug, address, x }: { campaignSlug: string | null
       const signed = await signTransaction(address, xdr);
       setBusy("submit");
       busyRef.current = "submit";
-      setTrustTx(await submitSignedXdr(signed, { horizonUrl: publicEnv.horizonUrl }));
+      setTrustTx({ hash: await submitSignedXdr(signed, { horizonUrl: publicEnv.horizonUrl }), raised: raising });
     });
-
-  const view = onboardingView(check, x);
 
   const notes = (
     <>
-      {cancelled ? <p className="mt-3 text-[12.5px] text-white/55">Signature cancelled in your wallet. Nothing was sent.</p> : null}
+      {cancelled ? (
+        <p role="status" className="mt-3 text-[12.5px] text-white/55">
+          Signature cancelled in your wallet. Nothing was sent.
+        </p>
+      ) : null}
       {same && !rechecking && view.step !== "ready" ? (
         <p role="status" className="mt-3 text-[12.5px] text-white/65">
           {view.step === "unreachable"
             ? "Still no answer from Stellar. Try again in a moment."
             : view.activate === "current"
               ? "Not active yet. A payment to a new wallet shows up within a few seconds of being sent."
-              : "No USDC trustline on this wallet yet."}
+              : raising
+                ? "The limit is still too low."
+                : "No USDC trustline on this wallet yet."}
         </p>
       ) : null}
       {error ? (
@@ -168,6 +179,7 @@ function WalletSetup({ campaignSlug, address, x }: { campaignSlug: string | null
               A Stellar account opens once it holds XLM. Send at least 2 XLM to this wallet&apos;s address from an exchange or another
               wallet: 1 XLM opens the account, 0.5 XLM is held by the USDC trustline, the rest pays network fees.
             </Sub>
+            {view.activate === "current" ? <HashChip className="mt-2.5" value={address} head={4} tail={4} /> : null}
             {view.activate === "current" ? (
               <Button variant="secondary" size="sm" className="mt-2.5" busy={rechecking} busyLabel="Checking…" disabled={busy !== null} onClick={() => void checkAgain()}>
                 Sent it? Check again
@@ -187,8 +199,12 @@ function WalletSetup({ campaignSlug, address, x }: { campaignSlug: string | null
         )}
       </Node>
       <Node state={view.trustline} n={2}>
-        Add USDC trustline
-        <Sub>Lets this wallet hold USDC. Your wallet signs it; the network fee is paid in XLM.</Sub>
+        {raising ? "Raise the USDC limit" : "Add USDC trustline"}
+        <Sub>
+          {raising
+            ? `Its trustline has room for ${room} USDC${amount === undefined ? "" : `, and up to ${amount} USDC is to come`}. Your wallet signs the highest limit; the network fee is paid in XLM.`
+            : "Lets this wallet hold USDC. Your wallet signs it; the network fee is paid in XLM."}
+        </Sub>
         {view.trustline === "current" ? (
           <div className="mt-2.5 flex flex-wrap items-center gap-3">
             <Button
@@ -198,15 +214,15 @@ function WalletSetup({ campaignSlug, address, x }: { campaignSlug: string | null
               disabled={busy !== null}
               onClick={() => void addTrustline()}
             >
-              Add USDC trustline
+              {raising ? "Raise the USDC limit" : "Add USDC trustline"}
             </Button>
             <button
               type="button"
               disabled={busy !== null || rechecking}
               onClick={() => void checkAgain()}
-              className="rounded-sm text-[12.5px] text-white/55 underline decoration-white/25 underline-offset-4 hover:text-white disabled:opacity-35"
+              className="min-h-11 rounded-sm text-left text-[12.5px] text-white/55 underline decoration-white/25 underline-offset-4 hover:text-white disabled:opacity-35"
             >
-              {rechecking ? "Checking…" : "Added it in your wallet? Check again"}
+              {rechecking ? "Checking…" : `${raising ? "Raised" : "Added"} it in your wallet? Check again`}
             </button>
           </div>
         ) : null}
@@ -222,7 +238,7 @@ function WalletSetup({ campaignSlug, address, x }: { campaignSlug: string | null
   const said =
     view.step === "ready"
       ? trustTx
-        ? "USDC trustline added. This wallet can receive USDC."
+        ? `${trustTx.raised ? "USDC limit raised" : "USDC trustline added"}. This wallet can receive USDC.`
         : "This wallet can receive USDC."
       : view.step === "checking"
         ? `Checking your wallet on ${publicEnv.networkName}.`
@@ -232,7 +248,9 @@ function WalletSetup({ campaignSlug, address, x }: { campaignSlug: string | null
             ? "Wallet set-up is next, after X."
             : view.activate === "current"
               ? "This wallet can't receive USDC yet. Step 1: activate the account."
-              : "Account active. Next, add the USDC trustline.";
+              : raising
+                ? "This wallet can't receive the full amount yet. Raise its USDC limit."
+                : "Account active. Next, add the USDC trustline.";
   const live = (
     <p role="status" aria-live="polite" className="sr-only">
       {said}
@@ -248,8 +266,8 @@ function WalletSetup({ campaignSlug, address, x }: { campaignSlug: string | null
           {live}
           {trustTx ? (
             <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-white/55">
-              <span className="text-pass">USDC trustline added</span>
-              <HashChip value={trustTx} href={publicEnv.explorerTxUrl(trustTx)} />
+              <span className="text-pass">{trustTx.raised ? "USDC limit raised" : "USDC trustline added"}</span>
+              <HashChip value={trustTx.hash} href={publicEnv.explorerTxUrl(trustTx.hash)} />
             </p>
           ) : null}
           {notes}
@@ -288,8 +306,10 @@ function WalletSetup({ campaignSlug, address, x }: { campaignSlug: string | null
           {live}
           <StepNote>
             {campaignSlug === null
-              ? "This wallet can't receive USDC now, so a payout can't reach it. Fix it here, so the funder can pay you."
-              : "This wallet can't receive USDC yet. Set it up here in two steps, then submit."}
+              ? `This wallet can't receive ${raising ? "the full amount" : "USDC"} now, so a payout can't reach it. Fix it here, so the funder can pay you.`
+              : raising
+                ? "This wallet's USDC limit leaves no room for the reward. Raise it here, then submit."
+                : "This wallet can't receive USDC yet. Set it up here in two steps, then submit."}
           </StepNote>
           {setup}
           {notes}

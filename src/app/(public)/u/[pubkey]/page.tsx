@@ -7,8 +7,10 @@ import { IdentityCard } from "@/components/profile/identity-card";
 import { ShareButton } from "@/components/profile/share-button";
 import { shareMeta } from "@/lib/share-meta";
 import { publicEnv } from "@/config/public-env";
+import { db } from "@/db/client";
 import { profilePath, settingsPath } from "@/domain/profile";
 import { currentUser } from "@/lib/current-user";
+import { blockState } from "@/services/moderation";
 import { profileView, publicProfile, type ProfileView } from "@/services/profile";
 
 export const dynamic = "force-dynamic";
@@ -17,24 +19,24 @@ type Params = { params: Promise<{ pubkey: string }> };
 
 /**
  * One read per request, shared by the metadata and the page. A named wallet
- * gets its public page; a wallet without a name gets one only for its own
- * session (`owner`), as a prompt to choose a name. Null for anyone else and
- * for a malformed key.
+ * gets its public page. A wallet without a name, or a blocked one, gets a page
+ * only for its own session (`owner`), which says why nobody else sees it.
+ * Null for anyone else and for a malformed key.
  */
-const load = cache(async (pubkey: string): Promise<{ view: ProfileView; owner: boolean } | null> => {
+const load = cache(async (pubkey: string): Promise<{ view: ProfileView; owner: "unnamed" | "blocked" | null } | null> => {
   if (!StrKey.isValidEd25519PublicKey(pubkey)) return null;
   const named = await publicProfile(pubkey);
-  if (named) return { view: named, owner: false };
+  if (named) return { view: named, owner: null };
   const user = await currentUser();
   if (user?.pubkey !== pubkey) return null;
-  return { view: await profileView(pubkey), owner: true };
+  return { view: await profileView(pubkey), owner: (await blockState(pubkey, db)) ? "blocked" : "unnamed" };
 });
 
 export async function generateMetadata({ params }: Params): Promise<Metadata> {
   const p = await load((await params).pubkey);
   if (!p) return { title: "Profile not found" };
   const name = p.view.displayName;
-  if (!name) return { title: "Your public page", robots: { index: false } };
+  if (p.owner || !name) return { title: "Your public page", robots: { index: false } };
   const description = p.view.bio ?? `${name} on Proofwork: approved work and USDC payouts on ${publicEnv.networkName}.`;
   return {
     title: name,
@@ -49,7 +51,8 @@ export async function generateMetadata({ params }: Params): Promise<Metadata> {
  * with their payouts, every payout with its transaction (a post later removed
  * from X leaves the receipts, its payout stays here) and the campaigns it
  * funded. Only exists once the wallet saved a display name; until then its
- * owner sees how to turn it on and everyone else a 404. Telegram, city and
+ * owner sees how to turn it on and everyone else a 404, and a blocked wallet's
+ * page is a 404 for everyone but its owner. Telegram, city and
  * country are never read here. The response depends on the session (the
  * owner's preview), so `proxy.ts` marks it private and never stored.
  */
@@ -68,11 +71,15 @@ export default async function PublicProfilePage({ params }: Params) {
       <div className="mx-auto max-w-6xl space-y-14">
         {p.owner ? (
           <>
-            <IdentityCard view={view} eyebrow="Your public page · not live yet" />
-            <EmptyActivity
-              text="Only you can see this. Your page goes public, at this address, as soon as you save a display name."
-              cta={{ href: settingsPath("profile"), label: "Choose a display name" }}
-            />
+            <IdentityCard view={view} eyebrow={p.owner === "blocked" ? "Your page · not public" : "Your public page · not live yet"} />
+            {p.owner === "blocked" ? (
+              <EmptyActivity text="Only you can see this. This wallet is blocked, so its page is not public." />
+            ) : (
+              <EmptyActivity
+                text="Only you can see this. Your page goes public, at this address, as soon as you save a display name."
+                cta={{ href: settingsPath("profile"), label: "Choose a display name" }}
+              />
+            )}
           </>
         ) : (
           <>

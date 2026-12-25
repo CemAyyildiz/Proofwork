@@ -68,6 +68,14 @@ export function profileTabPath(tab: ProfileTab): string {
 export const SETTINGS_SECTIONS = ["profile", "connections", "wallet", "privacy"] as const;
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 
+/** What each settings section is called, on the settings pages and wherever a text sends someone there. */
+export const SETTINGS_TITLES: Record<SettingsSection, string> = {
+  profile: "Profile",
+  connections: "Connections",
+  wallet: "Wallet and sessions",
+  privacy: "Privacy and data",
+};
+
 /** A settings section's own URL. Profile is the bare settings tab. */
 export function settingsPath(section: SettingsSection): string {
   return section === "profile" ? profileTabPath("settings") : `${profileTabPath("settings")}&section=${section}`;

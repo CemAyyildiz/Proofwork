@@ -1,5 +1,6 @@
+import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { Account, BadResponseError, Horizon, Keypair, Networks, NotFoundError, TransactionBuilder, type Transaction } from "@stellar/stellar-sdk";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { decisionHash, ledgerValue, type DecisionRecord } from "@/ledger/canonical";
 import {
   DECISION_FEE_STROOPS,
@@ -7,6 +8,7 @@ import {
   DECISION_TX_TIMEOUT_S,
   DecisionPendingError,
   DecisionRejectedError,
+  ENVELOPE_EXPIRY_MARGIN_MS,
   freeXlmStroops,
   HorizonDecisionLedger,
 } from "@/ledger/decision-ledger";
@@ -34,6 +36,10 @@ class StubHorizon {
   lookup: (hash: string) => Promise<{ successful: boolean }> = async () => {
     throw new NotFoundError("Not Found", { status: 404 });
   };
+  /** When Horizon's newest ledger closed (ms); null: its answer does not say. */
+  newestLedgerAt: number | null = Date.now();
+  /** What a lookup asked, in order. */
+  readonly calls: Array<"root" | "lookup"> = [];
   seq = 100n;
   /** What Horizon reports for the account besides its sequence. */
   xlm = "100.0000000";
@@ -53,8 +59,20 @@ class StubHorizon {
     return { hash: tx.hash().toString("hex") };
   }
 
+  async root(): Promise<{ history_latest_ledger_closed_at?: string }> {
+    this.calls.push("root");
+    return this.newestLedgerAt === null ? {} : { history_latest_ledger_closed_at: new Date(this.newestLedgerAt).toISOString() };
+  }
+
   transactions() {
-    return { transaction: (hash: string) => ({ call: () => this.lookup(hash) }) };
+    return {
+      transaction: (hash: string) => ({
+        call: () => {
+          this.calls.push("lookup");
+          return this.lookup(hash);
+        },
+      }),
+    };
   }
 }
 
@@ -185,15 +203,53 @@ describe("serializing sign and submit", () => {
   });
 });
 
+describe("a Horizon that takes the connection and never answers", () => {
+  let silent: Server;
+  let url: string;
+  const open = new Set<Socket>();
+  beforeEach(async () => {
+    silent = createServer((socket) => open.add(socket.on("error", () => undefined)));
+    await new Promise<void>((done) => silent.listen(0, "127.0.0.1", done));
+    url = `https://127.0.0.1:${(silent.address() as AddressInfo).port}`;
+  });
+  afterEach(() => {
+    for (const socket of open) socket.destroy();
+    open.clear();
+    silent.close();
+  });
+  const slow = (readTimeoutMs?: number) => {
+    const opts = { horizonUrl: url, ledgerSecret: secret, networkPassphrase: Networks.TESTNET, ...(readTimeoutMs === undefined ? {} : { readTimeoutMs }) };
+    return new HorizonDecisionLedger(opts);
+  };
+
+  it("frees the lock after the read's time limit, so the next decision gets its turn", async () => {
+    const l = slow(150);
+    const first = l.serialize(() => l.sign(record));
+    const second = l.serialize(async () => "its turn");
+    await expect(first).rejects.toMatchObject({ code: "LEDGER", message: "Stellar did not answer, so nothing was recorded. Try again in a minute" });
+    await expect(second).resolves.toBe("its turn");
+  }, 3_000);
+
+  it("leaves a lookup pending, never lost", async () => {
+    const past = new Date(Date.now() - ENVELOPE_EXPIRY_MARGIN_MS - 1000);
+    await expect(slow(150).status({ txHash: "a".repeat(64), expiresAt: past })).rejects.toBeInstanceOf(DecisionPendingError);
+  }, 3_000);
+
+  it("waits ten seconds for a read unless told otherwise", () => {
+    const { server } = slow() as unknown as { server: Horizon.Server };
+    expect(server.httpClient.defaults.timeout).toBe(10_000);
+  });
+});
+
 describe("loading the ledger account", () => {
   it("says the account is missing only on a 404", async () => {
     horizon.loadAccountError = new NotFoundError("Not Found", { status: 404 });
-    await expect(ledger.sign(record)).rejects.toMatchObject({ code: "LEDGER", message: "decision ledger account not found on network" });
+    await expect(ledger.sign(record)).rejects.toMatchObject({ code: "LEDGER", message: expect.stringContaining("does not exist on this network") });
   });
 
-  it("reports any other failure as a failed load, not a missing account", async () => {
+  it("any other failure is Stellar not answering, which a reviewer can wait out", async () => {
     horizon.loadAccountError = httpError(503, { status: 503, title: "Service Unavailable" });
-    await expect(ledger.sign(record)).rejects.toMatchObject({ code: "LEDGER", message: expect.stringContaining("could not load the decision ledger account") });
+    await expect(ledger.sign(record)).rejects.toMatchObject({ code: "LEDGER", message: "Stellar did not answer, so nothing was recorded. Try again in a minute" });
   });
 });
 
@@ -230,18 +286,50 @@ describe("classifying a failed submission", () => {
 });
 
 describe("looking a transaction up", () => {
-  it("not found, successful, failed", async () => {
-    expect(await ledger.status("aa")).toBe("not_found");
+  const T0 = Date.parse("2026-12-24T12:00:00Z");
+  /** Sent, valid until T0. */
+  const sent = { txHash: "aa", expiresAt: new Date(T0) };
+  const GONE = T0 + ENVELOPE_EXPIRY_MARGIN_MS;
+  beforeEach(() => void vi.useFakeTimers({ toFake: ["Date"], now: T0 - 1000 }));
+  afterEach(() => void vi.useRealTimers());
+
+  it("on chain, it says how it went, however late it is asked", async () => {
+    vi.setSystemTime(GONE + 3_600_000);
     horizon.lookup = async () => ({ successful: true });
-    expect(await ledger.status("aa")).toBe("success");
+    expect(await ledger.status(sent)).toBe("success");
     horizon.lookup = async () => ({ successful: false });
-    expect(await ledger.status("aa")).toBe("failed");
+    expect(await ledger.status(sent)).toBe("failed");
   });
 
-  it("a lookup Horizon cannot answer is pending, never not-found", async () => {
+  it("unknown to Horizon, it is open while it may land, and Horizon's own place is not asked for", async () => {
+    expect(await ledger.status(sent)).toBe("open");
+    vi.setSystemTime(GONE);
+    expect(await ledger.status(sent)).toBe("open");
+    expect(horizon.calls).toEqual(["lookup", "lookup"]);
+  });
+
+  it("past its time it is lost only once Horizon has a ledger that closed after it, read before the lookup", async () => {
+    vi.setSystemTime(GONE + 3_600_000);
+    // An hour later by this server's clock, and Horizon stopped before the end: the transaction may sit in a ledger it lacks.
+    horizon.newestLedgerAt = GONE;
+    expect(await ledger.status(sent)).toBe("open");
+    horizon.newestLedgerAt = GONE + 5_000;
+    expect(await ledger.status(sent)).toBe("lost");
+    expect(horizon.calls).toEqual(["root", "lookup", "root", "lookup"]);
+  });
+
+  it("an answer without a closing time never makes it lost", async () => {
+    vi.setSystemTime(GONE + 3_600_000);
+    horizon.newestLedgerAt = null;
+    expect(await ledger.status(sent)).toBe("open");
+  });
+
+  it("a lookup Horizon cannot answer is pending, never lost", async () => {
     horizon.lookup = async () => {
       throw httpError(503, { status: 503 });
     };
-    await expect(ledger.status("aa")).rejects.toBeInstanceOf(DecisionPendingError);
+    await expect(ledger.status(sent)).rejects.toBeInstanceOf(DecisionPendingError);
+    vi.setSystemTime(GONE + 3_600_000);
+    await expect(ledger.status(sent)).rejects.toBeInstanceOf(DecisionPendingError);
   });
 });

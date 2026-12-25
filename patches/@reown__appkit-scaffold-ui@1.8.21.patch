@@ -1,8 +1,53 @@
+diff --git a/dist/esm/src/modal/w3m-modal/index.js b/dist/esm/src/modal/w3m-modal/index.js
+index 4bdad75..3caa86f 100644
+--- a/dist/esm/src/modal/w3m-modal/index.js
++++ b/dist/esm/src/modal/w3m-modal/index.js
+@@ -1,3 +1,4 @@
++// Changed by Proofwork: the open dialog takes the keyboard, once it is drawn, and gives it back when it closes.
+ var __decorate = (this && this.__decorate) || function (decorators, target, key, desc) {
+     var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
+     if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
+@@ -170,8 +171,10 @@ export class W3mModalBase extends LitElement {
+     }
+     onAddKeyboardListener() {
+         this.abortController = new AbortController();
+-        const card = this.shadowRoot?.querySelector('wui-card');
+-        card?.focus();
++        this.focusedBefore ??= document.activeElement;
++        // Looked up before it was drawn, the card was never there.
++        const focusCard = () => this.shadowRoot?.querySelector('wui-card')?.focus();
++        void this.updateComplete.then(focusCard);
+         window.addEventListener('keydown', event => {
+             if (event.key === 'Escape') {
+                 this.handleClose();
+@@ -179,7 +182,7 @@ export class W3mModalBase extends LitElement {
+             else if (event.key === 'Tab') {
+                 const { tagName } = event.target;
+                 if (tagName && !tagName.includes('W3M-') && !tagName.includes('WUI-')) {
+-                    card?.focus();
++                    focusCard();
+                 }
+             }
+         }, this.abortController);
+@@ -187,6 +190,8 @@ export class W3mModalBase extends LitElement {
+     onRemoveKeyboardListener() {
+         this.abortController?.abort();
+         this.abortController = undefined;
++        this.focusedBefore?.focus({ preventScroll: true });
++        this.focusedBefore = undefined;
+     }
+     async onNewAddress(caipAddress) {
+         const isSwitchingNamespace = ChainController.state.isSwitchingNamespace;
 diff --git a/dist/esm/src/partials/w3m-all-wallets-list/index.js b/dist/esm/src/partials/w3m-all-wallets-list/index.js
-index 95c9675..b9cfc23 100644
+index 95c9675..4be8e50 100644
 --- a/dist/esm/src/partials/w3m-all-wallets-list/index.js
 +++ b/dist/esm/src/partials/w3m-all-wallets-list/index.js
-@@ -22,7 +22,12 @@ let W3mAllWalletsList = class W3mAllWalletsList extends LitElement {
+@@ -1,3 +1,4 @@
++// Changed by Proofwork: the open list is redrawn when its wallets arrive after it.
+ var __decorate = (this && this.__decorate) || function (decorators, target, key, desc) {
+     var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
+     if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
+@@ -22,7 +23,12 @@ let W3mAllWalletsList = class W3mAllWalletsList extends LitElement {
          this.loading = !ApiController.state.wallets.length;
          this.wallets = ApiController.state.wallets;
          this.mobileFullScreen = OptionsController.state.enableMobileFullScreen;
@@ -16,3 +61,22 @@ index 95c9675..b9cfc23 100644
      }
      firstUpdated() {
          if (this.mobileFullScreen) {
+diff --git a/dist/esm/src/views/w3m-connecting-wc-view/index.js b/dist/esm/src/views/w3m-connecting-wc-view/index.js
+index ffe6357..a9ea680 100644
+--- a/dist/esm/src/views/w3m-connecting-wc-view/index.js
++++ b/dist/esm/src/views/w3m-connecting-wc-view/index.js
+@@ -1,3 +1,5 @@
++// Changed by Proofwork: "Try again" for a desktop app opens it with the link already on screen, as on a phone.
++// It used to start a second pairing that the page never heard of and that kept this list from opening again.
+ var __decorate = (this && this.__decorate) || function (decorators, target, key, desc) {
+     var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
+     if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
+@@ -157,7 +159,7 @@ let W3mConnectingWcView = class W3mConnectingWcView extends LitElement {
+                 return html `<w3m-connecting-wc-web></w3m-connecting-wc-web>`;
+             case 'desktop':
+                 return html `
+-          <w3m-connecting-wc-desktop .onRetry=${() => this.initializeConnection(true)}>
++          <w3m-connecting-wc-desktop>
+           </w3m-connecting-wc-desktop>
+         `;
+             case 'mobile':

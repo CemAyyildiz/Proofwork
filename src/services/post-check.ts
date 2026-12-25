@@ -9,6 +9,7 @@ import { log } from "@/lib/logger";
 import { getX } from "@/x";
 import { POSTS_PER_LOOKUP, type PostAuthor } from "@/x/port";
 import { xPostAuthorReader, type PostAuthorReader } from "./submission";
+import { recorded } from "./x-lookup";
 
 const named = (shortId: string | undefined, message: string) => (shortId ? `${shortId}: ${message}` : message);
 
@@ -17,8 +18,12 @@ export function postDeleted(shortId?: string): AppError {
   return AppError.conflict(named(shortId, "Post deleted on X"));
 }
 
+/** What a decision point learns about a post: its state on X, or that it is a repost of another one. */
+export type PostCheck = PostState | "repost";
+
 /** Why an action on a post in this state is refused, or null when the post is live. */
-export function postRefusal(state: PostState, shortId?: string): AppError | null {
+export function postRefusal(state: PostCheck, shortId?: string): AppError | null {
+  if (state === "repost") return AppError.conflict(named(shortId, "This is a repost of another post, so it cannot pass or win a prize"));
   if (state === "missing") return AppError.conflict(named(shortId, "Post not found on X. Try again after 10 minutes."));
   if (state === "hidden") return AppError.conflict(named(shortId, POST_HIDDEN));
   return state === "removed" ? postDeleted(shortId) : null;
@@ -40,6 +45,9 @@ function postIdOrTail(row: { postId: string | null; workUrl: string }): string |
  * Asks X whether a submission's post still exists and records the answer
  * (domain/post-state.ts). Existence and the newest version's ID are read from the answer.
  *
+ * A repost is recorded as found, since its post is there, and answered as
+ * "repost": rows stored before submissions refused them must not pass or win.
+ *
  * An X error changes nothing and is thrown as a retryable X error. A removed
  * row is not asked about again. The answer is recorded by `applyPostAnswer`,
  * which also withdraws an in-flight row whose post became removed.
@@ -49,7 +57,7 @@ export async function checkSubmissionPost(
   reader: PostAuthorReader = xPostAuthorReader,
   conn: Db = db,
   now: Date = new Date(),
-): Promise<PostState> {
+): Promise<PostCheck> {
   const row = (await conn.select().from(submissions).where(eq(submissions.id, submissionId)).limit(1))[0];
   if (!row) throw AppError.notFound("submission");
   if (row.postRemovedAt !== null) return "removed";
@@ -72,6 +80,10 @@ export async function checkSubmissionPost(
 
   const state = await applyPostAnswer(row, answer, conn, now);
   if (state !== "live") log.info("post not found on X", { submission: row.shortId, state });
+  if (state === "live" && answer.found && answer.repost) {
+    log.warn("submitted post is a repost", { submission: row.shortId });
+    return "repost";
+  }
   return state;
 }
 
@@ -99,9 +111,11 @@ export interface ApplyPostAnswerOptions {
  * withdraws anything.
  * When the post becomes removed on an in-flight row (in review, in re-review or passed,
  * with no payout), the row is rejected and withdrawn, which frees the
- * wallet's place in the campaign. A row with a payout, or one already
- * rejected by a FAIL, only records the removal and keeps its place, so
- * removal never opens a second payout or a retry after a FAIL.
+ * wallet's place in the campaign. A re-review counts as in flight, so deleting
+ * the post then frees the place although the row has a FAIL; its decisions stay
+ * on record. A row with a payout, or one a FAIL left rejected with no re-review
+ * asked, only records the removal and keeps its place, so removal never opens a
+ * second payout.
  *
  * A row whose decision is being recorded on chain is not removed until that is
  * finished; the next check removes it then.
@@ -132,31 +146,29 @@ export async function applyPostAnswer(row: PostAnswerRow, answer: PostAuthor, co
     state === "removed" ? notExists(conn.select({ id: decisionIntents.submissionId }).from(decisionIntents).where(eq(decisionIntents.submissionId, submissions.id))) : undefined,
   );
 
-  const written = await conn.transaction(async (tx) => {
-    const moved = await tx
-      .update(submissions)
-      .set(answer.found ? { ...next, postLatestId: answer.latestId } : next)
-      .where(unchangedSinceRead)
-      .returning({ id: submissions.id });
-    if (moved.length !== 1) return false;
-    if (state === "removed") {
-      await tx
-        .update(submissions)
-        .set({ status: "rejected", withdrawnAt: now })
-        .where(
-          and(
-            eq(submissions.id, row.id),
-            // In flight: pending has no decision, decided is a PASS, appealed is a FAIL under re-review. A plain FAIL is `rejected` and stays.
-            inArray(submissions.status, [...IN_FLIGHT]),
-            notExists(tx.select({ id: payouts.id }).from(payouts).where(eq(payouts.submissionId, submissions.id))),
-            // Again here: a lease taken between the two statements still keeps the row in.
-            noPayoutRun,
-          ),
-        );
-    }
-    return true;
-  });
-  if (written) return state;
+  // In flight: pending has no decision, decided is a PASS, appealed is a FAIL under re-review. A plain FAIL is `rejected` and stays.
+  const withdraws = and(
+    inArray(submissions.status, [...IN_FLIGHT]),
+    notExists(conn.select({ id: payouts.id }).from(payouts).where(eq(payouts.submissionId, submissions.id))),
+  );
+  // One statement for the removal and the withdrawal: a payout lease that starts
+  // between two would leave a removed post in review, hidden from the reviewer
+  // and still holding up new places and the close.
+  const written = await conn
+    .update(submissions)
+    .set({
+      ...next,
+      ...(answer.found ? { postLatestId: answer.latestId } : {}),
+      ...(state === "removed"
+        ? {
+            status: sql`case when ${withdraws} then 'rejected' else ${submissions.status} end`,
+            withdrawnAt: sql`case when ${withdraws} then ${now.toISOString()}::timestamptz else ${submissions.withdrawnAt} end`,
+          }
+        : {}),
+    })
+    .where(unchangedSinceRead)
+    .returning({ id: submissions.id });
+  if (written.length === 1) return state;
 
   const fresh = (await conn.select().from(submissions).where(eq(submissions.id, row.id)).limit(1))[0];
   if (!fresh) throw AppError.notFound("submission");
@@ -170,7 +182,8 @@ export type PostsStatusReader = (ids: readonly string[]) => Promise<Map<string, 
 export const xPostsStatusReader: PostsStatusReader = async (ids) => {
   const x = getX();
   if (!x) throw new AppError("X", "x is not configured", { step: "posts", reason: "not_configured" });
-  return x.postsStatus(ids);
+  // Not in the day's count: X charges for a post once a day, and the sweep asks about the same ones all day.
+  return recorded(db, () => x.postsStatus(ids), () => ({ answer: "posts", reads: 0 }));
 };
 
 /** The most batch lookups one sweep makes, so at most 1000 posts a run. */
@@ -179,8 +192,11 @@ export const SWEEP_MAX_BATCHES = 10;
  * The sweep's circuit breaker. A removal rejects and withdraws an in-flight
  * row for good, so it must not follow from X answering wrongly: when at least
  * this many rows of one lookup would be removed by this answer (not found for
- * the second time) and they are more than half of the rows X answered for, the answer is taken as X's fault and those
- * rows are left exactly as they were, counted failed and logged as an error.
+ * the second time) and they are more than half of the rows X answered for,
+ * the answer is taken as X's fault: those rows are left exactly as they were,
+ * counted missing, and logged as an error. Only for a day from a row's first
+ * not-found answer, though: live posts are not due again before that, so many
+ * posts that were really deleted together would else be held for good.
  * Posts X still finds are recorded as usual. A decision point (review,
  * approval) still asks X about its own post, so nothing is paid on a held row.
  */
@@ -340,6 +356,8 @@ export async function sweepPosts(
     const answeredRows = batch.reduce((n, id) => n + (answers.has(id) ? (byPost.get(id)?.length ?? 0) : 0), 0);
     const goneRows = batch.reduce((n, id) => n + (byPost.get(id) ?? []).filter((row) => gone(answers.get(id), row)).length, 0);
     const tripped = goneRows >= SWEEP_BREAKER_MIN_GONE && goneRows * 2 > answeredRows;
+    // A bad hour of X removes nothing. A post X has not found for a day is gone, however many went with it.
+    const holds = (row: DueRow) => tripped && row.postMissingAt !== null && now.getTime() - row.postMissingAt.getTime() < SWEEP_RECENT_AFTER_MS;
     if (tripped) log.error("post sweep held back removals: X reported most of a lookup not found", { batch: i, gone: goneRows, answered: answeredRows });
     for (const id of batch) {
       const answer = answers.get(id);
@@ -348,8 +366,9 @@ export async function sweepPosts(
           counts.failed += 1;
           continue;
         }
-        if (tripped && gone(answer, row)) {
-          counts.failed += 1;
+        if (gone(answer, row) && holds(row)) {
+          counts.checked += 1;
+          counts.missing += 1;
           held += 1;
           continue;
         }

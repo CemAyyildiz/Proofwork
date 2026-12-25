@@ -1,12 +1,12 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
 import { campaigns, payouts, submissions } from "@/db/schema";
 import { POST_RECHECK_MS } from "@/domain/post-state";
-import { checkSubmissionPost } from "@/services/post-check";
+import { applyPostAnswer, checkSubmissionPost, postRefusal } from "@/services/post-check";
 import type { PostAuthorReader } from "@/services/submission";
 import { FakeX } from "@/x/fake";
-import { makeTestDb } from "./db";
+import { asOwner, makeTestDb } from "./db";
 
 vi.mock("server-only", () => ({}));
 
@@ -71,6 +71,14 @@ describe("checkSubmissionPost", () => {
     expect((await row())?.postLatestId).toBeNull();
   });
 
+  it("a repost: answered as one, refused at a decision, and never counted as removed", async () => {
+    x.addRepost(POST, "111");
+    const state = await checkSubmissionPost("sub_1", reader, conn, T0);
+    expect(state).toBe("repost");
+    expect(postRefusal(state, "abc123")).toMatchObject({ code: "CONFLICT", message: "abc123: This is a repost of another post, so it cannot pass or win a prize" });
+    expect(await postColumns()).toEqual({ postCheckedAt: T0, postMissingAt: null, postRemovedAt: null, withdrawnAt: null, status: "pending" });
+  });
+
   it("a not-found answer keeps the newest version already stored", async () => {
     x.editPost(POST, "1234567891");
     await checkSubmissionPost("sub_1", reader, conn, T0);
@@ -115,6 +123,19 @@ describe("checkSubmissionPost", () => {
       expect(await checkSubmissionPost("sub_1", reader, conn, at(POST_RECHECK_MS))).toBe("removed");
       expect(await postColumns()).toMatchObject({ status: "rejected", withdrawnAt: at(POST_RECHECK_MS) });
     }
+  });
+
+  it("a payout lease taken while the removal is written leaves no half-removed row", async () => {
+    await conn.update(submissions).set({ postMissingAt: T0, postCheckedAt: T0 }).where(eq(submissions.id, "sub_1"));
+    // Stands in for the approval run of another connection, whose lease commits as soon as the row is first written.
+    await asOwner(conn, async () => {
+      await conn.execute(sql`create function take_lease() returns trigger language plpgsql as $$ begin update campaign set payout_lock_until = now() + interval '1 day'; return null; end $$`);
+      await conn.execute(sql`create trigger take_lease after update on submission for each row execute function take_lease()`);
+    });
+    const before = await row();
+    if (!before) throw new Error("no row");
+    expect(await applyPostAnswer(before, { found: false, hidden: false }, conn, at(POST_RECHECK_MS), { skipWhilePayoutRuns: true })).toBe("removed");
+    expect(await postColumns()).toMatchObject({ postRemovedAt: at(POST_RECHECK_MS), withdrawnAt: at(POST_RECHECK_MS), status: "rejected" });
   });
 
   it("removal of a FAIL row records the removal only: it stays rejected and keeps its place", async () => {

@@ -1,7 +1,7 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
-import { campaigns, sessionRevocations, submissions, xAccountLinks, xAccounts } from "@/db/schema";
+import { accounts, campaigns, sessionRevocations, submissions, xAccountLinks, xAccounts } from "@/db/schema";
 import { FakeX } from "@/x/fake";
 import type { XPort } from "@/x/port";
 import { makeTestDb } from "./db";
@@ -53,6 +53,7 @@ const { GET: connect } = await import("@/app/api/x/connect/route");
 const { GET: callback } = await import("@/app/api/x/callback/route");
 const { POST: disconnect } = await import("@/app/api/x/disconnect/route");
 const { encodeSession } = await import("@/lib/session");
+const { connectPath } = await import("@/domain/x-connect");
 
 const WALLET_A = Keypair.random().publicKey();
 const WALLET_B = Keypair.random().publicKey();
@@ -88,13 +89,16 @@ function signIn(wallet: string): void {
   world.jar.set("pw_session", encodeSession(wallet));
 }
 
-function get(handler: (req: Request) => Promise<Response>, pathAndQuery: string): Promise<Response> {
-  return handler(new Request(`${ORIGIN}${pathAndQuery}`, { headers: { "x-forwarded-for": clientIp } }));
+const PHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 19_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+const COMPUTER = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0 Safari/537.36";
+
+function get(handler: (req: Request) => Promise<Response>, pathAndQuery: string, userAgent = COMPUTER): Promise<Response> {
+  return handler(new Request(`${ORIGIN}${pathAndQuery}`, { headers: { "x-forwarded-for": clientIp, "user-agent": userAgent } }));
 }
 
 /** Follows the connect redirect the way X would on approval: back to the callback with the same state. */
-async function startAndApprove(): Promise<string> {
-  const res = await get(connect, `/api/x/connect?slug=${SLUG}`);
+async function startAndApprove(query = `slug=${SLUG}`): Promise<string> {
+  const res = await get(connect, `/api/x/connect?${query}`);
   const state = new URL(res.headers.get("location") ?? "").searchParams.get("state") ?? "";
   return `/api/x/callback?state=${encodeURIComponent(state)}&code=${encodeURIComponent(CODE)}`;
 }
@@ -148,6 +152,30 @@ describe("GET /api/x/connect", () => {
     expect(res.headers.get("location")).toBe(`/c/${SLUG}?x=signin#submit`);
   });
 
+  it("starts for the wallet the page showed, and not for another one that has signed in to this browser since", async () => {
+    signIn(WALLET_A);
+    expect((await get(connect, connectPath(SLUG, WALLET_A))).headers.get("location")).toMatch(/^https:\/\/x\.test\/authorize/);
+    world.jar.clear();
+    world.sets = [];
+    signIn(WALLET_B);
+    for (const [from, back] of [
+      [connectPath(SLUG, WALLET_A), `/c/${SLUG}?x=other_wallet#submit`],
+      [connectPath("profile", WALLET_A), "/profile?tab=settings&section=connections&x=other_wallet"],
+      [connectPath("welcome", WALLET_A, `/c/${SLUG}#submit`), `/welcome?step=x&x=other_wallet&next=${encodeURIComponent(`/c/${SLUG}#submit`)}`],
+    ] as const) {
+      expect((await get(connect, from)).headers.get("location")).toBe(back);
+    }
+    expect(world.sets).toHaveLength(0);
+  });
+
+  it("does not send a blocked wallet to X to allow what is refused afterwards: it goes back at once, with the reason", async () => {
+    signIn(WALLET_A);
+    await conn.insert(accounts).values({ pubkey: WALLET_A, blockedAt: new Date(), blockedReason: "spam ring", blockedBy: "G_OPS" });
+    expect((await get(connect, `/api/x/connect?slug=${SLUG}`)).headers.get("location")).toBe(`/c/${SLUG}?x=blocked#submit`);
+    expect((await get(connect, connectPath("profile", WALLET_A))).headers.get("location")).toBe("/profile?tab=settings&section=connections&x=blocked");
+    expect(world.sets).toHaveLength(0);
+  });
+
   it("does not redirect to X when X is not configured", async () => {
     world.x = null satisfies XPort | null;
     signIn(WALLET_A);
@@ -170,6 +198,18 @@ describe("GET /api/x/connect", () => {
     },
   );
 
+  it("logs where a flow that goes to X started and on what device, without the wallet or the campaign", async () => {
+    signIn(WALLET_A);
+    const logs = captureLogs();
+    await get(connect, `/api/x/connect?slug=${SLUG}`, PHONE);
+    await get(connect, "/api/x/connect?slug=welcome");
+    const lines = logs().trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(lines).toEqual([
+      { t: expect.any(String), level: "info", msg: "x connect started", from: "campaign", device: "phone" },
+      { t: expect.any(String), level: "info", msg: "x connect started", from: "welcome", device: "computer" },
+    ]);
+  });
+
   it("redirects back with x_failed when something breaks, and logs no request data", async () => {
     signIn(WALLET_A);
     world.conn = brokenDb();
@@ -179,9 +219,10 @@ describe("GET /api/x/connect", () => {
     expect(res.headers.get("location")).toBe(`/c/${SLUG}?x=x_failed#submit`);
     expect(world.sets).toEqual([]);
     const lines = logs().trim().split("\n");
-    expect(lines).toHaveLength(1);
+    expect(lines).toHaveLength(2);
     expect(JSON.parse(lines[0] ?? "")).toMatchObject({ level: "error", msg: "x route failed", route: "connect", error: "Error" });
-    for (const leak of [BROKEN, WALLET_A, SLUG]) expect(lines[0]).not.toContain(leak);
+    expect(JSON.parse(lines[1] ?? "")).toMatchObject({ level: "info", msg: "x connect ended", from: "campaign", outcome: "x_failed" });
+    for (const leak of [BROKEN, WALLET_A, SLUG]) expect(logs()).not.toContain(leak);
   });
 
   it("is rate limited per address and wallet", async () => {
@@ -212,27 +253,11 @@ describe("GET /api/x/callback", () => {
     expect(world.jar.has("pw_x_flow")).toBe(false);
     expect(world.sets.at(-1)).toMatchObject({ name: "pw_x_flow", value: "", options: { path: "/api/x", maxAge: 0 } });
 
+    // The page shows the connection from the database, so this outcome says nothing there.
     const again = await get(callback, url);
-    expect(again.headers.get("location")).toBe("/explore?x=retry");
+    expect(again.headers.get("location")).toBe(`/c/${SLUG}?x=elsewhere#submit`);
     expect(x.identified).toHaveLength(1);
     expect(await conn.select().from(xAccounts)).toHaveLength(1);
-  });
-
-  it("says try again on the campaign list when no flow cookie arrives, as from another browser, and logs one line", async () => {
-    signIn(WALLET_A);
-    const url = await startAndApprove();
-    world.jar.delete("pw_x_flow");
-    const state = new URL(`${ORIGIN}${url}`).searchParams.get("state") ?? "";
-    const logs = captureLogs();
-    const res = await get(callback, url);
-    expect(res.headers.get("location")).toBe("/explore?x=retry");
-    expect(x.identified).toEqual([]);
-    expect(await conn.select().from(xAccounts)).toHaveLength(0);
-
-    const lines = logs().trim().split("\n");
-    expect(lines).toHaveLength(1);
-    expect(JSON.parse(lines[0] ?? "")).toMatchObject({ level: "warn", msg: "x callback without a usable flow cookie", outcome: "retry" });
-    for (const leak of [CODE, state, WALLET_A]) expect(lines[0]).not.toContain(leak);
   });
 
   it("says sign in on the campaign list when neither a flow cookie nor a session arrives", async () => {
@@ -264,13 +289,14 @@ describe("GET /api/x/callback", () => {
     expect(x.identified).toEqual([]);
 
     const lines = logs().trim().split("\n");
-    expect(lines).toHaveLength(1);
+    expect(lines).toHaveLength(2);
     expect(JSON.parse(lines[0] ?? "")).toMatchObject({ level: "error", msg: "x route failed", route: "callback", error: "Error" });
-    for (const leak of [BROKEN, CODE, state, WALLET_A]) expect(lines[0]).not.toContain(leak);
+    expect(JSON.parse(lines[1] ?? "")).toMatchObject({ level: "info", msg: "x connect ended", from: "campaign", outcome: "x_failed" });
+    for (const leak of [BROKEN, CODE, state, WALLET_A]) expect(logs()).not.toContain(leak);
 
-    // The same failure with no flow cookie has no campaign to name.
-    const again = await get(callback, url);
-    expect(again.headers.get("location")).toBe("/explore?x=x_failed");
+    // The same failure with no flow cookie still finds the campaign in the signed state, and without one names none.
+    expect((await get(callback, url)).headers.get("location")).toBe(`/c/${SLUG}?x=x_failed#submit`);
+    expect((await get(callback, "/api/x/callback?state=nope&code=nope")).headers.get("location")).toBe("/explore?x=x_failed");
   });
 
   it("spends the flow cookie on a failed attempt too", async () => {
@@ -331,6 +357,7 @@ describe("GET /api/x/callback", () => {
     const logs = captureLogs();
     await get(callback, url);
     const text = logs();
+    expect(text).toContain('"msg":"x connect ended"');
     expect(text).toContain("x did not identify the account");
     for (const leak of [CODE, state, flowCookie]) expect(text).not.toContain(leak);
   });
@@ -364,6 +391,99 @@ describe("connect from the profile page", () => {
   it("returns to the welcome flow's X step when it started there", async () => {
     const res = await get(connect, "/api/x/connect?slug=welcome");
     expect(res.headers.get("location")).toBe("/welcome?step=x&x=signin");
+  });
+});
+
+describe("connect from the welcome flow, opened from a campaign", () => {
+  const NEXT = `/c/${SLUG}?ref=x#submit`;
+  const START = `slug=welcome&next=${encodeURIComponent(NEXT)}`;
+  const backTo = (outcome: string, next = NEXT) => `/welcome?step=x&x=${outcome}&next=${encodeURIComponent(next)}`;
+
+  it("keeps where the visitor was going through every way back", async () => {
+    // Not signed in: the flow never leaves.
+    expect((await get(connect, `/api/x/connect?${START}`)).headers.get("location")).toBe(backTo("signin"));
+    signIn(WALLET_A);
+    const denied = new URL(`${ORIGIN}${await startAndApprove(START)}`).searchParams.get("state") ?? "";
+    expect((await get(callback, `/api/x/callback?state=${encodeURIComponent(denied)}&error=access_denied`)).headers.get("location")).toBe(backTo("cancelled"));
+    x.failNext();
+    expect((await get(callback, await startAndApprove(START))).headers.get("location")).toBe(backTo("x_failed"));
+    x.approveAs("111");
+    expect((await get(callback, await startAndApprove(START))).headers.get("location")).toBe(backTo("connected"));
+  });
+
+  it("still names the campaign when X comes back in another browser", async () => {
+    signIn(WALLET_A);
+    const url = await startAndApprove(START);
+    world.jar.clear();
+    expect((await get(callback, url)).headers.get("location")).toBe(backTo("elsewhere", `/c/${SLUG}#submit`));
+  });
+
+  it.each(["https://evil.test/", "//evil.test", "/\\evil.test", `/c/${"a".repeat(500)}`, ""])("drops a next that leads off the site or is too long: %j", async (next) => {
+    signIn(WALLET_A);
+    const res = await get(callback, await startAndApprove(`slug=welcome&next=${encodeURIComponent(next)}`));
+    expect(res.headers.get("location")).toBe("/welcome?step=x&x=connected");
+  });
+});
+
+describe("X comes back in a browser that did not start the flow", () => {
+  /** What X opens, in a browser with no cookie of ours. */
+  async function elsewhere(query: string, params = ""): Promise<Response> {
+    signIn(WALLET_A);
+    const state = new URL(`${ORIGIN}${await startAndApprove(query)}`).searchParams.get("state") ?? "";
+    world.jar.clear();
+    return get(callback, `/api/x/callback?state=${encodeURIComponent(state)}${params || `&code=${CODE}`}`);
+  }
+
+  it.each([
+    [`slug=${SLUG}`, `/c/${SLUG}?x=elsewhere#submit`],
+    ["slug=welcome", "/welcome?step=x&x=elsewhere"],
+    ["slug=profile", "/profile?tab=settings&section=connections&x=elsewhere"],
+  ])("returns to where the flow started, saying so: %s", async (query, location) => {
+    expect((await elsewhere(query)).headers.get("location")).toBe(location);
+    expect((await elsewhere(query, "&error=access_denied")).headers.get("location")).toBe(location);
+    expect(x.identified).toEqual([]);
+  });
+
+  it("the state alone binds nothing, not even for the wallet that started, signed in there too", async () => {
+    signIn(WALLET_A);
+    const url = await startAndApprove();
+    world.jar.clear();
+    for (const wallet of [WALLET_A, WALLET_B]) {
+      signIn(wallet);
+      expect((await get(callback, url)).headers.get("location")).toBe(`/c/${SLUG}?x=elsewhere#submit`);
+    }
+    expect(x.identified).toEqual([]);
+    expect(await conn.select().from(xAccounts)).toHaveLength(0);
+  });
+
+  it("takes no return target this server did not sign", async () => {
+    signIn(WALLET_A);
+    const state = new URL(`${ORIGIN}${await startAndApprove()}`).searchParams.get("state") ?? "";
+    world.jar.clear();
+    const [random = "", , sig = ""] = state.split(".");
+    for (const forged of ["abc", `${random}.other-campaign.${sig}`, `${random}.${SLUG}`, `x${state}`, `${random}.${SLUG}.${sig}.${sig}`, `..${sig}`]) {
+      expect([forged, (await get(callback, `/api/x/callback?state=${encodeURIComponent(forged)}&code=${CODE}`)).headers.get("location")]).toEqual([forged, "/explore?x=signin"]);
+    }
+  });
+
+  it("answers everyone behind one address: a visit that reaches neither X nor the database is not counted", async () => {
+    signIn(WALLET_A);
+    const url = await startAndApprove();
+    world.jar.clear();
+    for (let i = 0; i < 12; i++) expect((await get(callback, url)).headers.get("location")).toBe(`/c/${SLUG}?x=elsewhere#submit`);
+  });
+
+  it("logs the ending with where it started and the device, and nothing that names the person", async () => {
+    signIn(WALLET_A);
+    const url = await startAndApprove();
+    const state = new URL(`${ORIGIN}${url}`).searchParams.get("state") ?? "";
+    world.jar.clear();
+    const logs = captureLogs();
+    await get(callback, url, PHONE);
+    const lines = logs().trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0] ?? "")).toEqual({ t: expect.any(String), level: "info", msg: "x connect ended", from: "campaign", outcome: "elsewhere", device: "phone" });
+    for (const leak of [CODE, state, WALLET_A, SLUG]) expect(lines[0]).not.toContain(leak);
   });
 });
 
@@ -423,7 +543,7 @@ describe("POST /api/x/disconnect", () => {
     await conn.insert(submissions).values({ id: "sub_1", shortId: "s1", campaignId: "cmp_1", contributorPubkey: WALLET_A, workUrl: "https://x.com/a/status/1", postId: "1", xUserId: "111" });
     const res = await post();
     expect(res.status).toBe(409);
-    expect(await res.json()).toMatchObject({ message: "You have a submission in review or awaiting payout in Spring launch" });
+    expect(await res.json()).toMatchObject({ message: "Your post in Spring launch is in review. You can disconnect X once that campaign is closed" });
     expect(await conn.select().from(xAccounts)).toHaveLength(1);
   });
 

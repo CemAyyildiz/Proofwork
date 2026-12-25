@@ -6,9 +6,12 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { dangerCard, settingsCard } from "@/components/settings-section";
 import { Button } from "@/components/ui/button";
 import { HashChip } from "@/components/ui/hash-chip";
+import { useFocusNext } from "@/components/use-focus-next";
+import { useSaid } from "@/components/use-form-error";
 import { publicEnv } from "@/config/public-env";
+import { fetchOrSay, MAYBE_SAVED } from "@/lib/send-json";
 import { logout } from "@/wallet/kit";
-import { readAccount, type AccountState } from "@/wallet/onboarding";
+import { canTake, readAccount, usdcRoom, type AccountState } from "@/wallet/onboarding";
 
 const horizon = { horizonUrl: publicEnv.horizonUrl, usdcIssuer: publicEnv.usdcIssuer };
 
@@ -19,6 +22,18 @@ const TRUSTLINE_TEXT: Record<AccountState["kind"], string> = {
   "no-trustline": "No USDC trustline, so payouts cannot reach this wallet. Add it from the page of a campaign you are entering or waiting on.",
   ready: "USDC trustline open. Payouts can reach this wallet.",
 };
+
+/** Far above any prize, so a limit that leaves this much room is not worth a word. */
+const PLENTY = "1000000";
+
+/** What the wallet's USDC trustline means for its payouts. No amount is known here, so a low limit is said as it is. */
+function trustlineText(account: AccountState): string {
+  if (account.kind !== "ready" || canTake(account.line, PLENTY)) return TRUSTLINE_TEXT[account.kind];
+  const room = usdcRoom(account.line);
+  return room === "0"
+    ? "USDC trustline open, but it is at its limit, so payouts cannot reach this wallet. Raise the limit from the page of a campaign you are entering or waiting on."
+    : `USDC trustline open, with room for ${room} USDC. A larger payout cannot reach this wallet until its limit is raised.`;
+}
 
 /**
  * The session wallet: address, network and its USDC trustline, read from
@@ -92,7 +107,7 @@ export function WalletSection({ address }: { address: string }) {
                 </Button>
               </span>
             ) : (
-              TRUSTLINE_TEXT[check.account.kind]
+              trustlineText(check.account)
             )}
           </dd>
         </div>
@@ -101,7 +116,9 @@ export function WalletSection({ address }: { address: string }) {
   );
 }
 
-/** Signing out revokes every session of the wallet (the existing logout), then leaves the workspace. */
+const OVER_HERE = "Your sign-in in this browser was already over, so your other devices were not signed out. Connect your wallet again and press this once more.";
+
+/** Signing out revokes every session of the wallet (the existing logout), then leaves the workspace. It stays when it could not, and says so. */
 export function SessionsSection() {
   const router = useRouter();
   const [busy, setBusy] = useState(false);
@@ -111,7 +128,7 @@ export function SessionsSection() {
     setBusy(true);
     setError(null);
     try {
-      await logout();
+      if (!(await logout())) throw new Error(OVER_HERE);
       router.push("/");
       router.refresh();
     } catch (e) {
@@ -159,28 +176,21 @@ type DataAction = "download" | "erase";
 export function DataSection({
   erased,
 }: {
-  /** The page was loaded right after an erase (`?erased=1`). */
+  /** The page was loaded after an erase (`?erased=1`), and nothing was saved since. */
   erased: boolean;
 }) {
   const [busy, setBusy] = useState<DataAction | null>(null);
   const [confirming, setConfirming] = useState(false);
-  const [error, setError] = useState<{ on: DataAction; text: string } | null>(null);
+  const [error, setError] = useSaid<{ on: DataAction; text: string }>();
   const eraseId = useId();
   const keepId = useId();
-  // Where focus goes once the confirm row opens or closes: the button that replaced the one just pressed, which is gone.
-  const focusNext = useRef<string | null>(null);
-
-  useEffect(() => {
-    const id = focusNext.current;
-    focusNext.current = null;
-    if (id) document.getElementById(id)?.focus();
-  }, [confirming]);
+  const focusNext = useFocusNext();
 
   async function download() {
     setBusy("download");
     setError(null);
     try {
-      const res = await fetch("/api/me/export", { credentials: "same-origin", cache: "no-store" });
+      const res = await fetchOrSay("/api/me/export", { credentials: "same-origin", cache: "no-store" });
       if (!res.ok) {
         setError({ on: "download", text: await failure(res) });
         return;
@@ -195,7 +205,7 @@ export function DataSection({
       // Revoked well after the click: some browsers cancel a download whose URL is revoked at once.
       setTimeout(() => URL.revokeObjectURL(url), 30_000);
     } catch {
-      setError({ on: "download", text: "The request did not reach Proofwork. Try again." });
+      setError({ on: "download", text: "The download did not finish. Check your connection and try again." });
     } finally {
       setBusy(null);
     }
@@ -205,7 +215,7 @@ export function DataSection({
     setBusy("erase");
     setError(null);
     try {
-      const res = await fetch("/api/profile/erase", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      const res = await fetchOrSay("/api/profile/erase", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
       if (!res.ok) {
         setError({ on: "erase", text: await failure(res) });
         setBusy(null);
@@ -216,7 +226,7 @@ export function DataSection({
       // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- a full load is the point, see above
       window.location.assign("/profile?tab=settings&section=privacy&erased=1");
     } catch {
-      setError({ on: "erase", text: "The request did not reach Proofwork. Try again." });
+      setError({ on: "erase", text: MAYBE_SAVED });
       setBusy(null);
     }
   }
@@ -232,8 +242,8 @@ export function DataSection({
     <>
       <div className={settingsCard}>
         <p className="max-w-[68ch] text-[14px] text-white/75">
-          Download everything Proofwork stores about this wallet as a JSON file: profile, X connection history, submissions with their decisions and
-          payouts, funder requests and roles.
+          Download the records Proofwork keeps about this wallet as a JSON file: profile, X connection history, submissions with their decisions and
+          payouts, funder requests and roles. Of your sign-ins, only the first and the last time are in the file.
         </p>
         <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
           <Button variant="secondary" size="sm" busy={busy === "download"} busyLabel="Preparing…" disabled={busy !== null} onClick={() => void download()}>
@@ -276,7 +286,7 @@ export function DataSection({
                   size="sm"
                   disabled={busy !== null}
                   onClick={() => {
-                    focusNext.current = eraseId;
+                    focusNext(eraseId);
                     setConfirming(false);
                   }}
                 >
@@ -291,8 +301,7 @@ export function DataSection({
                 disabled={busy !== null}
                 onClick={() => {
                   setError(null);
-                  // The safe choice takes focus, so a second Enter keeps the fields.
-                  focusNext.current = keepId;
+                  focusNext(keepId);
                   setConfirming(true);
                 }}
               >

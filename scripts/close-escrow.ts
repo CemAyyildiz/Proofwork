@@ -8,10 +8,12 @@ import * as schema from "../src/db/schema";
 import { databaseTarget } from "../src/domain/role-grant-args";
 import { sorobanEscrowReader } from "../src/escrow/chain-read";
 import { isKnownEscrowCode } from "../src/escrow/codes";
-import { horizonTxLanded } from "../src/escrow/horizon";
+import { horizonTxLanded, horizonTxRead } from "../src/escrow/horizon";
 import { TrustlessWorkAdapter } from "../src/escrow/trustless-work/adapter";
 import { TrustlessWorkClient } from "../src/escrow/trustless-work/client";
-import { recordSweep, RemainderError, returnRemainder } from "../src/services/remainder";
+import { operatorCommand } from "../src/lib/operator-command";
+import { recordOutside, RemainderError, returnRemainder } from "../src/services/remainder";
+import { failure, setValues } from "./shared";
 
 /**
  * Operator tool: return a campaign escrow's remainder to its funder (AD-4).
@@ -21,7 +23,8 @@ import { recordSweep, RemainderError, returnRemainder } from "../src/services/re
  *
  *   pnpm escrow:close <contractId>                     sweep, and record it on the campaign in DATABASE_URL
  *   pnpm escrow:close <contractId> --no-record         sweep only; no database is opened
- *   pnpm escrow:close <contractId> --record <tx hash>  record a sweep that already happened; signs nothing
+ *   pnpm escrow:close <contractId> --record <tx hash>  record what a transaction already did outside the app: a sweep,
+ *                                                      a payout released elsewhere, a dispute the resolver settled; signs nothing
  *
  * The first two sign with DISPUTE_RESOLVER_SECRET. `--record` needs no
  * signing key at all, so a resolver can sweep with `--no-record` and the
@@ -36,20 +39,18 @@ import { recordSweep, RemainderError, returnRemainder } from "../src/services/re
  * remainder recorded · 4 the sweep went out and is not recorded.
  */
 const seed = z.string().refine((v) => StrKey.isValidEd25519SecretSeed(v), "must be a Stellar secret seed (S...)");
-/** `.env` templates leave unset values as empty strings; treat those as unset. */
-const optional = <T extends z.ZodTypeAny>(inner: T) => z.preprocess((v) => (typeof v === "string" && v.trim() === "" ? undefined : v), inner.optional());
 const envSchema = z.object({
   TW_BASE_URL: z.string().url().default(NETWORKS[publicEnv.network].twBaseUrl),
   HORIZON_URL: z.string().url().default(NETWORKS[publicEnv.network].horizonUrl),
   SOROBAN_RPC_URL: z.string().url().default(NETWORKS[publicEnv.network].sorobanRpcUrl),
   /** As in the app (`src/config/env.ts`): both or neither, defaulting to the network's pinned factory and code. */
-  TW_DEPLOYER_CONTRACT_ID: optional(z.string().refine((v) => StrKey.isValidContract(v), "must be a Stellar contract id (C...)")),
-  TW_ESCROW_WASM_HASH: optional(z.string().refine(isKnownEscrowCode, "must be escrow code the app knows (src/escrow/codes.ts)")),
+  TW_DEPLOYER_CONTRACT_ID: z.string().refine((v) => StrKey.isValidContract(v), "must be a Stellar contract id (C...)").optional(),
+  TW_ESCROW_WASM_HASH: z.string().refine(isKnownEscrowCode, "must be escrow code the app knows (src/escrow/codes.ts)").optional(),
   TW_API_KEY: z.string().min(16),
   USDC_ISSUER: z.string().default(publicEnv.usdcIssuer),
-  DISPUTE_RESOLVER_SECRET: optional(seed),
-  FUNDER_SECRET: optional(seed),
-  DATABASE_URL: optional(z.url({ protocol: /^postgres(ql)?$/, error: "must be a postgres:// or postgresql:// URL" })),
+  DISPUTE_RESOLVER_SECRET: seed.optional(),
+  FUNDER_SECRET: seed.optional(),
+  DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/, error: "must be a postgres:// or postgresql:// URL" }).optional(),
 });
 
 const contract = z.string({ error: "an escrow contract ID is required" }).refine((v) => StrKey.isValidContract(v), "the first argument must be an escrow contract ID (C...)");
@@ -75,7 +76,7 @@ async function main(): Promise<void> {
   const argv = process.argv.slice(2).filter((a, i) => !(i === 0 && a === "--"));
   const args = argsSchema.safeParse(argv);
   if (!args.success) exit(2, "close failed: expected a contract ID (C...), then nothing, --no-record, or --record and a 64-character transaction hash");
-  const parsed = envSchema.safeParse(process.env);
+  const parsed = envSchema.safeParse(setValues());
   if (!parsed.success) exit(2, `close failed: invalid environment\n${z.prettifyError(parsed.error)}`);
   const env = parsed.data;
   const { contractId, mode } = args.data;
@@ -100,6 +101,8 @@ async function main(): Promise<void> {
     chain: sorobanEscrowReader(env.SOROBAN_RPC_URL, new Asset("USDC", env.USDC_ISSUER).contractId(publicEnv.networkPassphrase)),
     // Nothing is recorded until Horizon reports the sweep's own transaction as successful.
     txLanded: horizonTxLanded(env.HORIZON_URL),
+    // `--record` takes what happened from the transaction, not from whoever names it.
+    txRead: horizonTxRead(env.HORIZON_URL),
   });
 
   // Only --no-record runs without a database; an unset DATABASE_URL never means that by itself.
@@ -117,7 +120,7 @@ async function main(): Promise<void> {
   try {
     if (args.data.mode === "record") {
       if (!conn) exit(2, "close failed: --record needs DATABASE_URL");
-      await recordSweep({ contractId, txHash: args.data.txHash, say }, escrow, conn);
+      await recordOutside({ contractId, txHash: args.data.txHash, say }, escrow, conn);
       return;
     }
     if (!resolverSecret) exit(2, "close failed: DISPUTE_RESOLVER_SECRET is not set");
@@ -127,7 +130,7 @@ async function main(): Promise<void> {
     if (result.outcome === "nothing") {
       say(result.recordedTxHash ? `nothing to sweep: remainder ${result.recordedTxHash} is already recorded` : "nothing to sweep: the escrow is empty");
     } else if (!result.recorded) {
-      say(`swept and not recorded. The operator records it with: pnpm escrow:close ${contractId} --record ${result.txHash}`);
+      say(`swept and not recorded. The operator records it with: ${operatorCommand(`pnpm escrow:close ${contractId} --record ${result.txHash}`)}`);
     }
   } finally {
     await client?.end();
@@ -137,11 +140,11 @@ async function main(): Promise<void> {
 main().catch((e) => {
   const contractId = process.argv.slice(2).find((a) => StrKey.isValidContract(a)) ?? "<contractId>";
   if (e instanceof RemainderError && e.kind === "swept_unrecorded") {
-    exit(4, `swept, not recorded: ${e.message}.\nsweep transaction: ${e.txHash}\nCheck it on the explorer, then record it with: pnpm escrow:close ${contractId} --record ${e.txHash}`);
+    exit(4, `swept, not recorded: ${e.message}.\nsweep transaction: ${e.txHash}\nCheck it on the explorer, then record it with: ${operatorCommand(`pnpm escrow:close ${contractId} --record ${e.txHash}`)}`);
   }
   if (e instanceof RemainderError && e.kind === "empty_unrecorded") {
-    exit(3, `not recorded: ${e.message}. If it was swept, find the withdrawal on the escrow's explorer page and record it with: pnpm escrow:close ${contractId} --record <tx hash>`);
+    exit(3, `not recorded: ${e.message}. If it was swept, find the withdrawal on the escrow's explorer page and record it with: ${operatorCommand(`pnpm escrow:close ${contractId} --record <tx hash>`)}`);
   }
   const details = typeof e === "object" && e && "details" in e && e.details ? ` ${JSON.stringify((e as { details: unknown }).details)}` : "";
-  exit(1, `close failed: ${e instanceof Error ? e.message : String(e)}${details}`);
+  exit(1, `${failure("close", e)}${details}`);
 });

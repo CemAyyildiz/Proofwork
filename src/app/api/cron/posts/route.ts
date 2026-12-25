@@ -3,11 +3,13 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { cronSecret } from "@/config/env";
 import { db } from "@/db/client";
+import { getEscrow } from "@/escrow";
 import { AppError } from "@/lib/errors";
 import { clientIp, errorResponse } from "@/lib/http";
 import { log } from "@/lib/logger";
 import { enforce, limiters } from "@/lib/ratelimit";
 import { pruneNonces } from "@/services/auth";
+import { settleLostSteps } from "@/services/escrow-ops";
 import { recordJobRun } from "@/services/job-run";
 import { sweepPosts, xPostsStatusReader } from "@/services/post-check";
 
@@ -29,20 +31,23 @@ function sameSecret(given: string, secret: string): boolean {
  * when the deployment has no secret, 429 past the per-address limit, 401
  * before any database read when the header is missing or wrong, and otherwise
  * the run's counts and nothing else: 200, or 502 when X answered for no row
- * the run tried, so the scheduled job goes red.
+ * the run tried, so the scheduled job goes red. The same run clears up behind
+ * people who did not come back: expired sign-in challenges, and escrow steps
+ * whose outcome nobody has looked up.
  *
  * Exempt from the cross-site write check (`assertSameSiteWrite`): no browser
  * calls it, the workflow sends no Origin, and the bearer secret is what
  * authorizes it, not a cookie a page could ride on.
  */
 export async function POST(req: Request): Promise<Response> {
+  const began = Date.now();
   try {
     const secret = cronSecret();
     if (secret === null) throw AppError.notFound("page");
     // Wrong-secret attempts from one address are limited before the secret is compared.
     await enforce(limiters.authIp, `cron-ip:${clientIp(req)}`);
     const header = authorization.safeParse(req.headers.get("authorization"));
-    if (!header.success || !sameSecret(header.data.slice("Bearer ".length), secret)) throw AppError.unauthenticated();
+    if (!header.success || !sameSecret(header.data.slice("Bearer ".length), secret)) throw AppError.unauthenticated("bearer token required");
     await enforce(limiters.cron, "post-sweep");
     const { checked, live, missing, hidden, removed, failed } = await sweepPosts(xPostsStatusReader, db, new Date());
     // Housekeeping on the same schedule: unused sign-in challenges long expired. Bounded, and never the job's failure.
@@ -62,8 +67,15 @@ export async function POST(req: Request): Promise<Response> {
         log.warn("heartbeat write failed", { job: "post-sweep", err: e instanceof Error ? e.message : String(e) });
       }
     }
+    // Last, as it may wait for Horizon: what the sweep did is on record by now.
+    try {
+      const { landed, over } = await settleLostSteps(getEscrow(), db, began);
+      if (landed + over > 0) log.info("escrow steps nobody came back to were looked up", { landed, over });
+    } catch (e) {
+      log.warn("escrow steps not looked up", { err: e instanceof Error ? e.message : String(e) });
+    }
     return NextResponse.json({ checked, live, missing, hidden, removed, failed }, { status, headers: { "cache-control": "no-store" } });
   } catch (e) {
-    return errorResponse(e);
+    return errorResponse(e, req);
   }
 }

@@ -47,15 +47,16 @@ const IMAGE_HOSTS = [
 
 /**
  * Hosts the browser talks to, for the network this build is for: Horizon for
- * wallet reads and trustlines, the Soroban RPC for sealed reviews. Friendbot
- * exists on testnet only. Trustless Work is called by the server alone, so it
- * is not here.
+ * wallet reads, trustlines and the check of a decision on /verify. Testnet adds
+ * Friendbot and the Soroban RPC, which only a sealed review reads in the browser,
+ * and mainnet refuses those (`env.ts`). Trustless Work is called by the server
+ * alone, so it is not here.
  */
 function stellarHosts(network: StellarNetwork): string[] {
   const facts = NETWORKS[network];
   return network === "mainnet"
-    ? [facts.horizonUrl, "https://mainnet.sorobanrpc.com"]
-    : [facts.horizonUrl, "https://soroban-testnet.stellar.org", "https://friendbot.stellar.org"];
+    ? [facts.horizonUrl]
+    : [facts.horizonUrl, facts.sorobanRpcUrl, "https://friendbot.stellar.org"];
 }
 
 /**

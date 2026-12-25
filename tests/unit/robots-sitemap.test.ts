@@ -34,9 +34,10 @@ describe("robots.txt", () => {
     }
   });
 
-  it("names the testnet host on testnet", async () => {
+  it("on testnet names no sitemap, and still lets a crawler in to read that the pages are not for the index", async () => {
     const { robots } = await load("testnet");
-    expect(robots().sitemap).toBe("https://testnet.proofwork.online/sitemap.xml");
+    expect(robots().sitemap).toBeUndefined();
+    expect(robots().rules).toMatchObject({ userAgent: "*", allow: "/" });
   });
 });
 
@@ -54,12 +55,10 @@ describe("sitemap.xml", () => {
     ]);
   });
 
-  it("uses the testnet host on testnet", async () => {
-    campaigns.list.mockResolvedValue([{ slug: "try-proofwork" }]);
+  it("is empty on testnet, without a read: that site stays out of search results", async () => {
     const { sitemap } = await load("testnet");
-    const urls = (await sitemap()).map((e) => e.url);
-    expect(urls).toContain("https://testnet.proofwork.online/c/try-proofwork");
-    for (const u of urls) expect(u.startsWith("https://testnet.proofwork.online")).toBe(true);
+    expect(await sitemap()).toEqual([]);
+    expect(campaigns.list).not.toHaveBeenCalled();
   });
 
   it("still lists the public pages when the database cannot be read", async () => {

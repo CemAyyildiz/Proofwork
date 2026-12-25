@@ -2,9 +2,15 @@ import { createElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const nav = vi.hoisted(() => ({ pathname: "/review" }));
+const nav = vi.hoisted(() => ({ pathname: "/review", stalled: false }));
 const session = vi.hoisted(() => ({ user: null as { pubkey: string; roles: Set<string> } | null }));
 
+/** While true, every page refresh is still on its way. */
+const refresh = vi.hoisted(() => ({ pending: false }));
+vi.mock("react", async (original) => {
+  const react = await original<typeof import("react")>();
+  return { ...react, useTransition: () => (refresh.pending ? [true, () => undefined] : react.useTransition()) };
+});
 vi.mock("next/navigation", () => ({
   usePathname: () => nav.pathname,
   useRouter: () => ({ refresh: () => undefined }),
@@ -13,11 +19,11 @@ vi.mock("next/link", () => ({
   default: ({ href, children, ...rest }: { href: string; children: ReactNode }) => createElement("a", { href, ...rest }, children),
 }));
 vi.mock("@/wallet/kit", () => ({ login: async () => ({ pubkey: "G_TEST", roles: [], needsProfile: false }), logout: async () => undefined }));
-vi.mock("@/lib/current-user", () => ({ currentUser: async () => session.user }));
+vi.mock("@/lib/current-user", () => ({ currentUser: async () => session.user, viewer: async () => session.user }));
 // No database here: none of these wallets owns a funded campaign. The lookup itself is covered in access.test.ts.
 vi.mock("@/db/client", () => ({ db: {} }));
 vi.mock("@/services/access", () => ({
-  campaignsNav: async (user: { roles: Set<string> }) => (user.roles.has("funder") ? "manage" : "request"),
+  campaignsNav: (user: { roles: Set<string> }) => (nav.stalled ? new Promise(() => undefined) : Promise.resolve(user.roles.has("funder") ? "manage" : "request")),
   adminNav: async (user: { roles: Set<string> }) => user.roles.has("ops"),
 }));
 
@@ -41,7 +47,9 @@ async function renderPublic(): Promise<string> {
 
 beforeEach(() => {
   nav.pathname = "/review";
+  nav.stalled = false;
   session.user = null;
+  refresh.pending = false;
 });
 
 describe("wallet control", () => {
@@ -56,6 +64,16 @@ describe("wallet control", () => {
     expect(html).toContain("GDXG…4F2A");
     expect(html).toContain(`aria-label="Wallet ${WALLET}"`);
     expect(html).not.toContain("Connect wallet");
+  });
+
+  // What it says meanwhile depends on what was pressed: signed-out-header.test.ts.
+  it("stays busy after a sign-in or a sign-out until the page has caught up, so neither is pressed twice", () => {
+    refresh.pending = true;
+    const signingIn = renderToStaticMarkup(createElement(WalletButton, { pubkey: null }));
+    expect(signingIn).toMatch(/<button[^>]*\bdisabled=""[^>]*aria-busy="true"/);
+    expect(signingIn).toContain("Signing in…");
+    expect(signingIn).not.toContain("Connect wallet");
+    expect(renderToStaticMarkup(createElement(WalletButton, { pubkey: WALLET }))).toMatch(/<button[^>]*\bdisabled=""[^>]*aria-haspopup="menu"/);
   });
 });
 
@@ -243,6 +261,36 @@ describe("public shell", () => {
     expect(html).toContain('href="/explore"');
     expect(html).toMatch(/href="\/campaigns"[^>]*>.*?Run a campaign<\/a>/);
     expect(html).not.toContain('href="/review"');
+  });
+});
+
+describe("a menu that cannot be read in time", () => {
+  it("leaves the public page its frame and the wallet, without the workspace items", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    nav.stalled = true;
+    session.user = { pubkey: WALLET, roles: new Set(["funder"]) };
+    let html = "";
+    void renderPublic().then((out) => (html = out));
+    await vi.advanceTimersByTimeAsync(3_000);
+    vi.useRealTimers();
+    stderr.mockRestore();
+    expect(html).toContain("page body");
+    expect(html).toContain("GDXG…4F2A");
+    expect(html).not.toContain('href="/campaigns"');
+  });
+});
+
+describe("the site's own error page", () => {
+  it("catches what the group layouts and the welcome page throw, says the money is safe, and offers a retry", async () => {
+    const { default: RootError } = await import("@/app/error");
+    const html = renderToStaticMarkup(createElement(RootError, { error: Object.assign(new Error("x"), { digest: "123" }), retry: () => undefined }));
+    expect(html).toContain("This page didn&#x27;t load.");
+    expect(html).toContain("Money in escrow is not affected.");
+    expect(html).toContain("check the campaign before you sign again");
+    expect(html).toContain("Try again");
+    expect(html).toContain('href="/"');
+    expect(html).toContain("ref 123");
   });
 });
 

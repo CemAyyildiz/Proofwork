@@ -3,6 +3,7 @@ import { sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db/client";
 import { jobRuns } from "@/db/schema";
+import { recordJobRun } from "@/services/job-run";
 import { asOwner, makeTestDb } from "./db";
 
 /**
@@ -14,6 +15,8 @@ const world = vi.hoisted(() => ({
   conn: undefined as unknown,
   horizonStatus: 200,
   twStatus: 200,
+  rpcStatus: 200,
+  rpcPassphrase: "Test SDF Network ; September 2015",
   /** Spendable is this minus the 1 XLM base reserve of an account with no subentries. */
   xlmBalance: "101.0000000",
   twRetryAfter: null as string | null,
@@ -44,7 +47,7 @@ async function route(secret = SECRET, extra: Record<string, string> = {}): Promi
   vi.stubEnv("PLATFORM_OPS_SECRET", Keypair.random().secret());
   vi.stubEnv("DECISION_LEDGER_SECRET", Keypair.random().secret());
   vi.stubEnv("SESSION_SECRET", "s".repeat(43));
-  for (const name of ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN", "KV_REST_API_URL", "KV_REST_API_TOKEN", "HEALTH_MIN_XLM", "HEALTH_MIN_XLM_ADMIN", "HEALTH_MIN_XLM_OPS", "HEALTH_MIN_XLM_LEDGER"]) {
+  for (const name of ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN", "KV_REST_API_URL", "KV_REST_API_TOKEN", "HEALTH_MIN_XLM", "HEALTH_MIN_XLM_ADMIN", "HEALTH_MIN_XLM_OPS", "HEALTH_MIN_XLM_LEDGER", "SOROBAN_RPC_URL", "X_CLIENT_ID", "X_CLIENT_SECRET", "X_REDIRECT_URI", "X_BEARER_TOKEN"]) {
     vi.stubEnv(name, extra[name] ?? "");
   }
   vi.stubEnv("CRON_SECRET", secret);
@@ -61,6 +64,8 @@ beforeEach(async () => {
   world.conn = conn;
   world.horizonStatus = 200;
   world.twStatus = 200;
+  world.rpcStatus = 200;
+  world.rpcPassphrase = "Test SDF Network ; September 2015";
   world.xlmBalance = "101.0000000";
   world.twRetryAfter = null;
   world.calls = [];
@@ -78,6 +83,7 @@ beforeEach(async () => {
       if (world.twRetryAfter !== null) res.headers.set("retry-after", world.twRetryAfter);
       return res;
     }
+    if (url === "https://soroban-testnet.stellar.org") return json(world.rpcStatus, { result: { status: "healthy", passphrase: world.rpcPassphrase } });
     throw new Error(`unexpected fetch ${url}`);
   });
   // Migration 0022 seeds the row; a sweep five minutes ago.
@@ -116,11 +122,15 @@ describe("GET /api/health", () => {
       schema: "ok",
       redis: "skipped",
       horizon: "ok",
+      "soroban-rpc": "ok",
       "trustless-work": "ok",
       "balance:platform-admin": "ok",
       "balance:platform-ops": "ok",
       "balance:decision-ledger": "ok",
       "post-sweep": "ok",
+      "escrow-guard": "ok",
+      // No X credentials in this environment.
+      x: "skipped",
     });
     // Public keys only, shortened; no secret seed anywhere.
     expect(JSON.stringify(body)).not.toMatch(/S[A-Z2-7]{55}/);
@@ -152,6 +162,9 @@ describe("GET /api/health", () => {
 
   const fullOnly: Array<[string, () => Promise<void>, string]> = [
     ["Horizon answers 503", async () => void (world.horizonStatus = 503), "horizon"],
+    ["the Soroban RPC answers 503", async () => void (world.rpcStatus = 503), "soroban-rpc"],
+    ["the Soroban RPC serves mainnet", async () => void (world.rpcPassphrase = "Public Global Stellar Network ; September 2015"), "soroban-rpc"],
+    ["a transaction built by Trustless Work was refused an hour ago", async () => recordJobRun(conn, "escrow-refused", new Date(Date.now() - 3_600_000), { op: "fund", check: "amount" }), "escrow-guard"],
     ["Trustless Work refuses the key", async () => void (world.twStatus = 401), "trustless-work"],
     ["a server account is under 10 XLM", async () => void (world.xlmBalance = "10.5000000"), "balance:platform-admin"],
     ["the sweep finished nine hours ago", async () => void (await conn.update(jobRuns).set({ finishedAt: new Date(Date.now() - 9 * 3_600_000) })), "post-sweep"],
@@ -243,11 +256,23 @@ describe("GET /api/health", () => {
     expect(world.calls.filter((u) => u.startsWith("https://dev.api.trustlesswork.com/"))).toHaveLength(1);
   });
 
-  it("limits the bearer per address, and answers a public call from the cache without the limiter", async () => {
+  it("reads what X last answered from its row, where the deployment has X credentials", async () => {
+    const x = { X_CLIENT_ID: "id", X_CLIENT_SECRET: "sec", X_REDIRECT_URI: "https://proofwork.test/api/x/callback", X_BEARER_TOKEN: "tok" };
+    const seen = async () => ((await (await call(await route(SECRET, x), `Bearer ${SECRET}`)).json()) as Report).components.find((c) => c.name === "x");
+    expect(await seen()).toMatchObject({ status: "ok", detail: "no look-up recorded yet" });
+    await recordJobRun(conn, "x-lookup", new Date(), { failedAt: new Date().toISOString(), failure: "status 401" });
+    expect(await seen()).toMatchObject({ status: "down", detail: "X refused the last look-up 0 min ago (status 401)" });
+    expect(world.calls.some((u) => u.includes("api.x.com"))).toBe(false);
+  });
+
+  it("answers the public check without the limiter, cached or not, and limits the bearer per address", async () => {
     const r = await route();
-    // Warms the public cache: one hit on the limiter.
+    const { limiters } = await import("@/lib/ratelimit");
+    const asked = vi.spyOn(limiters.authIp, "limit");
     expect((await call(r)).status).toBe(200);
-    for (let i = 0; i < 59; i++) expect((await call(r, `Bearer ${SECRET}`)).status).toBe(200);
+    expect((await call(r)).status).toBe(200);
+    expect(asked).not.toHaveBeenCalled();
+    for (let i = 0; i < 60; i++) expect((await call(r, `Bearer ${SECRET}`)).status).toBe(200);
     expect((await call(r, `Bearer ${SECRET}`)).status).toBe(429);
     expect((await call(r)).status).toBe(200);
     expect((await call(r, `Bearer ${SECRET}`, "198.51.100.9")).status).toBe(200);

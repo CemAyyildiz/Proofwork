@@ -23,12 +23,33 @@ describe("TrustlessWorkClient (v1)", () => {
 
   it("fails loudly when the response shape drifts", async () => {
     const c = new TrustlessWorkClient("https://tw.test", KEY, fakeFetch(() => ({ status: 200, body: { unsignedXdr: "v2-field" } })));
-    await expect(c.fund({ contractId: "C1", signer: "G1", amount: 10 })).rejects.toThrow(/shape drifted/);
+    await expect(c.fund({ contractId: "C1", signer: "G1", amount: 10 })).rejects.toMatchObject({ code: "ESCROW", details: { sample: expect.stringContaining("v2-field"), issues: [expect.anything()] } });
   });
 
-  it("surfaces non-2xx as ESCROW errors with status", async () => {
-    const c = new TrustlessWorkClient("https://tw.test", KEY, fakeFetch(() => ({ status: 401, body: { message: "bad key" } })));
-    await expect(c.getEscrow("C1")).rejects.toMatchObject({ code: "ESCROW", details: { status: 401 } });
+  // The message is what the funder reads on the page; the path, the status and the body are for the log.
+  it.each([
+    [400, "Trustless Work refused the request (error 400)"],
+    [401, "Trustless Work refused the request (error 401)"],
+    [429, "Trustless Work is busy. Try again in a minute"],
+    [500, "Trustless Work is not working right now (error 500). Try again in a few minutes"],
+    [503, "Trustless Work is not working right now (error 503). Try again in a few minutes"],
+  ])("answers %i in words, with the path, the status and the body in the details", async (status, message) => {
+    const c = new TrustlessWorkClient("https://tw.test", KEY, fakeFetch(() => ({ status, body: { message: "bad key" }, headers: { "retry-after": "0" } })));
+    await expect(c.getEscrow("C1")).rejects.toMatchObject({
+      code: "ESCROW",
+      message,
+      details: { path: "/helper/get-escrow-by-contract-ids", status, body: '{"message":"bad key"}' },
+    });
+  });
+
+  it("says that an answer cannot be read, whether it is no JSON or has another shape", async () => {
+    for (const reply of [() => new Response("<html>", { status: 200 }), () => ({ status: 200, body: { unsignedXdr: "v2-field" } })]) {
+      const c = new TrustlessWorkClient("https://tw.test", KEY, fakeFetch(reply));
+      await expect(c.fund({ contractId: "C1", signer: "G1", amount: 10 })).rejects.toMatchObject({
+        message: "Trustless Work gave an answer that Proofwork cannot read. Try again in a few minutes",
+        details: { path: "/escrow/multi-release/fund-escrow" },
+      });
+    }
   });
 
   it("reads an escrow by contract id with validateOnChain", async () => {
@@ -112,6 +133,24 @@ describe("TrustlessWorkClient (v1)", () => {
     });
   });
 
+  it.each<[string, (c: TrustlessWorkClient) => Promise<unknown>]>([
+    ["a write", (c) => c.fund({ contractId: "C1", signer: "G1", amount: 10 })],
+    ["a read", (c) => c.getEscrow("C1")],
+    ["the health probe", (c) => c.probe("G1")],
+  ])("ends %s that is redirected: fetch would send the API key on to the other host", async (_name, call) => {
+    const seen: Array<{ host: string; key: string | null }> = [];
+    /** The platform's fetch on a host that answers with a redirect: followed, headers and all, unless the request says otherwise. */
+    const redirecting = (async (url: string, init: RequestInit = {}) => {
+      const record = (u: string) => seen.push({ host: new URL(u).host, key: new Headers(init.headers).get("x-api-key") });
+      record(url);
+      if (init.redirect === "error") throw new TypeError("fetch failed");
+      record("https://elsewhere.test/");
+      return new Response(JSON.stringify({ unsignedTransaction: "AAAA" }), { status: 200 });
+    }) as typeof fetch;
+    await call(new TrustlessWorkClient("https://tw.test", KEY, redirecting)).catch(() => undefined);
+    expect(seen).toEqual([{ host: "tw.test", key: KEY }]);
+  });
+
   it("throws when the read has no row for the requested contract", async () => {
     const c = new TrustlessWorkClient(
       "https://tw.test",
@@ -149,7 +188,7 @@ describe("TrustlessWorkClient (v1)", () => {
     );
     await expect(c.fund({ contractId: "C1", signer: "G1", amount: 1 })).rejects.toMatchObject({
       code: "ESCROW",
-      message: expect.stringMatching(/unreachable/),
+      message: "Trustless Work did not answer. Try again in a minute",
     });
   });
 
@@ -171,7 +210,7 @@ describe("TrustlessWorkClient (v1)", () => {
     );
     await expect(c.getEscrow("C1")).rejects.toMatchObject({
       code: "ESCROW",
-      message: "trustless work unreachable: /helper/get-escrow-by-contract-ids",
+      message: "Trustless Work did not answer. Try again in a minute",
       details: { path: "/helper/get-escrow-by-contract-ids" },
     });
   });
