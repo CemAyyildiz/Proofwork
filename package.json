@@ -5,7 +5,7 @@
   "license": "MIT",
   "scripts": {
     "dev": "next dev",
-    "build": "tsx scripts/migration-gate.ts && next build",
+    "build": "tsx scripts/patch-gate.ts && tsx scripts/migration-gate.ts && next build",
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",

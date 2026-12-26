@@ -31,6 +31,15 @@ describe("the dependency pins", () => {
   });
 });
 
+describe("a build on Vercel", () => {
+  // It starts from the last build's node_modules, where pnpm leaves a changed patch out without a word.
+  // On 25 December 2026 both sites went live like that, and phones on a network that blocks .org got an empty wallet list.
+  it("installs from scratch, and stops when a patch did not make it into the installed package", () => {
+    expect(JSON.parse(read("vercel.json"))).toMatchObject({ installCommand: "rm -rf node_modules && pnpm install --frozen-lockfile" });
+    expect(pkg.scripts.build).toMatch(/^tsx scripts\/patch-gate\.ts && .*next build$/);
+  });
+});
+
 describe("CI", () => {
   const ci = jobs(read(".github/workflows/ci.yml"));
 
