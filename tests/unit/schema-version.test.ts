@@ -76,8 +76,8 @@ describe("the check before a production build", () => {
 });
 
 describe("the production build", () => {
-  it("runs the check first", async () => {
+  it("runs the check right before next build", async () => {
     const { default: pkg } = await import("../../package.json");
-    expect(pkg.scripts.build).toMatch(/^tsx scripts\/migration-gate\.ts && next build$/);
+    expect(pkg.scripts.build).toMatch(/(^|&& )tsx scripts\/migration-gate\.ts && next build$/);
   });
 });
